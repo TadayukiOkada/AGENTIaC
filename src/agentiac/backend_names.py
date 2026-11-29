@@ -33,7 +33,8 @@ MODELS = {'Qwen3.8-Flash-Next-FP4-Local': 'qfn',
           'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF': 'dsv41-coder',
           # the same model family as the first entry, repacked for one engine: one family label, and the manifest's
           # own quantization and engine pin are what tell the two artifacts apart
-          'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense': 'qfn'}
+          'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense': 'qfn',
+          'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ': 'qfn'}
 # Manifests the rule cannot name yet: they pin an image but no model, engine version or quantization.
 UNNAMED = {'vllm-qwen38-spark': 'an image-only compatibility probe: no model, engine version or quantization is pinned'}
 _QUANT = re.compile(r'(?<![A-Za-z0-9])(?:UD[-_])?(?:IQ|TQ|Q)\d+_[A-Za-z0-9_]+(?![A-Za-z0-9])', re.I)

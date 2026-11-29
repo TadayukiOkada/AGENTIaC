@@ -111,6 +111,16 @@ class RuleTests(unittest.TestCase):
         backends = {self.sample + '-trial': self.graph.backends[self.sample]}
         self.assertEqual(backend_names.problems(backends, {}), [])
 
+    def test_infernix_fastq_repository_maps_to_qfn_label(self):
+        manifest = {
+            'id': 'infernix-1.0.0.dev-fixture-qfn-fastq-rht16',
+            'engine': {'repository': 'https://example.invalid/org/Infernix-dgx-spark-gb10.git',
+                       'version': '1.0.0.dev-fixture'},
+            'model': {'repository': 'org/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ'},
+            'quantization': 'FastQ-RHT16',
+        }
+        self.assertEqual(backend_names.derived(manifest), 'infernix-1.0.0.dev-fixture-qfn-fastq-rht16')
+
     def test_the_naming_check_is_part_of_the_declaration_check(self):
         with patch.object(backend_names, 'problems', return_value=['sentinel']):
             self.assertIn('sentinel', declared.references(self.graph))
