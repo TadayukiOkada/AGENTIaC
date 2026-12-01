@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 
-from agentiac import adapters, backup, catalog, declared, doctor as doctor_module, evidence as evidence_module, hygiene, identities, model_names, mutation, route_aliases, observe as observe_module, sessions as sessions_module, tasklog, upgrade, services
+from agentiac import adapters, backup, catalog, declared, doctor as doctor_module, evidence as evidence_module, hygiene, identities, model_names, mutation, repo_policy, route_aliases, observe as observe_module, sessions as sessions_module, tasklog, upgrade, services
 from agentiac import paths
 from agentiac.errors import explain
 from agentiac.errors import command as cli_name
@@ -472,18 +472,23 @@ def models(args):
     full_name = model_names.describe(graph, target)['full_name']
     shown = model_names.label(model_names.display_names(graph)[target], target)
     rows = [(local['alias'], f"-> {shown} -> {full_name} ({spec['source_alias']})", 'local'),
-            ('router', f"{router['low']}; hard tasks -> {router['high']} in {', '.join(router['cloud_repos'])}",
-             'local, cloud after confirmation')]
+            ('router', f"{router['low']}; hard tasks -> {router['high']} with a current repository grant",
+             'local by default')]
+    if router.get('cloud_repos'):
+        print('agents/pi/router.json: migrate cloud_repos to grants in agents/execution.yml', file=sys.stderr)
     for alias, selected in local.get('short_aliases', {}).items():
         rows.append((alias, f"node-first configuration alias (route key {selected})", 'local'))
     if route_aliases.version(local) >= 2:
         for name in local['targets']:
             retired = [old for old, new in route_aliases.legacy(local).items() if new == name]
             rows.append((name, 'route target' + (f" (retired names {', '.join(retired)})" if retired else ''), 'local'))
+    cloud_aliases = repo_policy.subscription_aliases(graph.gateway_config)
     for model in pi_models():
-        cloud = 'leaves this host' in model['name']
-        rows.append((model['id'], f"{model['name'].replace(' (leaves this host)', '')}, context {model['contextWindow']}",
-                     'sent to OpenAI' if cloud else 'local'))
+        alias = model['id']
+        label = model.get('name', alias).removesuffix(' (leaves this host)')
+        if 'contextWindow' in model:
+            label += f", context {model['contextWindow']}"
+        rows.append((alias, label, 'requires a cloud grant' if alias in cloud_aliases else 'local'))
     if route_aliases.version(local) >= 2:
         rows.append((f"{local['alias']}-<retired>", 'retired API names, still accepted until naming stage 4; '
                      f'{cli_name()} model names lists them', 'local'))
@@ -1076,7 +1081,7 @@ def build_parser(former=True):
                    help=f'alias (default local-coder, local-any picks the least busy worker, '
                         f'router uses rule-based escalation, see {cli_name()} models)'))
     p.add_argument('-p', '--prompt', help='run this one prompt and exit (pi print mode)')
-    p.add_argument('--allow-cloud', action='store_true', help='router: escalate without asking (allowed repositories only)')
+    p.add_argument('--allow-cloud', action='store_true', help='router: consent to cloud escalation for this launch when a repository grant permits it')
     p.add_argument('--in-place', action='store_true', help='edit REPO directly instead of a new worktree')
     resume = p.add_mutually_exclusive_group()
     resume.add_argument('--resume', action='store_true', help='resume the most recent saved pi session for REPO')

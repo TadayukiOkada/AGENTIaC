@@ -57,9 +57,11 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(out['unlocked']['model'], 'cloud-gpt-sol')
         self.assertEqual(out['notes'], ['info', 'info'])
 
-    def test_repository_outside_the_allowlist_never_escalates(self):
+    def test_repository_without_a_current_grant_never_escalates(self):
         out = self.run_harness('route', cloudAllowed=False)
         self.assertEqual((out['approved']['model'], out['askedOnce']), ('local-coder', 0))
+        for step in ('sticky', 'retry'):
+            self.assertEqual(out[step]['model'], 'local-coder')
 
 
 class RouterConfigTests(unittest.TestCase):
@@ -73,11 +75,12 @@ class RouterConfigTests(unittest.TestCase):
             }))
             with patch.object(agent, 'ROOT', root), \
                     patch.object(agent, 'model_entry', return_value={'contextWindow': 65536, 'maxTokens': 16384}):
-                allowed = agent.router_config('allowed-repo', allow_cloud=False)
-                self.assertEqual((allowed['low'], allowed['high'], allowed['cloudAllowed'], allowed['confirm']),
-                                 ('local-coder', 'cloud-alias', True, True))
-                self.assertFalse(agent.router_config('some-other-repo', allow_cloud=True)['cloudAllowed'])
-                self.assertFalse(agent.router_config('second-repo', allow_cloud=True)['confirm'])
+                unapproved = agent.router_config('allowed-repo')
+                self.assertFalse(unapproved['cloudAllowed'])
+                self.assertTrue(unapproved['confirm'])
+                approved = agent.router_config('registered-repo', cloud_allowed=True)
+                self.assertEqual((approved['low'], approved['high'], approved['cloudAllowed'], approved['confirm']),
+                                 ('local-coder', 'cloud-alias', True, False))
 
 
 if __name__ == '__main__':

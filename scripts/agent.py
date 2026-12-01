@@ -15,9 +15,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 CODE = Path(__file__).resolve().parents[1]
@@ -25,7 +27,7 @@ sys.path.insert(0, str(CODE / 'src'))
 from agentiac import paths  # noqa: E402
 ROOT = paths.root()
 sys.path.insert(0, str(CODE / 'scripts'))
-from agentiac import route_aliases, sessions
+from agentiac import repo_policy, route_aliases, sessions
 from agentiac.secrets import read_key  # noqa: E402
 from agentiac.adapters import EXTENSIONS, NODE, PI, PI_TREE, gateway  # noqa: E402  the pinned install is one fact (U4)
 import route  # noqa: E402
@@ -37,6 +39,8 @@ WORKTREES = Path.home() / 'agent-worktrees'
 # creating its worktree counts too (T: two launches at once must not both see an idle pool).
 PICKS = STATE / 'local-any'
 PICK_TTL_S = 600
+SESSION_FLAGS = frozenset({'--session', '--session-id', '--session-dir', '--fork',
+                           '--resume', '-r', '--continue', '-c', '--no-session'})
 
 THINKING = ['off', 'minimal', 'low', 'medium', 'high']
 COMPACTION_GUARD = EXTENSIONS / 'compaction-guard.ts'
@@ -323,12 +327,14 @@ def toplevel(repo):
     return Path(top.stdout.strip())
 
 
-def router_config(repo_name, allow_cloud):
+def router_config(repo_name, cloud_allowed=False):
     """Configuration for the router extension (agents/pi/extensions/router.ts) in REPO_NAME."""
     tracked = json.loads((ROOT / 'agents/pi/router.json').read_text())
+    if tracked.get('cloud_repos'):
+        print('agents/pi/router.json: migrate cloud_repos to grants in agents/execution.yml', file=sys.stderr)
     low = model_entry(tracked['low'])
     return {'provider': 'local-infra', 'low': tracked['low'], 'high': tracked['high'], 'repo': repo_name,
-            'cloudAllowed': repo_name in tracked['cloud_repos'], 'confirm': not allow_cloud,
+            'cloudAllowed': cloud_allowed, 'confirm': not cloud_allowed,
             'threshold': tracked['threshold'], 'contextWindow': low['contextWindow'], 'maxTokens': low['maxTokens'],
             'log': str(STATE / 'router-log.jsonl')}
 
@@ -353,13 +359,15 @@ def repo_identity(repo):
     return Path(result.stdout.rstrip('\n')).resolve()
 
 
-def latest_session(state, repo, identifier=None):
+def latest_session(state, repo, identifier=None, *, exact_path=None):
     """Find a session within this Git repository, including its linked worktrees."""
     candidates = []
     runs = runs_directory(state).resolve()
     eligible_runs = {}
     repositories = {}
     for path in sessions.transcript_paths(state, runs) or ():
+        if exact_path is not None and path != exact_path:
+            continue
         if path.is_relative_to(runs):
             run = runs / path.relative_to(runs).parts[0]
             if run not in eligible_runs:
@@ -394,6 +402,8 @@ def latest_session(state, repo, identifier=None):
         if repositories[cwd] == repo:
             candidates.append((order, path, cwd))
     if not candidates:
+        if exact_path is not None:
+            raise SystemExit('manual session does not belong to this repository')
         if identifier is not None:
             raise SystemExit(f'no saved pi session with ID {identifier!r} for this repository')
         raise SystemExit('no saved pi sessions for this repository with an available worktree')
@@ -401,24 +411,111 @@ def latest_session(state, repo, identifier=None):
     return path, cwd
 
 
-def code_key_name(alias, cloud_allowed):
-    """Which gateway key this session carries (gateway/task_policy.py): the cloud one only where cloud is reachable."""
-    return 'LITELLM_CODE_CLOUD_KEY' if alias == 'cloud-gpt-sol' or (alias == 'router' and cloud_allowed) else 'LITELLM_CODE_KEY'
+def cloud_request(alias, allow_cloud):
+    """The direct subscription alias itself is consent; router consent is explicit."""
+    import yaml
+
+    if alias == 'router' and not allow_cloud:
+        return None
+    try:
+        gateway_file = ROOT / 'gateway/config.yaml'
+        subscriptions = (repo_policy.subscription_aliases(yaml.safe_load(gateway_file.read_text()))
+                         if gateway_file.is_file() else set())
+        high = json.loads((ROOT / 'agents/pi/router.json').read_text())['high'] if alias == 'router' else None
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, yaml.YAMLError) as error:
+        if alias in ('router', 'cloud-gpt-sol'):
+            raise repo_policy.PolicyError('could not verify the subscription alias declaration') from error
+        return None
+    if alias == 'router':
+        if high not in subscriptions:
+            raise repo_policy.PolicyError('router high model is not a subscription alias')
+        return high
+    if alias == 'cloud-gpt-sol' and alias not in subscriptions:
+        raise repo_policy.PolicyError('subscription alias is not configured')
+    return alias if alias in subscriptions else None
 
 
-def launch_config(args, directory, config, top):
+def cloud_session_selection(extra, repo, resumed):
+    """Accept the launcher selector or an explicit, verified path to an existing session."""
+    selectors = [index for index, arg in enumerate(extra) if arg.partition('=')[0] in SESSION_FLAGS]
+    if not selectors:
+        return resumed, extra
+    if len(selectors) == 1:
+        index = selectors[0]
+        if extra[index] == '--session' and index + 1 < len(extra):
+            path = Path(extra[index + 1])
+            if path.is_absolute():
+                try:
+                    selected = latest_session(STATE, repo, exact_path=path.resolve(strict=True))
+                    return selected, extra[:index] + extra[index + 2:]
+                except (OSError, RuntimeError, SystemExit) as error:
+                    raise repo_policy.PolicyError('manual session does not belong to this repository') from error
+    raise repo_policy.PolicyError('cloud requires a verified session selector')
+
+
+def recorded_worktree(registered, candidate):
+    if candidate == registered:
+        return True
+    for record in runs_directory().glob('*/launch.json'):
+        try:
+            data = json.loads(record.read_text())
+            if (data.get('schema_version') == 1 and data.get('id') == record.parent.name
+                    and data.get('git_common_dir') == str(registered.common)
+                    and data.get('cwd') == str(candidate.top)):
+                return True
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+def cloud_grant(args, repo, resumed, extra):
+    alias = cloud_request(args.alias, args.allow_cloud)
+    if alias is None:
+        return None, resumed, extra
+    selected, remaining = cloud_session_selection(extra, repo, resumed)
+    if selected and not repo_policy.name(sessions.session_header(selected[0]).get('id')):
+        raise repo_policy.PolicyError('cloud resume requires a verified pi session ID')
+    requested = repo_policy.checkout(args.repo)
+    candidate = repo_policy.checkout(selected[1]) if selected else requested
+    if candidate.common != repo or requested.common != repo:
+        raise repo_policy.PolicyError('launch repository does not match the verified Git identity')
+    actor = pwd.getpwuid(os.getuid()).pw_name
+    entry, registered, grant = repo_policy.authorize(ROOT, candidate, actor, alias, int(time.time()))
+    if not recorded_worktree(registered, requested) or not recorded_worktree(registered, candidate):
+        raise repo_policy.PolicyError('linked worktree was not recorded by the launcher')
+    return (entry, registered, grant, candidate), selected, remaining
+
+
+def launch_key(authorization, cwd, session_id, created):
+    key_file = ROOT / 'secrets/gateway.env'
+    if authorization is None:
+        return read_key(key_file, 'LITELLM_CODE_KEY')
+    entry, registered, grant, original = authorization
+    current = repo_policy.checkout(cwd)
+    if not created and current != original:
+        raise repo_policy.PolicyError('checkout identity changed during launch')
+    entry_now, registered_now, grant_now = repo_policy.authorize(
+        ROOT, current, grant['principal'], grant['model_alias'], int(time.time()),
+    )
+    if (entry != entry_now or registered != registered_now
+            or repo_policy.fingerprint(grant) != repo_policy.fingerprint(grant_now)):
+        raise repo_policy.PolicyError('cloud registration or grant changed during launch')
+    sys.path.insert(0, str(CODE / 'gateway'))
+    import cloud_session
+    return cloud_session.issue(read_key(key_file, 'LITELLM_CODE_CLOUD_KEY'), entry, registered, grant, session_id)
+
+
+def launch_config(args, directory, config, top, credential, cloud_allowed=False):
     """Write model, router and settings files for one invocation."""
     env = {name: value for name, value in os.environ.items()
            if name not in ('LITELLM_MASTER_KEY', 'LITELLM_TASK_KEY', 'LITELLM_CODE_CLOUD_KEY', 'LITELLM_CODE_KEY',
                            'AGENTIAC_ROUTER')}
     env.update(PI_CODING_AGENT_DIR=str(directory), PI_OFFLINE='1', AGENTIAC_PI_MODEL=args.alias,
                AGENTIAC_PI_PID=str(os.getpid()), PATH=str(NODE.parent) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'))
-    cloud_allowed = False
     if args.alias == 'router':
         if args.thinking:
             raise SystemExit('the router picks the thinking level itself (agents/pi/extensions/router.ts); omit --thinking')
-        router = router_config(top.name, args.allow_cloud)
-        cloud_allowed = router['cloudAllowed']
+        router = router_config(top.name, cloud_allowed)
         config['providers']['local-infra']['models'] = [model_entry(router['low']), model_entry(router['high'])]
         atomic_json(directory / 'router.json', router)
         env['AGENTIAC_ROUTER'] = str(directory / 'router.json')
@@ -428,10 +525,7 @@ def launch_config(args, directory, config, top):
     else:
         model, model_args, banner = single_model(args.alias, args.thinking)
         config['providers']['local-infra']['models'] = [model]
-    try:
-        env['LITELLM_CODE_KEY'] = read_key(ROOT / 'secrets/gateway.env', code_key_name(args.alias, cloud_allowed))
-    except ValueError:
-        raise SystemExit(f'secrets/gateway.env has no code key yet; run {cli_name()} ops deploy once')
+    env['LITELLM_CODE_KEY'] = credential
     config['providers']['local-infra']['apiKey'] = '${LITELLM_CODE_KEY}'  # literal: the copy pi reads, not the tracked file
     if args.loop_guard:
         env['AGENTIAC_LOOP_GUARD_LOG'] = str(STATE / 'loop-guard-log.jsonl')
@@ -456,7 +550,7 @@ def main():
                         help='gateway alias (default local-coder), local-any for the least busy worker, '
                              'or router for rule-based escalation')
     parser.add_argument('--allow-cloud', action='store_true',
-                        help='router: escalate to the cloud model without asking (repository must be in agents/pi/router.json)')
+                        help='router: consent to cloud escalation for this launch if a current repository grant permits it')
     parser.add_argument('--in-place', action='store_true', help='work in REPO directly instead of a new worktree')
     resume = parser.add_mutually_exclusive_group()
     resume.add_argument('--resume', action='store_true', help='resume the most recent saved pi session for REPO')
@@ -470,9 +564,7 @@ def main():
     args = parser.parse_args()
     extra = args.pi_args[1:] if args.pi_args[:1] == ['--'] else args.pi_args
     resuming = args.resume or args.resume_id is not None
-    session_flags = {'--session', '--session-id', '--session-dir', '--fork',
-                     '--resume', '-r', '--continue', '-c', '--no-session'}
-    if resuming and any(arg.partition('=')[0] in session_flags for arg in extra):
+    if resuming and any(arg.partition('=')[0] in SESSION_FLAGS for arg in extra):
         parser.error('--resume and --resume-id cannot be combined with pi session selection flags')
 
     os.umask(0o077)
@@ -485,21 +577,42 @@ def main():
         args.alias = pick_local_alias([model['id'] for model in config['providers']['local-infra']['models']],
                                       declared.hosts(ROOT))
 
+    try:
+        authorization, resumed, extra = cloud_grant(args, repo, resumed, extra)
+    except repo_policy.PolicyError as error:
+        if args.alias != 'router':
+            raise SystemExit(f'cloud denied: {error}') from error
+        print(f'router: cloud denied ({error}); using local models', file=sys.stderr)
+        authorization = None
+
     identifier = uuid.uuid4().hex
     directory = runs_directory() / identifier
     directory.mkdir(mode=0o700, parents=True)
-    # Preserve the existing router policy input on resume: the saved worktree name.
-    launch_top = toplevel(resumed[1]) if resumed and args.alias == 'router' else top
-    env, model_args, banner = launch_config(args, directory, config, launch_top)
     timestamp = datetime.datetime.now(datetime.timezone.utc)
     name = f'{timestamp:%Y%m%d-%H%M%S}-{identifier}'
-    cwd = resumed[1] if resumed else args.repo.resolve() if args.in_place else worktree(top, name)
+    created = not resumed and not args.in_place
+    cwd = resumed[1] if resumed else worktree(top, name) if created else args.repo.resolve()
+    session_id = identifier
+    if authorization is not None and resumed:
+        checked = latest_session(STATE, repo, exact_path=resumed[0])
+        session_id = sessions.session_header(checked[0]).get('id')
+        if checked != resumed or not repo_policy.name(session_id):
+            raise SystemExit('cloud denied: could not recheck the saved pi session ID')
+    try:
+        credential = launch_key(authorization, cwd, session_id, created)
+    except repo_policy.PolicyError as error:
+        raise SystemExit(f'cloud denied: {error}') from error
+    except ValueError as error:
+        raise SystemExit(f'secrets/gateway.env has no required key; run {cli_name()} ops deploy once') from error
+    env, model_args, banner = launch_config(args, directory, config, top, credential, authorization is not None)
     pin = hashlib.sha256((CODE / 'agents/pi/package-lock.json').read_bytes()).hexdigest()
     atomic_json(directory / 'launch.json', {'schema_version': 1, 'id': identifier, 'created_at': timestamp.isoformat(),
                                            'pi_lock_sha256': pin, 'alias': args.alias, 'git_common_dir': str(repo),
                                            'repo': str(top), 'cwd': str(cwd)})
     if resumed:
         model_args += ['--session', str(resumed[0])]
+    elif authorization is not None:
+        model_args += ['--session-id', session_id]
     print(f'pi -> {banner} via {gateway().removeprefix("http://")}; working in {cwd}', file=sys.stderr)
     os.chdir(cwd)
     os.execve(str(NODE), [str(NODE), str(PI)] + model_args + extra, env)

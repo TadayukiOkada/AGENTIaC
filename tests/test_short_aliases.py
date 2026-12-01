@@ -193,15 +193,15 @@ class ShippedSiteTargetTests(unittest.TestCase):
     def test_catalogue_and_models_screen_agree_with_the_graph(self):
         rows = catalog.targets(SITE, current=self.routes['default'])
         self.assertEqual(model_names.catalog_names(rows), model_names.display_names(self.graph))
-        if 'cloud_repos' in self.graph.router:
-            with patch('sys.stdout', new_callable=io.StringIO) as output, \
-                    patch.object(route, 'current', return_value=self.routes['default']):
-                self.assertEqual(command.main(['models']), 0)
-            first = output.getvalue().splitlines()[0]
-            self.assertIn(f"-> {self.routes['default']} -> ", first)
-            self.assertNotIn('route key', first)
-            self.assertNotIn('-> strata-', first)
-            self.assertIn('local-coder-<retired>', output.getvalue())
+        with patch('sys.stdout', new_callable=io.StringIO) as output, \
+                patch.object(route, 'current', return_value=self.routes['default']):
+            self.assertEqual(command.main(['models']), 0)
+        first = output.getvalue().splitlines()[0]
+        self.assertIn(f"-> {self.routes['default']} -> ", first)
+        self.assertNotIn('route key', first)
+        self.assertNotIn('-> strata-', first)
+        self.assertIn('local-coder-<retired>', output.getvalue())
+        self.assertIn('with a current repository grant', output.getvalue())
 
 
 class NodeFirstTargetTests(unittest.TestCase):

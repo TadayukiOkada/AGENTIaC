@@ -25,9 +25,11 @@ class Checkout(unittest.TestCase):
         root = Path(directory.name)
         for path, text in (('gateway/config.yaml', CONFIG), ('gateway/local-coder.json', json.dumps(ROUTES)), ('gateway/chatgpt.yaml', 'x: 1\n'),
                            ('gateway/gateway_callbacks.py', '# callbacks\n'), ('gateway/task_policy.py', '# policy\n'),
-                           ('gateway/identity_policy.py', '# identity\n'), ('gateway/chatgpt_auth.py', '# auth\n'), ('requirements-gateway.lock', 'litellm==1\n'), ('secrets/gateway.env', 'KEY=1\n'),
+                           ('gateway/identity_policy.py', '# identity\n'), ('gateway/chatgpt_auth.py', '# auth\n'),
+                           ('gateway/cloud_session.py', '# cloud capability\n'),
+                           ('src/agentiac/repo_policy.py', '# repo policy\n'), ('requirements-gateway.lock', 'litellm==1\n'), ('secrets/gateway.env', 'KEY=1\n'),
                            ('infra/inventory.yml', INVENTORY)):
-            (root / path).parent.mkdir(exist_ok=True)
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(text)
         (root / 'artifacts').mkdir()
         self.root = root
@@ -52,6 +54,15 @@ class SignatureTests(Checkout):
         self.assertFalse(route.pending('gateway'))
         (self.root / 'secrets/gateway.env').write_text('KEY=2\n')
         self.assertTrue(route.pending('gateway'))
+
+    def test_new_cloud_policy_modules_are_checked_for_both_gateways(self):
+        for relative in ('gateway/cloud_session.py', 'src/agentiac/repo_policy.py'):
+            with self.subTest(relative=relative):
+                before = {unit: route.signature(unit) for unit in route.SOURCES}
+                path = self.root / relative
+                path.write_text(path.read_text() + '# changed\n')
+                for unit in route.SOURCES:
+                    self.assertNotEqual(route.signature(unit), before[unit])
 
     def test_a_new_lock_is_pending_for_both_gateways_because_they_share_the_venv(self):
         route.write('a')

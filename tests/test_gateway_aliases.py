@@ -269,6 +269,10 @@ class InstanceRoot(unittest.TestCase):
             (Path(directory) / 'gateway').mkdir()
             for module in (ROOT / 'gateway').glob('*.py'):
                 shutil.copy(module, Path(directory) / 'gateway' / module.name)
+            for name in ('__init__.py', 'repo_policy.py'):
+                destination = Path(directory) / 'src/agentiac' / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / 'src/agentiac' / name, destination)
             self.declared(directory)
             self.assertEqual(self.read(gateway=Path(directory) / 'gateway'), 'True')
 

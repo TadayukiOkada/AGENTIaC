@@ -439,6 +439,28 @@ class GraphTests(Mutated):
         self.assertIn('pi', [component['id'] for component in graph.components])
         self.assertEqual([entry['id'] for entry in graph.agents], ['pi', 'claude-code', 'codex'])
 
+    def test_execution_policy_references_a_declared_subscription_alias(self):
+        execution = self.root / 'agents/execution.yml'
+        execution.write_text("""enabled: false
+repos:
+  - id: fixture-repo
+    checkout_root: /srv/fixture/checkout
+    allowed_principals: [fixture]
+    tool_profile: read_only
+    cloud_grants:
+      - id: fixture-grant
+        principal: fixture
+        provider: openai
+        model_alias: unknown-subscription
+        purpose: interactive
+        policy_rev: 1
+        expires_at: "2035-01-01T00:00:00Z"
+""")
+        graph = declared.load(self.root)
+        self.assertEqual(graph.execution['repos'][0]['id'], 'fixture-repo')
+        self.assertIn('agents/execution.yml: grant principal or subscription model is not declared',
+                      declared.references(graph))
+
     def test_a_launch_argument_list_is_not_a_referenceable_backend(self):
         self.assertNotIn('tf-1.1.4-qfn-mxfp8-nvfp4.launch', declared.load(self.root).backends)
 

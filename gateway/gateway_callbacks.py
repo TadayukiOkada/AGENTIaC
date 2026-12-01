@@ -7,6 +7,7 @@ import os
 from litellm.integrations.custom_logger import CustomLogger
 
 import chatgpt_auth
+import cloud_session
 import identity_policy
 import task_policy
 
@@ -29,9 +30,16 @@ class MetadataLogger(CustomLogger):
             from fastapi import HTTPException
             raise HTTPException(status_code=403, detail=f'Alias {data.get("model")!r} is not allowed for the task key')
         user = getattr(user_api_key_dict, 'user_id', None)
-        if user in task_policy.CODE_USERS and not task_policy.model_allowed(data.get('model'), _code_aliases(user)):
+        if user in task_policy.CODE_USERS:
             from fastapi import HTTPException
-            raise HTTPException(status_code=403, detail=f'Alias {data.get("model")!r} is not allowed for this key')
+            try:
+                metadata = getattr(user_api_key_dict, 'metadata', None) or {}
+                claims = metadata.get(cloud_session.CLAIMS_KEY) if user == task_policy.CODE_CLOUD_USER else None
+                aliases = await asyncio.to_thread(_code_aliases, user, claims)
+            except cloud_session.repo_policy.PolicyError as error:
+                raise HTTPException(status_code=403, detail='Cloud capability is no longer authorized') from error
+            if not task_policy.model_allowed(data.get('model'), aliases):
+                raise HTTPException(status_code=403, detail='Model is not allowed for this key')
         if data.get('model') in SUBSCRIPTION:
             await asyncio.to_thread(_require_chatgpt_signin)
         else:
@@ -170,31 +178,45 @@ def _time_to_first_token(kwargs, start_time):
 # custom_auth_run_common_checks then applies litellm's standard key-model check on
 # top of the pinned list, and the pre-call hook above enforces it as well.
 TASK_KEY = os.environ.get('LITELLM_TASK_KEY')
-CODE_KEYS = ((task_policy.CODE_USER, os.environ.get('LITELLM_CODE_KEY')),
-             (task_policy.CODE_CLOUD_USER, os.environ.get('LITELLM_CODE_CLOUD_KEY')))
+CODE_KEY = os.environ.get('LITELLM_CODE_KEY')
+CLOUD_SIGNING_KEY = os.environ.get('LITELLM_CODE_CLOUD_KEY')
 
 
-def _code_aliases(user):
-    return task_policy.code_aliases(user, ROUTES, SUBSCRIPTION)
+def _code_aliases(user, claims=None):
+    grant = cloud_session.verify(_INSTANCE, claims) if user == task_policy.CODE_CLOUD_USER else None
+    if grant is not None and grant not in SUBSCRIPTION:
+        raise cloud_session.repo_policy.PolicyError('subscription alias is not available')
+    return task_policy.code_aliases(user, ROUTES, SUBSCRIPTION, grant)
 
 
 async def custom_auth(request, api_key):
-    """UserAPIKeyAuth for the task key, None for every other credential.
+    """Authenticate inference-only task, local code, and scoped cloud credentials."""
+    from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 
-    The two code keys of the daily agent (F01) are authenticated the same way, each with its own alias list.
-    """
+    metadata = {}
     if task_policy.is_task_key(api_key, TASK_KEY):
         user, models = task_policy.TASK_USER, TASK_ALIASES
-    else:
-        user = task_policy.key_user(api_key, CODE_KEYS)
-        if user is None:
-            return None
+    elif task_policy.is_task_key(api_key, CODE_KEY):
+        user = task_policy.CODE_USER
         models = _code_aliases(user)
-    from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+    elif task_policy.is_task_key(api_key, CLOUD_SIGNING_KEY):
+        raise ProxyException(message='The shared cloud credential has been retired', type='auth_error',
+                             param='api_key', code=403)
+    elif isinstance(api_key, str) and api_key.startswith(cloud_session.PREFIX):
+        user = task_policy.CODE_CLOUD_USER
+        try:
+            claims = cloud_session.decode(api_key, CLOUD_SIGNING_KEY)
+            models = await asyncio.to_thread(_code_aliases, user, claims)
+        except cloud_session.repo_policy.PolicyError as error:
+            raise ProxyException(message='Cloud capability is not authorized', type='auth_error',
+                                 param='api_key', code=403) from error
+        metadata[cloud_session.CLAIMS_KEY] = claims
+    else:
+        return None
     if not task_policy.route_allowed(request.url.path):
-        raise ProxyException(message=f'This key may only call inference routes, not {request.url.path}',
-                             type='auth_error', param='route', code=403)
-    return UserAPIKeyAuth(user_id=user, user_role=LitellmUserRoles.INTERNAL_USER, api_key=user, models=sorted(models))
+        raise ProxyException(message='This key may only call inference routes', type='auth_error', param='route', code=403)
+    return UserAPIKeyAuth(user_id=user, user_role=LitellmUserRoles.INTERNAL_USER,
+                         api_key=user, models=sorted(models), metadata=metadata)
 
 
 def _require_chatgpt_signin():

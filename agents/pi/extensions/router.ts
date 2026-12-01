@@ -8,9 +8,8 @@
  * - Escalation only: once a session is on the cloud model it stays there, because
  *   moving a long conversation back makes the Orin prefill it cold for minutes.
  *   `/route low|high|auto` overrides.
- * - The cloud model is used only in repositories listed in `cloud_repos` and,
- *   unless started with --allow-cloud, after a confirmation (ADR 0005: code
- *   leaves the host). Without a dialog (print mode) the session stays local.
+ * - The launcher enables cloud routing only after consent and a current repository grant.
+ *   The gateway checks the grant again before sending code outside the host.
  * - Each user-turn decision is logged as metadata (scores and rule names, never
  *   prompt text) for tuning the rules.
  *
@@ -96,6 +95,9 @@ export interface Decision {
 
 /** Tier for a message the user wrote; pure so the rules are testable without pi. */
 export function decide(text: string, state: RouterState | undefined, config: RouterConfig): Decision {
+	if (!config.cloudAllowed && (state?.tier === "high" || state?.lock === "high")) {
+		return { tier: "low", ask: false, why: "cloud not allowed for this repository" };
+	}
 	if (state?.lock) return { tier: state.lock, ask: false, why: "manual" };
 	if (state?.tier === "high") return { tier: "high", ask: false, why: "sticky" };
 	const { score: value, reasons } = score(text);
@@ -123,6 +125,8 @@ export default function (pi: ExtensionAPI) {
 		if (!model) throw new Error(`router: ${config.provider}/${id} is not configured`);
 		return model;
 	};
+	const permitted = (model: ModelRoute<RouterState>["model"] | undefined, ctx: ExtensionContext) =>
+		model && (config.cloudAllowed || model.id !== config.high) ? model : physical(ctx, "low");
 	const log = (entry: object) => {
 		if (!config.log) return;
 		try {
@@ -143,11 +147,11 @@ export default function (pi: ExtensionAPI) {
 		async route(request, ctx): Promise<ModelRoute<RouterState>> {
 			const level = request.thinkingLevel;
 			if (request.reason === "direct") {
-				return { model: request.previous?.model ?? physical(ctx, "low"), thinkingLevel: level };
+				return { model: permitted(request.previous?.model, ctx), thinkingLevel: level };
 			}
 			const sticky = request.failed ?? request.previous;
 			if (request.reason !== "user" && sticky) {
-				return { model: sticky.model, thinkingLevel: sticky.thinkingLevel ?? level };
+				return { model: permitted(sticky.model, ctx), thinkingLevel: sticky.thinkingLevel ?? level };
 			}
 			let state = request.state;
 			if (pendingLock && request.reason === "user") {
@@ -196,7 +200,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (choice === "high" && !config.cloudAllowed) {
-				ctx.ui.notify(`cloud model not allowed in ${config.repo} (agents/pi/router.json)`, "error");
+				ctx.ui.notify(`cloud model not allowed in ${config.repo} (agents/execution.yml)`, "error");
 				return;
 			}
 			pendingLock = choice;

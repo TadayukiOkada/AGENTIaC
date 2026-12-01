@@ -185,7 +185,8 @@ class SignatureTests(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, self.root / path)
         for path in ('gateway/gateway_callbacks.py', 'gateway/task_policy.py', 'gateway/identity_policy.py',
-                     'gateway/chatgpt_auth.py', 'requirements-gateway.lock'):
+                     'gateway/chatgpt_auth.py', 'gateway/cloud_session.py', 'src/agentiac/repo_policy.py',
+                     'requirements-gateway.lock'):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, self.root / path)
         (self.root / 'secrets').mkdir()         # the signature reads the file; a clean clone has no real one to copy
