@@ -23,7 +23,7 @@ import yaml
 from agentiac import backend_lifecycle as lifecycle_rules
 from agentiac import backend_names
 from agentiac import components as components_rules
-from agentiac import paths
+from agentiac import paths, repo_policy
 from agentiac import retention as retention_rules
 from agentiac.errors import explain
 
@@ -50,7 +50,7 @@ class Declared:
 
     def __init__(self, root, nodes, profiles, backends, route, gateway_models, components, retention, agents,
                  pi_models, router, group_vars=None, gateway_config=None, backend_lifecycle=None,
-                 backend_legacy_names=None, backend_lifecycle_evidence=None):
+                 backend_legacy_names=None, backend_lifecycle_evidence=None, execution=None):
         self.backend_lifecycle = backend_lifecycle  # display-only; None for older roots
         self.backend_lifecycle_evidence = backend_lifecycle_evidence or {}
         self.backend_legacy_names = backend_legacy_names or {}
@@ -66,6 +66,7 @@ class Declared:
         self.retention = retention              # infra/retention.yml entries; {} until T5.1 lands
         self.agents = agents                    # agents/agents.yml entries; [] until T12.2
         self.pi_models = pi_models              # agents/pi/models.json ids
+        self.execution = execution
         self.router = router                    # agents/pi/router.json
 
     @property
@@ -235,6 +236,7 @@ def load(root=None):
     gateway_models = [m['model_name'] for m in gateway_config['model_list']]
     pi_models = [m['id'] for m in json.loads((root / 'agents/pi/models.json').read_text())['providers']['local-infra']['models']]
     router = json.loads((root / 'agents/pi/router.json').read_text())
+    execution = repo_policy.read(root)
     lifecycle = lifecycle_rules.load(root)
     evidence_files = {entry['evidence']: (root / entry['evidence']).is_file()
                       for entry in (lifecycle or {}).get('backends', {}).values()}
@@ -243,12 +245,15 @@ def load(root=None):
                     _yaml_list(root / 'agents/agents.yml'), pi_models, router,
                     (inventory['all'].get('vars') or {}), gateway_config=gateway_config,
                     backend_lifecycle=lifecycle, backend_legacy_names=backend_names.legacy(root),
-                    backend_lifecycle_evidence=evidence_files)
+                    backend_lifecycle_evidence=evidence_files, execution=execution)
 
 
 def references(declared):
     """Every dangling cross-file reference as 'where: what' strings; empty means the graph is sound."""
     problems = setting_problems(declared.vars) + former_name_problems(declared.nodes)
+    execution = getattr(declared, 'execution', None)
+    if execution is not None or (Path(declared.root) / repo_policy.EXECUTION).exists():
+        problems += repo_policy.problems(execution, repo_policy.subscription_aliases(declared.gateway_config))
 
     def dangling(where, what, known):
         if what not in known:

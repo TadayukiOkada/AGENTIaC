@@ -68,6 +68,7 @@ test_rename_core
 test_repo
 test_repo_budget
 test_repo_output_limit
+test_repo_policy
 test_repo_recovery
 test_restore
 test_restore_document

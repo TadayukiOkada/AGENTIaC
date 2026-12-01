@@ -37,7 +37,8 @@ OUT = ROOT / 'artifacts/gateway'
 # Besides the rendered configuration, what each gateway process reads at start. The lock stands for the code in
 # .venv-gateway: without it a new LiteLLM would be installed and never loaded.
 _CALLBACKS = ('gateway/gateway_callbacks.py', 'gateway/task_policy.py', 'gateway/identity_policy.py',
-              'gateway/chatgpt_auth.py', 'secrets/gateway.env', 'requirements-gateway.lock')
+              'gateway/chatgpt_auth.py', 'gateway/cloud_session.py', 'src/agentiac/repo_policy.py',
+              'secrets/gateway.env', 'requirements-gateway.lock')
 SOURCES = {'gateway': _CALLBACKS, 'chatgpt': ('gateway/chatgpt.yaml', *_CALLBACKS)}
 
 

@@ -16,15 +16,14 @@ own auth: custom_auth returns None for it and the request is authenticated exact
 before this file existed. The cloud alias is not a rendered local-coder alias, so the
 task key cannot reach it: that was the ADR 0005 `cloud_repos` bypass IP-01 measured.
 
-The daily interactive agent carries one of two code keys instead of the master key (F01): both are limited to
-the same inference routes, the code key to every local alias and the code cloud key to those plus the
-subscription alias, which leaves the host and spends the owner's subscription.
+The daily interactive agent uses the local code key or a short-lived capability.
+A capability adds only the subscription alias named in its active grant.
 """
 import secrets
 
 TASK_USER = 'agent-task'  # the user_id custom_auth stamps on the task key
 CODE_USER = 'agent-code'              # the daily agent's key: every local alias
-CODE_CLOUD_USER = 'agent-code-cloud'  # the same plus the subscription alias
+CODE_CLOUD_USER = 'agent-code-cloud'
 CODE_USERS = frozenset({CODE_USER, CODE_CLOUD_USER})
 INFERENCE_ROUTES = frozenset({'/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/completions'})
 
@@ -44,7 +43,7 @@ def route_allowed(path):
 
 def model_allowed(model, allowed):
     """The pinned alias list; checked in the pre-call hook, where the requested model is known."""
-    return model in allowed
+    return isinstance(model, str) and model in allowed
 
 
 def key_user(api_key, keys):
@@ -55,6 +54,9 @@ def key_user(api_key, keys):
     return None
 
 
-def code_aliases(user, local, subscription):
-    """What a code key may call: every local alias, and the subscription aliases for the cloud key only."""
-    return set(local) | (set(subscription) if user == CODE_CLOUD_USER else set())
+def code_aliases(user, local, subscription, grant_alias=None):
+    """Permit local aliases and, for cloud capability users, one current subscription alias."""
+    local_aliases = set(local) - set(subscription)
+    if user == CODE_CLOUD_USER and grant_alias in subscription:
+        local_aliases.add(grant_alias)
+    return local_aliases

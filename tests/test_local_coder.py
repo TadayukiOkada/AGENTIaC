@@ -951,11 +951,10 @@ class SmokeTests(unittest.TestCase):
 
 
 class CodeKeyTests(unittest.TestCase):
-    def test_the_cloud_key_only_where_the_cloud_alias_is_reachable(self):
-        self.assertEqual(agent.code_key_name('local-coder', False), 'LITELLM_CODE_KEY')
-        self.assertEqual(agent.code_key_name('router', False), 'LITELLM_CODE_KEY')
-        self.assertEqual(agent.code_key_name('router', True), 'LITELLM_CODE_CLOUD_KEY')
-        self.assertEqual(agent.code_key_name('cloud-gpt-sol', False), 'LITELLM_CODE_CLOUD_KEY')
+    def test_a_local_only_launch_reads_only_the_local_key(self):
+        with mock.patch.object(agent, 'read_key', return_value='local-fixture') as read:
+            self.assertEqual(agent.launch_key(None, ROOT, 'session-fixture', False), 'local-fixture')
+        read.assert_called_once_with(agent.ROOT / 'secrets/gateway.env', 'LITELLM_CODE_KEY')
 
     def test_the_agent_never_passes_the_master_key_and_points_pi_at_the_code_key(self):
         source = (ROOT / 'scripts/agent.py').read_text()

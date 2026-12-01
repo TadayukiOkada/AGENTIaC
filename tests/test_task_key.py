@@ -68,9 +68,11 @@ class PolicyTests(unittest.TestCase):
             self.assertIsNone(task_policy.key_user(configured, unset))
             self.assertEqual(task_policy.key_user(cloud, unset), task_policy.CODE_CLOUD_USER)
 
-    def test_only_the_code_cloud_key_reaches_the_subscription_alias(self):
-        self.assertEqual(task_policy.code_aliases(task_policy.CODE_USER, {'a'}, {'cloud'}), {'a'})
-        self.assertEqual(task_policy.code_aliases(task_policy.CODE_CLOUD_USER, {'a'}, {'cloud'}), {'a', 'cloud'})
+    def test_only_a_capability_can_add_its_approved_subscription_alias(self):
+        local, subscription = {'a', 'cloud'}, {'cloud', 'other-cloud'}
+        self.assertEqual(task_policy.code_aliases(task_policy.CODE_USER, local, subscription, 'cloud'), {'a'})
+        self.assertEqual(task_policy.code_aliases(task_policy.CODE_CLOUD_USER, local, subscription), {'a'})
+        self.assertEqual(task_policy.code_aliases(task_policy.CODE_CLOUD_USER, local, subscription, 'cloud'), {'a', 'cloud'})
 
 
 class WiringTests(unittest.TestCase):
@@ -103,10 +105,10 @@ class WiringTests(unittest.TestCase):
         hook = ast.unparse(functions['async_pre_call_hook'])
         self.assertLess(hook.index('model_allowed'), hook.index('SUBSCRIPTION'))
 
-    def test_the_callbacks_authenticate_the_two_code_keys(self):
+    def test_the_callbacks_authenticate_local_key_and_scoped_capability(self):
         source = CALLBACKS.read_text()
         for needle in ("os.environ.get('LITELLM_CODE_KEY')", "os.environ.get('LITELLM_CODE_CLOUD_KEY')",
-                       'task_policy.CODE_USERS'):
+                       'task_policy.CODE_USERS', 'cloud_session.decode', 'cloud_session.verify'):
             self.assertIn(needle, source)
 
     def test_the_task_aliases_are_the_rendered_local_coder_set(self):
