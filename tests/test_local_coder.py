@@ -302,6 +302,7 @@ class LocalAnyTests(unittest.TestCase):
         child = SimpleNamespace(parent=SimpleNamespace(name='104'), read_bytes=mock.Mock(
             return_value=b'AGENTIAC_PI_MODEL=workera-worker\0AGENTIAC_PI_PID=103\0'))
         with mock.patch.object(Path, 'glob', return_value=[own, unreadable, vanished, pi, child]) as glob, \
+                mock.patch.object(agent, 'process_start', return_value=None), \
                 mock.patch.object(os, 'getpid', return_value=100):
             self.assertEqual(list(agent.process_envs()),
                              [{'AGENTIAC_PI_MODEL': 'workera-worker', 'AGENTIAC_PI_PID': '103'}])   # no key is kept
@@ -372,13 +373,27 @@ class LocalAnyTests(unittest.TestCase):
         alive = str(os.getpid())
         (agent.PICKS / alive).write_text(json.dumps({'AGENTIAC_PI_MODEL': 'workera-worker', 'time': now}))
         self.assertEqual([p['AGENTIAC_PI_MODEL'] for p in agent.pending_picks(set(), now)], ['workera-worker'])
-        self.assertEqual(agent.pending_picks({alive}, now), [])            # the session itself now counts
+        self.assertEqual(agent.pending_picks({(alive, agent.process_start(alive))}, now), [])            # the session itself now counts
         self.assertTrue((agent.PICKS / alive).exists())
         self.assertEqual(agent.pending_picks(set(), now + agent.PICK_TTL_S + 1), [])     # too old: removed
         self.assertFalse((agent.PICKS / alive).exists())
         (agent.PICKS / '999999999').write_text(json.dumps({'AGENTIAC_PI_MODEL': 'workera-worker', 'time': now}))
         self.assertEqual(agent.pending_picks(set(), now), [])              # launcher gone: removed
         self.assertFalse((agent.PICKS / '999999999').exists())
+
+    def test_live_run_supersedes_pending_pick_and_pid_reuse_invalidates_it(self):
+        agent.PICKS.mkdir()
+        record = agent.PICKS / '123'
+        record.write_text(json.dumps({'AGENTIAC_PI_MODEL': 'workera-worker', 'time': 100, 'start': '11'}))
+        running = dict(self.pi_env('workera-worker', pid='123'), start='11',
+                       PI_CODING_AGENT_DIR=str(agent.runs_directory() / 'run'))
+        with mock.patch.object(agent, 'process_start', return_value='11'):
+            self.assertEqual(len(agent.pending_picks(set(), 101)), 1)
+            self.assertEqual(agent.pending_picks({('123', '11')}, 101), [])
+            self.assertEqual(agent.count_local_sessions([running], self.MODELS, self.NODES)['workera-worker'], 1)
+        with mock.patch.object(agent, 'process_start', return_value='12'):
+            self.assertEqual(agent.pending_picks(set(), 101), [])
+        self.assertFalse(record.exists())
 
     def test_default_pool_is_the_dedicated_node_worker_models_in_declared_order(self):
         tracked = ('small-local', 'workerb-worker', 'workere-worker-q2', 'workerd-worker', 'gpu-box-1-worker',
@@ -420,6 +435,7 @@ class LocalAnyTests(unittest.TestCase):
                     mock.patch.object(sys, 'argv', ['agent.py', '--repo', tmp, '--alias', 'local-any', '--resume']), \
                     mock.patch.object(agent, 'latest_session', return_value=(session, root)), \
                     mock.patch.object(agent, 'toplevel', return_value=root), \
+                    mock.patch.object(agent, 'repo_identity', return_value=root / '.git'), \
                     mock.patch.object(agent, 'pick_local_alias', return_value='workerb-worker') as pick, \
                     mock.patch.object(agent, 'target', return_value=None), \
                     mock.patch.object(agent, 'read_key', return_value='fake-key'), \
@@ -432,10 +448,11 @@ class LocalAnyTests(unittest.TestCase):
             _, argv, env = launch.call_args.args
             self.assertEqual(env['AGENTIAC_PI_MODEL'], 'workerb-worker')
             self.assertEqual(env['AGENTIAC_PI_PID'], str(os.getpid()))  # execve keeps the PID
-            self.assertEqual(env['PI_CODING_AGENT_DIR'], str(state))
+            run = Path(env['PI_CODING_AGENT_DIR'])
+            self.assertEqual(run.parent, state.with_name('runs'))
             self.assertEqual(argv[argv.index('--model') + 1], 'workerb-worker')
             self.assertEqual(argv[argv.index('--session') + 1], str(session))
-            saved = json.loads((state / 'models.json').read_text())
+            saved = json.loads((run / 'models.json').read_text())
             self.assertEqual(saved['providers']['local-infra']['models'], [models[1]])
             self.assertIn('pi -> workerb-worker', stderr.getvalue())
 
@@ -511,19 +528,20 @@ class ResumeTests(unittest.TestCase):
                 path.write_text(json.dumps({'type': 'session', 'cwd': str(saved)}) + '\n')
             os.utime(old, (100, 100))
             os.utime(new, (200, 200))
-            with mock.patch.object(agent, 'toplevel', return_value=saved):
-                self.assertEqual(agent.latest_session(root), (new, saved))
+            with mock.patch.object(agent, 'repo_identity', return_value=saved):
+                self.assertEqual(agent.latest_session(root, saved), (new, saved))
+                self.assertEqual(agent.latest_session(root, saved, 'old'), (old, saved))
 
-    def test_missing_or_invalid_latest_session_is_not_silently_skipped(self):
+    def test_missing_or_invalid_sessions_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with self.assertRaisesRegex(SystemExit, 'no saved pi sessions'):
-                agent.latest_session(root)
+                agent.latest_session(root, root)
             sessions = root / 'sessions'
             sessions.mkdir()
             (sessions / 'bad.jsonl').write_text(json.dumps({'type': 'session', 'cwd': '/not/a/worktree'}) + '\n')
-            with self.assertRaisesRegex(SystemExit, 'saved worktree is missing'):
-                agent.latest_session(root)
+            with self.assertRaisesRegex(SystemExit, 'available worktree'):
+                agent.latest_session(root, root)
 
 
 class BorrowEngineOptionTests(SyntheticSiteMixin, unittest.TestCase):
