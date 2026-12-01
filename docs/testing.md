@@ -4,6 +4,24 @@ Local development checks are documented in [Development](development.md). Shared
 evaluations retain explicit operator approval gates; this guide documents the existing
 commands and verification contracts.
 
+## Core test registration
+
+Run `make example-check PYTHON=.venv/bin/python` from the Core checkout. The
+`check-manifest` prerequisite compares tracked Core test modules against
+`tests/example-site.txt` before the suite runs. Register each new module once.
+Omit the interpreter for the control environment or use
+`.venv-dashboard/bin/python` for dashboard dependencies. All tracked Core
+modules currently run in this suite. Any future exception needs a named CI
+workflow and job, a reason, and a corresponding check in the manifest validator.
+
+The retirement suite runs its mocked staging tests by default. To include the
+tests that move and remove files in a local scratch directory, use a development
+host with passwordless sudo and run:
+
+```sh
+AGENTIAC_PRIVILEGED_TEST=1 make example-check PYTHON=.venv/bin/python
+```
+
 ## Validation layers
 
 | Layer | What it establishes | Limits |

@@ -6,18 +6,19 @@
 # Docker's nanosecond timestamps), so an older interpreter fails for that reason alone; the guard below says
 # so instead of leaving four misleading failures. Override with PYTHON=... only on a 3.12 or newer.
 PYTHON ?= .venv/bin/python
-ANSIBLE = ANSIBLE_CONFIG=infra/ansible.cfg .venv/bin/ansible-playbook -i infra/inventory.yml
+ANSIBLE = ANSIBLE_CONFIG=infra/ansible.cfg .venv/bin/ansible-playbook
+INVENTORY ?= infra/inventory.yml
 COMPLETIONS = $(HOME)/.local/share/bash-completion/completions
 # infra/retention.yml is declared state, not a playbook (PA §7.1): the Makefile and tests/test_iac.py leave
 # both it and infra/components.yml out, and src/agentiac/retention.py is what reads it.
 PLAYBOOKS = $(filter-out infra/inventory.yml infra/components.yml infra/retention.yml,$(wildcard infra/*.yml))
-.PHONY: check install lint site-lint split-check example-check publish-scan rename-check
+.PHONY: check install lint site-lint split-check example-check check-manifest publish-scan rename-check
 check:
 	@$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info[:2] >= (3, 12) else "agentiac check needs Python 3.12 or newer; this is %d.%d. The bootstrap makes .venv with it (docs/operations.md) and it is this Makefile default." % sys.version_info[:2])'
 	@# The lock, the journal and the claim records go to a temporary directory, never this checkout's artifacts/ (D2.3).
 	state=$$(mktemp -d) && { AGENTIAC_STATE_ROOT=$$state PYTHONPATH=src $(PYTHON) -m unittest discover -s tests -v; code=$$?; rm -rf "$$state"; exit $$code; }
 	$(PYTHON) -c "import ast,pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('scripts').glob('*.py')]"
-	for playbook in $(PLAYBOOKS); do $(ANSIBLE) $$playbook --syntax-check || exit 1; done
+	for playbook in $(PLAYBOOKS); do $(ANSIBLE) -i $(INVENTORY) $$playbook --syntax-check || exit 1; done
 	git diff --check
 # Needs .venv-lint: uv venv --python 3.12 .venv-lint && uv pip install --python .venv-lint/bin/python -r requirements-lint.lock
 lint:
@@ -30,15 +31,20 @@ site-lint:
 # A failure that names a missing file is a code path reached through the wrong root (paths.locate, D7.1).
 split-check:
 	$(PYTHON) scripts/split-rehearsal.py --check
-# The class A and B tests against the example site (D8.3): tests/example-site.txt lists them, with the interpreter a
-# module needs when it is not $(PYTHON). This is what the core's CI runs once the core is published (M9).
-example-check:
+check-manifest:
+	$(PYTHON) tests/test_check_manifest.py
+
+# CI runs this suite against the example site. The manifest selects each module's interpreter.
+example-check: check-manifest
 	@state=$$(mktemp -d) && site=$$(pwd)/examples/site && code=0 && \
 	while read -r module python; do \
-	  case "$$module" in ''|'#'*) continue;; esac; \
+	  case "$$module" in ''|'#'*|test_check_manifest) continue;; esac; \
 	  AGENTIAC_ROOT=$$site AGENTIAC_STATE_ROOT=$$state PYTHONPATH=src $${python:-$(PYTHON)} -m unittest discover -s tests -p "$$module.py" || code=1; \
 	done < tests/example-site.txt; \
 	rm -rf "$$state"; exit $$code
+	$(PYTHON) -c "import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('scripts').glob('*.py')]"
+	for playbook in $(PLAYBOOKS); do $(ANSIBLE) -i examples/site/infra/inventory.yml $$playbook --syntax-check || exit 1; done
+	git diff --check
 # Completion is generated on first <Tab>, so it follows the current commands and inventory.
 # Is the core tree fit to publish (D6.7 item 2)? A split rehearsal, then on its core tree: the site-literal test against
 # the site, the dated-line grep (only m9-dated-lines.md's data lines may remain) and gitleaks. Needs the pinned gitleaks:
