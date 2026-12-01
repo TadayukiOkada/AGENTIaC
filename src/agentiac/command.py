@@ -106,7 +106,10 @@ def code(args):
     argv = script('agent.py', '--repo', str(Path(args.repo).resolve()), '--alias', args.model)
     argv += ['--allow-cloud'] * args.allow_cloud + ['--in-place'] * args.in_place + ['--loop-guard'] * args.loop_guard
     argv += ['--thinking', args.thinking] if args.thinking else []
-    argv += ['--resume'] if args.resume else []
+    if args.resume:
+        argv.append('--resume')
+    if args.resume_id is not None:
+        argv += ['--resume-id', args.resume_id]
     pi = (['-p', args.prompt] if args.prompt else []) + args.extra
     return argv + (['--', *pi] if pi else [])
 
@@ -1066,7 +1069,7 @@ def build_parser(former=True):
 
     p = sub.add_parser('code', help='start pi in a new worktree of REPO',
                        description='Start pi on a gateway alias in a new git worktree of REPO '
-                                   '(~/agent-worktrees/<repo>-<time>, branch agent/<time>); '
+                                   '(~/agent-worktrees/<repo>-<time>-<suffix>, branch agent/<time>-<suffix>); '
                                    'pi arguments go after --.')
     p.add_argument('repo', nargs='?', default='.', help='git repository (default: this directory)')
     offer_node_first(p.add_argument('-m', '--model', default='local-coder', choices=code_aliases(), metavar='ALIAS',
@@ -1075,7 +1078,9 @@ def build_parser(former=True):
     p.add_argument('-p', '--prompt', help='run this one prompt and exit (pi print mode)')
     p.add_argument('--allow-cloud', action='store_true', help='router: escalate without asking (allowed repositories only)')
     p.add_argument('--in-place', action='store_true', help='edit REPO directly instead of a new worktree')
-    p.add_argument('--resume', action='store_true', help='resume the most recently modified pi session in its saved worktree')
+    resume = p.add_mutually_exclusive_group()
+    resume.add_argument('--resume', action='store_true', help='resume the most recent saved pi session for REPO')
+    resume.add_argument('--resume-id', metavar='ID', help='resume this exact pi session ID for REPO')
     p.add_argument('--loop-guard', action='store_true', help='stop pi after repeated near-identical bash commands')
     p.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high'],
                    help="starting thinking level (default: the target's thinking_start, Spark and Gyro-M medium, else off; "

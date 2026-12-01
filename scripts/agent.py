@@ -1,34 +1,37 @@
 #!/usr/bin/env python3
 """Start pi against a local gateway alias in a fresh git worktree of REPO.
 
-The worktree gets its own branch (agent/<timestamp>) so the user's checkout and
+The worktree gets its own branch (agent/<timestamp>-<suffix>) so the user's checkout and
 uncommitted changes are never touched; review and merge the branch yourself.
-pi state (models.json, sessions) lives in artifacts/agents/pi-daily, separate
-from any personal pi configuration.
+Each launch gets its own pi agent directory under artifacts/agents/runs.
+Saved sessions from the older pi-daily directory can still be resumed.
 The local-any alias selects a worker once per launch, including on resume.
 When resume picks a different worker, the old node's prefix cache is not reused.
 """
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import uuid
 
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / 'src'))
 from agentiac import paths  # noqa: E402
 ROOT = paths.root()
 sys.path.insert(0, str(CODE / 'scripts'))
-from agentiac import route_aliases
+from agentiac import route_aliases, sessions
 from agentiac.secrets import read_key  # noqa: E402
 from agentiac.adapters import EXTENSIONS, NODE, PI, PI_TREE, gateway  # noqa: E402  the pinned install is one fact (U4)
 import route  # noqa: E402
 from agentiac.errors import command as cli_name  # noqa: E402
 
-STATE = ROOT / 'artifacts/agents/pi-daily'
+STATE = ROOT / sessions.PI_STATE
 WORKTREES = Path.home() / 'agent-worktrees'
 # local-any: a launcher records its pick here until its pi session is visible in /proc, so a launch that is still
 # creating its worktree counts too (T: two launches at once must not both see an idle pool).
@@ -59,8 +62,7 @@ def compaction(models):
     the window, because reserveTokens is also what makes pi compact early (at contextWindow -
     reserveTokens) and a model must keep room to work.
 
-    Every model is sized, thinking switch or not: settings.json is one file shared by every
-    session of the agent dir, so a model left out inherits the last session's block. A 16K
+    Every model is sized, thinking switch or not. A 16K
     window under Spark's 32K reserve has a trigger below zero and compacts at every check. With
     several models (the router runs a low and a high one) the tightest of each wins.
     """
@@ -68,32 +70,34 @@ def compaction(models):
             'keepRecentTokens': min(min(12000, m['contextWindow'] // 8) for m in models)}
 
 
-def write_settings(state, block):
-    """Put the compaction BLOCK and the HTTP idle timeout into the agent dir's settings.json, leaving every other key alone.
+def atomic_json(path, data):
+    """Publish a complete private JSON file in one rename."""
+    stream = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, indent=2)
+            stream.write('\n')
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
-    artifacts/ is gitignored, so a re-claim or a fresh host would otherwise lose the settings
-    that make pi compact before the context is full and survive a cold prefill over 300 s. An
-    unreadable file is reported, never overwritten: pi would only report the same load error, and
-    the user's own settings are not agentiac's to discard.
-    """
+
+def write_settings(state, block, *, inherit=None):
+    """Start from the saved preferences and apply pi settings for these models."""
     path = state / 'settings.json'
-    settings = {}
-    if path.exists():
-        try:
-            settings = json.loads(path.read_text())
-        except ValueError as error:
-            raise SystemExit(f'{path} is not valid JSON ({error}); fix or remove it, agentiac will not overwrite it')
-        if not isinstance(settings, dict):
-            raise SystemExit(f'{path} must contain a JSON object; fix or remove it, agentiac will not overwrite it')
-    changed = False
-    if settings.get('compaction') != block:
-        settings['compaction'] = block
-        changed = True
-    if settings.get('httpIdleTimeoutMs') != HTTP_IDLE_TIMEOUT_MS:
-        settings['httpIdleTimeoutMs'] = HTTP_IDLE_TIMEOUT_MS
-        changed = True
-    if changed:
-        path.write_text(json.dumps(settings, indent=2) + '\n')
+    source = (inherit or state) / 'settings.json'
+    try:
+        settings = json.loads(source.read_text())
+    except FileNotFoundError:
+        settings = {}
+    except ValueError as error:
+        raise SystemExit(f'{source} is not valid JSON ({error}); fix or remove it') from error
+    if not isinstance(settings, dict):
+        raise SystemExit(f'{source} must contain a JSON object; fix or remove it')
+    settings['compaction'] = block
+    settings['httpIdleTimeoutMs'] = HTTP_IDLE_TIMEOUT_MS
+    atomic_json(path, settings)
 
 
 def target(alias):
@@ -150,6 +154,15 @@ def session_env(pid, raw):
     return {key: env[key] for key in ('AGENTIAC_PI_MODEL', 'AGENTIAC_PI_PID', 'PI_CODING_AGENT_DIR') if key in env}
 
 
+def process_start(pid):
+    """Linux start ticks distinguish a live launcher from a reused PID."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+        return stat.rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
 def process_envs():
     """Yield the environments of running pi sessions (readable Linux processes), excluding this launcher."""
     if not Path('/proc').is_dir():
@@ -161,36 +174,42 @@ def process_envs():
         pid = environ.parent.name
         if pid == own_pid:
             continue
+        before = process_start(pid)
         try:
             raw = environ.read_bytes()
         except OSError:
             continue
         env = session_env(pid, raw) if raw else None
         if env is not None:
+            start = process_start(pid)
+            if before != start:
+                continue
+            if start is not None:
+                env['start'] = start
             yield env
 
 
 def pending_picks(visible, now=None):
-    """Picks recorded by launchers whose pi session is not visible yet; stale records are removed.
-
-    A record counts while its PID is alive, not yet a visible session, and younger than PICK_TTL_S (a PID reused by an
-    unrelated process does not keep a pick alive forever).
-    """
+    """Count live picks until the same process is visible as a pi session."""
     now = now if now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
     found = []
     for record in PICKS.glob('[0-9]*'):
         try:
             pick = json.loads(record.read_text())
-        except (OSError, ValueError):
-            pick = {}
-        pid = record.name
-        alive = Path(f'/proc/{pid}').exists()
-        if not alive or now - float(pick.get('time', 0)) > PICK_TTL_S or not pick.get('AGENTIAC_PI_MODEL'):
+            alias = pick['AGENTIAC_PI_MODEL']
+            age = now - float(pick['time'])
+            start = process_start(record.name)
+            valid = (isinstance(alias, str) and bool(alias) and start is not None
+                     and 0 <= age <= PICK_TTL_S and pick.get('start', start) == start)
+        except (OSError, ValueError, TypeError, KeyError):
+            valid = False
+        if not valid:
             record.unlink(missing_ok=True)
             continue
-        if pid not in visible:
-            found.append({'AGENTIAC_PI_MODEL': pick['AGENTIAC_PI_MODEL'], 'AGENTIAC_PI_PID': pid,
-                          'PI_CODING_AGENT_DIR': str(STATE)})
+        pid = record.name
+        if (pid, start) not in visible:
+            found.append({'AGENTIAC_PI_MODEL': alias, 'AGENTIAC_PI_PID': pid,
+                          'PI_CODING_AGENT_DIR': str(STATE), 'start': start})
     return found
 
 
@@ -222,9 +241,14 @@ def count_local_sessions(envs, pool, nodes, local_coder=None):
     for alias in pool:
         members.setdefault(worker_node(alias, nodes), []).append(alias)
     nodes_of = {}
+    runs = runs_directory()
     for env in envs:
         alias = env.get('AGENTIAC_PI_MODEL')
-        if env.get('PI_CODING_AGENT_DIR') != str(STATE) or not alias:
+        directory = env.get('PI_CODING_AGENT_DIR')
+        if not directory or not alias:
+            continue
+        agent_dir = Path(directory)
+        if agent_dir != STATE and agent_dir.parent != runs:
             continue
         if alias not in nodes_of:
             nodes_of[alias] = session_node(alias, nodes, local_coder)
@@ -244,11 +268,12 @@ def pick_local_alias(tracked_models, nodes):
     with (STATE / 'local-any.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)      # one pick at a time, so the second launcher sees the first one's record
         envs = list(process_envs())
-        envs += pending_picks({env.get('AGENTIAC_PI_PID') for env in envs})
+        envs += pending_picks({(env.get('AGENTIAC_PI_PID'), env.get('start')) for env in envs})
         counts = count_local_sessions(envs, pool, nodes, resolved[1] if resolved else None)
         alias = min(pool, key=counts.__getitem__)
-        (PICKS / str(os.getpid())).write_text(json.dumps(
-            {'AGENTIAC_PI_MODEL': alias, 'time': datetime.datetime.now(datetime.timezone.utc).timestamp()}))
+        pid = str(os.getpid())
+        atomic_json(PICKS / pid, {'AGENTIAC_PI_MODEL': alias, 'start': process_start(pid),
+                                 'time': datetime.datetime.now(datetime.timezone.utc).timestamp()})
     sessions = ', '.join(f'{worker}={count}' for worker, count in counts.items())
     print(f'local-any: picked {alias} (sessions: {sessions})', file=sys.stderr)
     return alias
@@ -316,25 +341,64 @@ def worktree(top, name):
     return path
 
 
-def latest_session(state):
-    """Return the latest saved session and its original worktree, without changing either."""
-    sessions = list((state / 'sessions').rglob('*.jsonl'))
-    if not sessions:
-        raise SystemExit('no saved pi sessions found')
-    session = max(sessions, key=lambda p: (p.stat().st_mtime_ns, str(p)))
-    try:
-        with session.open(encoding='utf-8') as f:
-            header = json.loads(f.readline())
-        if header.get('type') != 'session' or not isinstance(header.get('cwd'), str):
-            raise ValueError('missing session cwd')
-        cwd = Path(header['cwd'])
+def runs_directory(state=None):
+    return (state or STATE).with_name(Path(sessions.RUNS).name)
+
+
+def repo_identity(repo):
+    result = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f'{repo} is not a git repository')
+    return Path(result.stdout.rstrip('\n')).resolve()
+
+
+def latest_session(state, repo, identifier=None):
+    """Find a session within this Git repository, including its linked worktrees."""
+    candidates = []
+    runs = runs_directory(state).resolve()
+    eligible_runs = {}
+    repositories = {}
+    for path in sessions.transcript_paths(state, runs) or ():
+        if path.is_relative_to(runs):
+            run = runs / path.relative_to(runs).parts[0]
+            if run not in eligible_runs:
+                try:
+                    metadata = json.loads((run / 'launch.json').read_text())
+                    eligible_runs[run] = (metadata['schema_version'] == 1 and metadata['id'] == run.name
+                                          and metadata['git_common_dir'] == str(repo))
+                except (OSError, ValueError, KeyError, TypeError):
+                    eligible_runs[run] = False
+            if not eligible_runs[run]:
+                continue
+        header = sessions.session_header(path)
+        session_id = sessions.session_id(path, header)
+        if identifier is not None and identifier != session_id:
+            continue
+        value = header.get('cwd')
+        if not isinstance(value, str):
+            continue
+        cwd = Path(value)
         if not cwd.is_absolute() or not cwd.is_dir():
-            raise ValueError('saved worktree is missing')
-        if toplevel(cwd) != cwd.resolve():
-            raise ValueError('saved cwd is not a git worktree root')
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        raise SystemExit(f'cannot resume {session}: {error}') from error
-    return session, cwd.resolve()
+            continue
+        try:
+            cwd = cwd.resolve(strict=True)
+            order = sessions.session_order(path, session_id)
+        except (OSError, RuntimeError):
+            continue
+        if cwd not in repositories:
+            try:
+                repositories[cwd] = repo_identity(cwd)
+            except (OSError, SystemExit):
+                repositories[cwd] = None
+        if repositories[cwd] == repo:
+            candidates.append((order, path, cwd))
+    if not candidates:
+        if identifier is not None:
+            raise SystemExit(f'no saved pi session with ID {identifier!r} for this repository')
+        raise SystemExit('no saved pi sessions for this repository with an available worktree')
+    _, path, cwd = max(candidates)
+    return path, cwd
 
 
 def code_key_name(alias, cloud_allowed):
@@ -342,37 +406,13 @@ def code_key_name(alias, cloud_allowed):
     return 'LITELLM_CODE_CLOUD_KEY' if alias == 'cloud-gpt-sol' or (alias == 'router' and cloud_allowed) else 'LITELLM_CODE_KEY'
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--repo', type=Path, required=True)
-    parser.add_argument('--alias', default='local-coder',
-                        help='gateway alias (default local-coder), local-any for the least busy worker, '
-                             'or router for rule-based escalation')
-    parser.add_argument('--allow-cloud', action='store_true',
-                        help='router: escalate to the cloud model without asking (repository must be in agents/pi/router.json)')
-    parser.add_argument('--in-place', action='store_true', help='work in REPO directly instead of a new worktree')
-    parser.add_argument('--resume', action='store_true', help='resume the most recent saved pi session in its worktree')
-    parser.add_argument('--loop-guard', action='store_true',
-                        help='load agents/pi/extensions/loop-guard.ts (stops repeated near-identical bash commands)')
-    parser.add_argument('--thinking', choices=THINKING,
-                        help="pi's starting thinking level (local-coder: the target's thinking_start, else off); "
-                             '/thinking changes it when the model has a switch')
-    parser.add_argument('pi_args', nargs=argparse.REMAINDER, help='extra pi arguments after --')
-    args = parser.parse_args()
-    os.umask(0o077)
-    STATE.mkdir(parents=True, exist_ok=True)
-    resumed = latest_session(STATE) if args.resume else None
-    top = toplevel(resumed[1] if resumed else args.repo.resolve())
-    config = json.loads((ROOT / 'agents/pi/models.json').read_text())
-    if args.alias == 'local-any':
-        from agentiac import declared
-        # the picked alias is then described exactly as `-m <alias>` would be (model_entry), not from a second reading
-        args.alias = pick_local_alias([model['id'] for model in config['providers']['local-infra']['models']],
-                                      declared.hosts(ROOT))
+def launch_config(args, directory, config, top):
+    """Write model, router and settings files for one invocation."""
     env = {name: value for name, value in os.environ.items()
-           if name not in ('LITELLM_MASTER_KEY', 'LITELLM_TASK_KEY', 'LITELLM_CODE_CLOUD_KEY', 'LITELLM_CODE_KEY')}
-    env.update(PI_CODING_AGENT_DIR=str(STATE), PI_OFFLINE='1', AGENTIAC_PI_MODEL=args.alias, AGENTIAC_PI_PID=str(os.getpid()),
-               PATH=str(NODE.parent) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'))
+           if name not in ('LITELLM_MASTER_KEY', 'LITELLM_TASK_KEY', 'LITELLM_CODE_CLOUD_KEY', 'LITELLM_CODE_KEY',
+                           'AGENTIAC_ROUTER')}
+    env.update(PI_CODING_AGENT_DIR=str(directory), PI_OFFLINE='1', AGENTIAC_PI_MODEL=args.alias,
+               AGENTIAC_PI_PID=str(os.getpid()), PATH=str(NODE.parent) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'))
     cloud_allowed = False
     if args.alias == 'router':
         if args.thinking:
@@ -380,8 +420,8 @@ def main():
         router = router_config(top.name, args.allow_cloud)
         cloud_allowed = router['cloudAllowed']
         config['providers']['local-infra']['models'] = [model_entry(router['low']), model_entry(router['high'])]
-        (STATE / 'router.json').write_text(json.dumps(router, indent=2) + '\n')
-        env['AGENTIAC_ROUTER'] = str(STATE / 'router.json')
+        atomic_json(directory / 'router.json', router)
+        env['AGENTIAC_ROUTER'] = str(directory / 'router.json')
         model_args = ['-e', str(CODE / 'agents/pi/extensions/router.ts'), '--provider', 'router', '--model', 'auto']
         cloud = ('without asking' if args.allow_cloud else 'after confirmation') if router['cloudAllowed'] else 'not allowed here'
         banner = f"router: {router['low']}, hard tasks -> {router['high']} ({cloud})"
@@ -399,21 +439,68 @@ def main():
         banner += ', loop guard on'
     models = config['providers']['local-infra']['models']
     block = compaction(models)
-    write_settings(STATE, block)
+    write_settings(directory, block, inherit=STATE)
     # Always loaded, not a flag: a session that never compacts loses its whole context.
     env['AGENTIAC_COMPACTION_GUARD_LOG'] = str(STATE / 'compaction-guard-log.jsonl')
     model_args = ['-e', str(COMPACTION_GUARD)] + model_args
     model_args = ['--skill', str(SKILLS)] + model_args
     banner += f", compacts over {min(model['contextWindow'] for model in models) - block['reserveTokens']} tokens"
-    (STATE / 'models.json').write_text(json.dumps(config, indent=2) + '\n')
-    name = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-    cwd = resumed[1] if resumed else args.repo.resolve() if args.in_place else worktree(top, name)
-    print(f'pi -> {banner} via {gateway().removeprefix("http://")}; working in {cwd}', file=sys.stderr)
+    atomic_json(directory / 'models.json', config)
+    return env, model_args, banner
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--repo', type=Path, required=True)
+    parser.add_argument('--alias', default='local-coder',
+                        help='gateway alias (default local-coder), local-any for the least busy worker, '
+                             'or router for rule-based escalation')
+    parser.add_argument('--allow-cloud', action='store_true',
+                        help='router: escalate to the cloud model without asking (repository must be in agents/pi/router.json)')
+    parser.add_argument('--in-place', action='store_true', help='work in REPO directly instead of a new worktree')
+    resume = parser.add_mutually_exclusive_group()
+    resume.add_argument('--resume', action='store_true', help='resume the most recent saved pi session for REPO')
+    resume.add_argument('--resume-id', metavar='ID', help='resume this exact pi session ID for REPO')
+    parser.add_argument('--loop-guard', action='store_true',
+                        help='load agents/pi/extensions/loop-guard.ts (stops repeated near-identical bash commands)')
+    parser.add_argument('--thinking', choices=THINKING,
+                        help="pi's starting thinking level (local-coder: the target's thinking_start, else off); "
+                             '/thinking changes it when the model has a switch')
+    parser.add_argument('pi_args', nargs=argparse.REMAINDER, help='extra pi arguments after --')
+    args = parser.parse_args()
     extra = args.pi_args[1:] if args.pi_args[:1] == ['--'] else args.pi_args
+    resuming = args.resume or args.resume_id is not None
+    session_flags = {'--session', '--session-id', '--session-dir', '--fork',
+                     '--resume', '-r', '--continue', '-c', '--no-session'}
+    if resuming and any(arg.partition('=')[0] in session_flags for arg in extra):
+        parser.error('--resume and --resume-id cannot be combined with pi session selection flags')
+
+    os.umask(0o077)
+    top = toplevel(args.repo.resolve()).resolve()
+    repo = repo_identity(top)
+    resumed = latest_session(STATE, repo, args.resume_id) if resuming else None
+    config = json.loads((ROOT / 'agents/pi/models.json').read_text())
+    if args.alias == 'local-any':
+        from agentiac import declared
+        args.alias = pick_local_alias([model['id'] for model in config['providers']['local-infra']['models']],
+                                      declared.hosts(ROOT))
+
+    identifier = uuid.uuid4().hex
+    directory = runs_directory() / identifier
+    directory.mkdir(mode=0o700, parents=True)
+    # Preserve the existing router policy input on resume: the saved worktree name.
+    launch_top = toplevel(resumed[1]) if resumed and args.alias == 'router' else top
+    env, model_args, banner = launch_config(args, directory, config, launch_top)
+    timestamp = datetime.datetime.now(datetime.timezone.utc)
+    name = f'{timestamp:%Y%m%d-%H%M%S}-{identifier}'
+    cwd = resumed[1] if resumed else args.repo.resolve() if args.in_place else worktree(top, name)
+    pin = hashlib.sha256((CODE / 'agents/pi/package-lock.json').read_bytes()).hexdigest()
+    atomic_json(directory / 'launch.json', {'schema_version': 1, 'id': identifier, 'created_at': timestamp.isoformat(),
+                                           'pi_lock_sha256': pin, 'alias': args.alias, 'git_common_dir': str(repo),
+                                           'repo': str(top), 'cwd': str(cwd)})
     if resumed:
-        if any(x in ('--session', '--session-id', '--resume', '-r', '--continue', '-c', '--no-session') or x.startswith('--session=') for x in extra):
-            raise SystemExit('--resume cannot be combined with pi session selection flags')
         model_args += ['--session', str(resumed[0])]
+    print(f'pi -> {banner} via {gateway().removeprefix("http://")}; working in {cwd}', file=sys.stderr)
     os.chdir(cwd)
     os.execve(str(NODE), [str(NODE), str(PI)] + model_args + extra, env)
 

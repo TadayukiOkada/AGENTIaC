@@ -22,6 +22,7 @@ bug the counts would hide.
 import datetime
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -49,8 +50,8 @@ def session_filename(index):
     return f'{BASE.strftime("%Y-%m-%d")}T09-0{index}-00000Z_session{index}.jsonl'
 
 
-def session_record(cwd=CWD, minutes=0):
-    return {'type': 'session', 'version': 3, 'id': 's1', 'timestamp': stamp(minutes), 'cwd': cwd}
+def session_record(cwd=CWD, minutes=0, identifier='s1'):
+    return {'type': 'session', 'version': 3, 'id': identifier, 'timestamp': stamp(minutes), 'cwd': cwd}
 
 
 def user(text, minutes=1):
@@ -310,7 +311,7 @@ class SummaryTests(Fixture):
     def test_days_keeps_a_session_by_the_time_it_started_and_not_by_the_time_it_was_written(self):
         old_stamp = datetime.datetime(2026, 1, 1, 9, 0, tzinfo=datetime.timezone.utc).isoformat()
         old = transcript(dict(session_record(), timestamp=old_stamp), user('a'))
-        new = transcript(session_record(minutes=0), user('b'))
+        new = transcript(session_record(identifier='s2'), user('b'))
         self.write(old, new)
         report = sessions.summary(self.root, days=1, now=BASE)
         self.assertEqual([s['turns'] for s in report['sessions']], [1])
@@ -336,7 +337,7 @@ class SummaryTests(Fixture):
         self.assertEqual(baseline['compactions_per_session'], 0.0)
 
     def test_an_unreadable_transcript_is_reported_and_does_not_stop_the_others(self):
-        self.write(transcript(session_record(), user('a')), transcript(session_record(), user('b')))
+        self.write(transcript(session_record(), user('a')), transcript(session_record(identifier='s2'), user('b')))
         first = sorted(self.directory.rglob('*.jsonl'))[0]
         with patch.object(sessions, 'read_session',
                           lambda path: dict(sessions.blank(path), unreadable=True) if path == first
@@ -345,9 +346,27 @@ class SummaryTests(Fixture):
         self.assertEqual(report['unreadable'], 1)
         self.assertEqual(report['baseline']['turns'], 1)
 
+    def test_new_and_legacy_transcripts_are_counted_once_by_path_and_id(self):
+        original = transcript(session_record(), user('a'))
+        self.write(original)
+        legacy = next(self.directory.rglob('*.jsonl'))
+        os.utime(legacy, (100, 100))
+        modern = self.root / sessions.RUNS / 'fixture' / 'sessions'
+        modern.mkdir(parents=True)
+        newest = modern / 'newer.jsonl'
+        newest.write_text(transcript(session_record(), user('a'), user('b', minutes=2)))
+        os.utime(newest, (200, 200))
+        (modern / 'alias.jsonl').symlink_to(newest)
+        unique = modern / 'unique.jsonl'
+        unique.write_text(transcript(session_record(identifier='s2'), user('c')))
+        self.assertEqual(sessions.session_files(self.root), [newest, unique])
+        report = sessions.summary(self.root)
+        self.assertEqual(report['baseline']['sessions'], 2)
+        self.assertEqual(report['baseline']['turns'], 3)
+
     def test_the_totals_are_the_sum_of_the_sessions_and_survive_a_second_call(self):
         self.write(transcript(session_record(), user('a'), assistant()),
-                   transcript(session_record(), user('b'), assistant()))
+                   transcript(session_record(identifier='s2'), user('b'), assistant()))
         first = sessions.summary(self.root)
         self.assertEqual(first['baseline']['sessions'], 2)
         self.assertEqual(first['baseline']['turns'], 2)

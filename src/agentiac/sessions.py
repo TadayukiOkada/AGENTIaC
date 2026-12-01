@@ -39,10 +39,10 @@ from agentiac import paths
 
 ROOT = paths.root()
 
-# pi's own state directory, whose `sessions/` holds the transcripts. The writer is `scripts/agent.py`
-# (`STATE`), which exports it as PI_CODING_AGENT_DIR; tests/test_sessions.py compares the two texts.
+# Daily pi originally wrote all sessions below PI_STATE. The launcher now gives each run its own agent dir.
 PI_STATE = 'artifacts/agents/pi-daily'
 SESSIONS = f'{PI_STATE}/sessions'
+RUNS = 'artifacts/agents/runs'
 
 # The programs whose *name* is worth reporting. Anything else is counted as `other`, because the first
 # word of a shell line is usually a program and sometimes a path, and a path is not a category.
@@ -313,12 +313,60 @@ def _count_message(found, message):
 
 # --- choosing which sessions -------------------------------------------------------------------------------
 
-def session_files(root=ROOT):
-    """Every transcript pi saved, oldest name first. `None` when there is no session directory at all."""
-    directory = Path(root) / SESSIONS
-    if not directory.is_dir():
+def transcript_paths(legacy, runs):
+    """Return canonical transcripts in old and new pi session directories."""
+    directories = [directory for directory in (legacy.resolve() / 'sessions', *runs.resolve().glob('*/sessions'))
+                   if directory.is_dir() and directory.resolve() == directory]
+    if not directories:
         return None
-    return sorted(directory.rglob('*.jsonl'), key=lambda path: (path.name, str(path)))
+    files = set()
+    for directory in directories:
+        for candidate in directory.rglob('*.jsonl'):
+            try:
+                path = candidate.resolve(strict=True)
+                if path.is_relative_to(directory) and path.is_file():
+                    files.add(path)
+            except (OSError, RuntimeError):
+                continue
+    return sorted(files)
+
+
+def session_header(path):
+    try:
+        with path.open(encoding='utf-8') as stream:
+            header = json.loads(stream.readline())
+    except (OSError, ValueError):
+        return {}
+    return header if isinstance(header, dict) and header.get('type') == 'session' else {}
+
+
+def session_id(path, header):
+    identifier = header.get('id')
+    return identifier if isinstance(identifier, str) and identifier else path.stem
+
+
+def session_order(path, identifier):
+    return path.stat().st_mtime_ns, identifier, str(path)
+
+
+def session_files(root=ROOT):
+    """Use the latest copy of each transcript and keep the established report ordering."""
+    files = transcript_paths(Path(root) / PI_STATE, Path(root) / RUNS)
+    if files is None:
+        return None
+    latest = {}
+    for path in files:
+        header = session_header(path)
+        identifier = session_id(path, header)
+        try:
+            order = session_order(path, identifier)
+        except OSError:
+            continue
+        # Older logs can lack a pi ID. The filename alone is not unique across worktrees.
+        key = ('id', identifier) if header.get('id') == identifier else ('path', path)
+        if key not in latest or order > latest[key][0]:
+            latest[key] = (order, path)
+    return sorted((path for _, path in latest.values()), key=lambda path: (path.name, str(path)))
 
 
 def summary(root=ROOT, days=None, top=10, now=None):
@@ -328,6 +376,8 @@ def summary(root=ROOT, days=None, top=10, now=None):
               .isoformat(timespec='seconds'), 'dir': str(Path(root) / SESSIONS), 'days': days,
               'top': top, 'status': 'absent', 'sessions': [], 'unreadable': 0, 'broken': 0, 'unstamped': 0,
               'tools': {}, 'programs': {}, 'top_tools': [], 'top_programs': [], 'baseline': {}}
+    if (Path(root) / RUNS).is_dir():
+        report['runs_dir'] = str(Path(root) / RUNS)
     if files is None:
         report['note'] = 'no session directory; that is not the same as nobody used pi'
         report['baseline'] = _baseline(0, {})
@@ -422,12 +472,16 @@ def _number(value, suffix=''):
 
 def markdown(report):
     """Two top-tens and a baseline. Nothing on it came from inside a message."""
+    directories = [report['dir']]
+    if 'runs_dir' in report:
+        directories.append(report['runs_dir'])
     if report['status'] == 'absent':
         return f"Sessions: {report['dir']} does not exist — {report['note']}\n"
     if report['status'] == 'empty':
-        return f"Sessions: {report['dir']} holds no transcript — {report['note']}\n"
+        return f"Sessions: {' and '.join(directories)} holds no transcript — {report['note']}\n"
 
-    lines = [f"# pi sessions: {len(report['sessions'])} counted from `{report['dir']}`", '']
+    locations = ' and '.join(f'`{directory}`' for directory in directories)
+    lines = [f"# pi sessions: {len(report['sessions'])} counted from {locations}", '']
     window = f", last {report['days']} day(s)" if report['days'] is not None else ''
     lines += [f"Span {report['oldest'] or '-'} → {report['newest'] or '-'}, "
               f"{report['bytes'] / 1048576:.1f} MiB of transcript{window}. "
