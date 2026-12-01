@@ -2,10 +2,8 @@
 # (they read no declaration) and class B (they validate whatever site they run on). One module per line; a second
 # column names the interpreter when the module needs another environment than the default.
 #
-# Left out, with the reason: test_site_eval_image, test_site_restore_document, test_site_strata_prepare, and
-# test_skills read this site's own lock, restore doc, pinned manifests, skills lock, and handoff, and
-# test_dashboard_site_release_layout asserts that this site's engine catalog has a historical and a rollback release
-# (class C); the tests that load scripts/archive/ read the site's archive (class C, D8.1).
+# Every tracked Core test module is registered. No modules are assigned exclusively to another CI job.
+# make example-check runs test_check_manifest before reading this file.
 test_adapters
 test_aggregate
 test_audit
@@ -13,6 +11,7 @@ test_backend_names
 test_backup
 test_catalog
 test_chatgpt_auth
+test_check_manifest
 test_claims
 test_cli
 test_client

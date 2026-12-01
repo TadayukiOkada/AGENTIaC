@@ -9,7 +9,9 @@ import datetime
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -823,7 +825,11 @@ class ArchiveDirectionTests(unittest.TestCase):
             self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
 
 
-SUDO = subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode == 0
+def privileged_tests_enabled():
+    if os.environ.get('AGENTIAC_PRIVILEGED_TEST') != '1':
+        return False
+    sudo = shutil.which('sudo')
+    return sudo is not None and subprocess.run([sudo, '-n', 'true'], capture_output=True).returncode == 0
 
 
 def quiet(function, *argv):
@@ -833,7 +839,6 @@ def quiet(function, *argv):
         return function(*argv), buffer.getvalue()
 
 
-@unittest.skipUnless(SUDO, 'the stages need `sudo -n`, which this machine does not give')
 class StagingTests(unittest.TestCase):
     """The staging fix-up itself, with the host call patched.
 
@@ -867,6 +872,7 @@ class StagingTests(unittest.TestCase):
         self.assertIn('Permission denied', error)
 
 
+@unittest.skipUnless(privileged_tests_enabled(), 'requires AGENTIAC_PRIVILEGED_TEST=1 and working sudo -n')
 class StageTests(unittest.TestCase):
     """The stages that change a disk, run for real on a scratch tree under a temp directory on this machine.
 

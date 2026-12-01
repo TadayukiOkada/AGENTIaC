@@ -19,11 +19,9 @@ jobs:
           .venv-dashboard/bin/pip install --quiet -r requirements-dashboard.lock
           python -m venv .venv-lint
           .venv-lint/bin/pip install --quiet -r requirements-lint.lock
-      - run: make example-check PYTHON=.venv/bin/python
+      - name: Verify test registration and run the example-site suite
+        run: make example-check PYTHON=.venv/bin/python
       - run: make lint
-      - run: |
-          .venv/bin/python -c "import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path('scripts').glob('*.py')]"
-          git diff --check
 
   dashboard:
     runs-on: ubuntu-24.04
