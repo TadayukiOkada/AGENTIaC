@@ -32,7 +32,7 @@ sys.path.insert(0, str(CODE / 'src'))
 from agentiac import paths  # noqa: E402
 ROOT = paths.root()
 sys.path.insert(0, str(CODE / 'scripts'))
-from agentiac import adapters, declared, failures, hardware, identities, pathwatch, suite  # noqa: E402
+from agentiac import adapters, declared, evidence, failures, hardware, identities, pathwatch, suite  # noqa: E402
 from agentiac.errors import explain, headline  # noqa: E402
 from agentiac import route_aliases
 from agentiac.secrets import read_key, redact  # noqa: E402
@@ -238,6 +238,34 @@ def run_case(case, spec, task, key, folder, chosen=None):
             **chosen.parse(stdout, stderr), 'diff_stat': diff}
 
 
+def attempt_receipt(alias, identity, root=ROOT):
+    """Passively sample the rendered front and bind the receipt to its manifest."""
+    try:
+        root = Path(root)
+        graph = declared.load(root)
+        target = graph.route['targets'][identity['target']]
+        expected = route.identity_policy.expected_identity(root, target['backend'], target.get('context_window'))
+        routes = json.loads((root / 'artifacts/gateway/routes.json').read_text())
+        entry = routes.get(alias)
+        if not expected or not isinstance(entry, list) or len(entry) != 3 or entry[2] != expected:
+            return None
+        base, key_name, host = pathwatch.declared_path(root, alias, routes=routes)
+        if not host or host != identity.get('node'):
+            return None
+        key = pathwatch.gateway_keys(root).get(key_name)
+        if not key:
+            return None
+        status = pathwatch.front_status(base, key)
+        receipt = identities.observed_receipt(status)
+        served = status.get('identity') if receipt else None
+        if (isinstance(served, dict) and not route.identity_policy.identity_problem(expected, served)
+                and expected.get('manifest_hash') == served.get('manifest_hash') == receipt['manifest_sha256']):
+            return {'base': base, 'host': host, 'receipt': receipt}
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def run(args):
     if os.geteuid() == 0:
         # Launched as root (a bare `sudo systemd-run`, say), git refuses the task mirror as a dubious
@@ -263,6 +291,26 @@ def run(args):
     tasks = {name: load_task(name) for name in args.task}
     provider = json.loads(args.provider_config.read_text()) if args.provider_config else None
     key = 'evaluation-only' if provider is not None else read_key(ROOT / 'secrets/gateway.env', 'LITELLM_TASK_KEY')
+    cohort = None
+    initial = {alias: provenance(alias, agent_version, root=ROOT, agent=chosen.id)
+               for alias in args.alias}
+    if args.promotion_cohort:
+        if provider is not None or len(set(args.alias)) < 2:
+            raise SystemExit('a promotion cohort needs at least two declared local aliases')
+        if not args.rollback_artifact:
+            raise SystemExit('--promotion-cohort requires --rollback-artifact')
+        rollback = evidence.rollback_artifact(ROOT, args.rollback_artifact)
+        if rollback is None:
+            raise SystemExit('the rollback artifact must be a readable file inside the site checkout')
+        expected = [{'task': name, 'seed': trial,
+                     'task_sha256': hashlib.sha256((TASKS / (name + '.json')).read_bytes()).hexdigest()}
+                    for name in sorted(tasks) for trial in sorted(args.trials)]
+        cohort = {'id': args.promotion_cohort, 'attempt_policy': args.promotion_attempt,
+                  'expected': expected, 'rollback': rollback,
+                  'arms': {alias: initial[alias].get('config_id') for alias in args.alias}}
+        if (None in cohort['arms'].values()
+                or len(set(cohort['arms'].values())) != len(cohort['arms'])):
+            raise SystemExit('promotion cohort arms must name distinct declared configurations')
     queues = collections.defaultdict(list)
     for alias in args.alias:
         model = evaluation_model(alias, args.thinking != 'off', provider, agent_id=args.agent)
@@ -281,10 +329,13 @@ def run(args):
                     spec['loop_guard'] = guard_spec(True)
                 if args.thinking != 'off':  # off keeps suite v1 case ids unchanged
                     spec['thinking'] = args.thinking
+                if cohort:
+                    # Trial identifies the repeat in the paired evaluation design.
+                    spec['promotion'] = cohort
+                    spec['seed'] = trial
                 queues[alias].append((store.register(spec), spec, task))
         # said before the first attempt, so a run that dies early still left its identity in the journal
-        print(json.dumps({'alias': alias, 'provenance': provenance(alias, agent_version, root=ROOT, agent=chosen.id)}),
-              flush=True)
+        print(json.dumps({'alias': alias, 'provenance': initial[alias]}), flush=True)
 
     def drain(alias):
         gate_said = False   # say once per alias what the gate read; an attempt row is not where to explain it
@@ -316,10 +367,18 @@ def run(args):
             folder = DATA / 'runs' / case / f'attempt-{number}'
             # Read per attempt: a bare `local-coder` run lasts hours and the route can move under it.
             identity = provenance(alias, agent_version, root=ROOT, agent=chosen.id)
+            before = attempt_receipt(alias, identity) if cohort else None
             try:
                 result = run_case(case, spec, task, key, folder)
             except Exception as error:  # infrastructure failure: recorded, not scored as a model result
                 result = {'passed': False, 'infrastructure_error': f'{type(error).__name__}: {headline(error)}'}
+            if cohort:
+                final = provenance(alias, agent_version, root=ROOT, agent=chosen.id)
+                after = attempt_receipt(alias, final)
+                if (before is not None and before == after
+                        and all(identity.get(key) and identity[key] == final.get(key)
+                                for key in ('target', 'config_id', 'class_id'))):
+                    result['load_receipt'] = before['receipt']
             result['provenance'] = identity  # what served it, even when nothing ran (T10.3)
             void = pathwatch.void_attempt(result)
             if void:
@@ -420,6 +479,10 @@ def main():
                         help='run only this non-negative trial number; repeat to select several')
     r.add_argument('--provider-config', type=Path, help='evaluation-only local-infra provider JSON; included in case provenance')
     r.add_argument('--deadline-epoch', type=float, help='stop starting tasks unless timeout plus grading budget remains')
+    r.add_argument('--promotion-cohort', help='ID shared by the arms of a paired local evaluation')
+    r.add_argument('--promotion-attempt', choices=('first', 'latest'), default='first',
+                   help='attempt policy for every case in the cohort (default: first)')
+    r.add_argument('--rollback-artifact', type=Path, help='site-relative rollback artifact for cohort review')
     r.add_argument('--retry-failed', action='store_true')
     r.add_argument('--path-wait', type=int, default=900,
                    help='seconds to keep waiting for a declared path that is not answering, before deferring that alias')

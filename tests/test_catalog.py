@@ -3,6 +3,7 @@ import argparse
 import copy
 import datetime
 import hashlib
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -17,7 +18,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'scripts'))
-from agentiac import catalog, command, declared, evidence, hardware, identities, paths, route_aliases, state  # noqa: E402
+from agentiac import catalog, command, declared, evidence, hardware, identities, load_receipt, paths, route_aliases, state  # noqa: E402
 
 SITE = paths.root()
 PI_VERSION = '1.3.0'
@@ -478,9 +479,55 @@ class RecommendTests(Fixture):
                                    current=current, task=task)
         return report, {entry['target']: entry for entry in report['candidates']}
 
+    def paired(self, candidate, incumbent='oldbox', *, wall=40.0, policy='first',
+               candidate_failures=(), incumbent_failures=(), missing=False, grader=0, retries=False,
+               duplicate=False, mismatched_policy=False, missing_receipt=False):
+        task = 'ogs-m6-strict-config'
+        digest = self.checkout.task(task)
+        artifact = self.root / 'rollback.json'
+        artifact.write_text('{"previous": "fixture"}')
+        manifest = {'id': 'paired', 'attempt_policy': policy,
+                    'expected': [{'task': task, 'task_sha256': digest, 'seed': seed} for seed in range(2)],
+                    'arms': {target: self.checkout.identity(target).config_id for target in (candidate, incumbent)},
+                    'rollback': evidence.rollback_artifact(self.root, artifact)}
+        store = state.Store(self.root / 'artifacts/suite/state.sqlite')
+        for target, time, names, side in ((candidate, wall, candidate_failures, 1),
+                                          (incumbent, 100.0, incumbent_failures, 2)):
+            receipt = {name: str(side) * 64 for name in load_receipt.DIGEST_FIELDS}
+            receipt.update(schema_version=1, endpoint_id=target, backend_port=8000, claim_or_deploy_epoch='fixture',
+                           boot_id='boot', pid=side, process_start_ticks=1, context_per_request=32768,
+                           readiness_at='2026-12-02T00:00:00+00:00', provenance=load_receipt.PROVENANCE)
+            receipt['generation'] = load_receipt.generation(receipt)
+            for seed in range(2):
+                if target == candidate and missing and seed == 1:
+                    continue
+                spec = {'suite': 'v1', 'alias': target, 'model': {'id': target}, 'frontend': 'pi 1.3.0',
+                        'task': task, 'task_sha256': digest, 'trial': seed, 'seed': seed, 'promotion': manifest}
+                if mismatched_policy and side == 1 and seed == 0:
+                    spec['promotion'] = {**manifest, 'attempt_policy': 'latest'}
+                case = store.register(spec)
+                if duplicate and side == 1 and seed == 0:
+                    store.register({**spec, 'image': 'other'})
+                selected = list(names) if seed == 0 else []
+                code = grader if seed == 0 and target == candidate else 0
+                result = {'passed': not (selected or code), 'wall_s': time, 'pytest_returncode': code or bool(selected),
+                          'acceptance_failed': [], 'acceptance_total': 1, 'regression_failed': selected,
+                          'regression_total': 4, 'load_receipt': receipt,
+                          'provenance': {'config_id': manifest['arms'][target]}}
+                result['pytest_returncode'] = int(result['pytest_returncode'])
+                if missing_receipt and side == 1 and seed == 0:
+                    result.pop('load_receipt')
+                owner, number = store.claim(case)
+                store.finish(case, owner, number, result['passed'], result)
+                if retries and side == 1 and seed == 0:
+                    owner, number = store.claim(case, retry_failed=True)
+                    store.finish(case, owner, number, True,
+                                 {**result, 'passed': True, 'pytest_returncode': 0, 'regression_failed': []})
+
     def both(self, candidate, wall, *, reviewed=True, **kwargs):
         self.measured('oldbox', wall=100.0)
         self.measured(candidate, wall=wall)
+        self.paired(candidate, wall=wall)
         repositories = ['nvidia/Qwen3.8-Flash-Next-FP4-Local', 'synth/Qwen3.8-Flash-Next-Gyro-GGUF',
                         'synth/Qwen3.8-Flash-Next-GSQ-RCO-GGUF']
         self.licenses(*(repositories if reviewed else repositories[:1]))
@@ -635,11 +682,13 @@ class RecommendTests(Fixture):
         self.assertFalse(conditions['wall_time_s']['ok'])
         self.assertFalse(conditions['capacity_gain']['ok'])
         self.assertFalse(entries['workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k']['comparison']['passes'])
-        self.assertEqual(report['conclusion'], 'insufficient-evidence')
+        self.assertEqual(entries['workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k']['comparison']['verdict'],
+                         'threshold-not-met')
 
     def test_a_candidate_that_serves_more_context_is_a_capacity_gain_even_at_the_same_speed(self):
         self.measured('workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k', wall=100.0)
         self.measured('workerb', wall=100.0)
+        self.paired('workerb', incumbent='workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k', wall=100.0)
         self.licenses('synth/Qwen3.8-Flash-Next-Gyro-GGUF', 'synth/Qwen3.8-Flash-Next-GSQ-RCO-GGUF')
         report, entries = self.review('workerb', current='workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k',
                                       context=131072, storage=self.free())
@@ -683,20 +732,20 @@ class RecommendTests(Fixture):
         self.license_all()
         _, entries = self.review(candidate, context=131072, storage=self.free())
         comparison = entries[candidate]['comparison']
-        self.assertEqual(comparison['state'], 'compared')
+        self.assertEqual(comparison['state'], 'insufficient-evidence')
         self.assertEqual(comparison['shared_tasks'], ['ogs-a (pi 1.3.0)'])
         self.assertEqual(comparison['conditions']['pass_rate']['incumbent'], 1.0)
         self.assertEqual(comparison['conditions']['wall_time_s']['incumbent'], 115.0)
         self.assertEqual(comparison['incumbent_only'], ['ogs-hard (pi 1.3.0)'])
 
-    def test_a_winner_that_skipped_a_task_of_the_incumbent_settles_nothing(self):
+    def test_legacy_aggregate_winner_without_a_cohort_settles_nothing(self):
         candidate = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
         self.measured('oldbox', wall=100.0, task='ogs-a')
         self.measured('oldbox', wall=100.0, task='ogs-b')
         self.measured(candidate, wall=40.0, task='ogs-a')
         self.license_all()
         report, entries = self.review(candidate, context=131072, storage=self.free())
-        self.assertTrue(entries[candidate]['comparison']['passes'])
+        self.assertFalse(entries[candidate]['comparison']['passes'])
         self.assertEqual(report['conclusion'], 'insufficient-evidence')
 
     def test_a_task_only_the_candidate_ran_is_listed_and_decides_nothing(self):
@@ -708,8 +757,8 @@ class RecommendTests(Fixture):
         report, entries = self.review(candidate, context=131072, storage=self.free())
         comparison = entries[candidate]['comparison']
         self.assertEqual(comparison['candidate_only'], ['ogs-extra (pi 1.3.0)'])
-        self.assertTrue(comparison['passes'])
-        self.assertEqual(report['conclusion'], 'candidate')
+        self.assertFalse(comparison['passes'])
+        self.assertEqual(report['conclusion'], 'insufficient-evidence')
 
     def test_two_configurations_with_no_task_in_common_are_not_compared(self):
         candidate = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
@@ -720,7 +769,7 @@ class RecommendTests(Fixture):
         comparison = entries[candidate]['comparison']
         self.assertEqual(comparison['state'], 'insufficient-evidence')
         self.assertEqual(comparison['conditions'], {})
-        self.assertIn('different work', comparison['note'])
+        self.assertIn('different work', comparison['aggregate']['note'])
         self.assertEqual(report['conclusion'], 'insufficient-evidence')
 
     def test_the_same_task_under_another_agent_is_not_the_same_work(self):
@@ -730,6 +779,84 @@ class RecommendTests(Fixture):
         self.license_all()
         _, entries = self.review(candidate, context=131072, storage=self.free())
         self.assertEqual(entries[candidate]['comparison']['state'], 'insufficient-evidence')
+
+    def compare_pair(self, candidate, **kwargs):
+        self.paired(candidate, **kwargs)
+        report, entries = self.review(candidate, context=131072, storage=self.free())
+        return entries[candidate]['comparison']
+
+    def test_equal_pass_rates_do_not_hide_a_new_test_failure(self):
+        target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
+        comparison = self.compare_pair(target, candidate_failures=['new::test'], incumbent_failures=['old::test'])
+        self.assertEqual(comparison['comparison_schema'], 2)
+        self.assertEqual(comparison['verdict'], 'new-regression')
+        self.assertEqual(comparison['paired']['pairs'][0]['new_regressions'], ['new::test'])
+        self.assertEqual(comparison['paired']['quality']['candidate'],
+                         comparison['paired']['quality']['incumbent'])
+        self.assertFalse(comparison['passes'])
+
+    def test_missing_case_or_grader_error_withholds_promotion(self):
+        target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
+        for kwargs in ({'missing': True}, {'grader': 2}):
+            with self.subTest(kwargs=kwargs):
+                (self.root / 'artifacts/suite/state.sqlite').unlink(missing_ok=True)
+                comparison = self.compare_pair(target, **kwargs)
+                self.assertEqual(comparison['verdict'], 'insufficient-evidence')
+                self.assertEqual(len(comparison['paired']['pairs']), 1)
+                self.assertEqual(comparison['paired']['expected'], 2)
+
+    def test_suite_reads_a_receipt_only_for_the_declared_rendered_front(self):
+        script = importlib.util.spec_from_file_location('promotion_suite', ROOT / 'scripts/suite.py')
+        runner = importlib.util.module_from_spec(script)
+        script.loader.exec_module(runner)
+        graph = self.checkout.graph()
+        target = route_aliases.canonical(graph.route, 'oldbox')
+        spec = graph.route['targets'][target]
+        expected = runner.route.identity_policy.expected_identity(
+            self.root, spec['backend'], spec.get('context_window'))
+        routes = self.root / 'artifacts/gateway/routes.json'
+        routes.parent.mkdir(parents=True, exist_ok=True)
+        routes.write_text(json.dumps({'arm': ['http://fixture:8111', 'model', expected]}))
+        identity = {'target': target, 'node': spec['node']}
+        bound = {'manifest_sha256': expected['manifest_hash']}
+        status = {'identity': expected}
+        with patch.object(runner.pathwatch, 'declared_path',
+                          return_value=('http://fixture:8111', 'WORKER_KEY', spec['node'])), \
+                patch.object(runner.pathwatch, 'gateway_keys', return_value={'WORKER_KEY': 'fixture'}), \
+                patch.object(runner.pathwatch, 'front_status', return_value=status) as front, \
+                patch.object(runner.identities, 'observed_receipt', return_value=bound):
+            self.assertEqual(runner.attempt_receipt('arm', identity, self.root)['receipt'], bound)
+            front.return_value = {'identity': {**expected, 'context': -1}}
+            self.assertIsNone(runner.attempt_receipt('arm', identity, self.root))
+
+    def test_duplicate_case_missing_receipt_and_mixed_policies_are_unproven(self):
+        target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
+        for option, reason in (('duplicate', 'duplicate'), ('missing_receipt', 'receipt'),
+                               ('mismatched_policy', 'attempt policies disagree')):
+            with self.subTest(option=option):
+                (self.root / 'artifacts/suite/state.sqlite').unlink(missing_ok=True)
+                comparison = self.compare_pair(target, **{option: True})
+                self.assertEqual(comparison['verdict'], 'insufficient-evidence')
+                self.assertIn(reason, comparison['note'])
+
+    def test_a_changed_rollback_artifact_withholds_promotion(self):
+        target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
+        self.paired(target)
+        (self.root / 'rollback.json').write_text('changed')
+        _, entries = self.review(target, context=131072, storage=self.free())
+        comparison = entries[target]['comparison']
+        self.assertEqual(comparison['verdict'], 'insufficient-evidence')
+        self.assertFalse(comparison['paired']['rollback']['verified'])
+
+    def test_first_and_latest_are_explicit_and_never_mix_across_the_arms(self):
+        target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
+        for policy, expected, number in (('first', 'new-regression', 1), ('latest', 'promotable', 2)):
+            with self.subTest(policy=policy):
+                (self.root / 'artifacts/suite/state.sqlite').unlink(missing_ok=True)
+                comparison = self.compare_pair(target, policy=policy, candidate_failures=['bad::test'], retries=True)
+                self.assertEqual(comparison['verdict'], expected)
+                self.assertEqual(comparison['paired']['attempt_policy'], policy)
+                self.assertEqual(comparison['paired']['pairs'][0]['candidate_attempt'], number)
 
     def conclude(self, *states):
         return catalog._conclude(
@@ -804,7 +931,7 @@ class RecommendTests(Fixture):
             catalog.recommend(self.root, current='nowhere')
 
     def test_the_rule_quoted_on_the_screen_is_the_rule_the_roadmap_states(self):
-        for word in ('pass rate', 'regression class', '25%', 'capacity gain'):
+        for word in ('matched cases', '25%', 'capacity gain', 'rollback artifact'):
             self.assertIn(word, catalog.PROMOTION_RULE)
         roadmap = SITE / 'docs/roadmap.md'
         if roadmap.exists():

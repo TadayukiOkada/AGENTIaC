@@ -34,6 +34,7 @@ target's weights, distinct targets hash the same `unknown` inputs and collide on
 attempts stay `unknown` instead of becoming false evidence.
 """
 import collections
+from contextlib import closing
 import datetime
 import hashlib
 import json
@@ -46,7 +47,7 @@ import os
 
 import yaml
 
-from agentiac import declared, failures, hardware, identities, paths
+from agentiac import declared, failures, hardware, identities, load_receipt, paths
 from agentiac.errors import command as cli_name
 
 ROOT = paths.root()
@@ -702,3 +703,165 @@ def query(root=ROOT, *, node=None, target=None, agent=None, metric=None, workloa
     with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute(sql, args)]
+
+
+def rollback_artifact(root, path):
+    """Identity of a local rollback file that an operator can inspect."""
+    try:
+        root = Path(root).resolve()
+        artifact = (root / path).resolve(strict=True)
+        if artifact.is_relative_to(root) and artifact.is_file():
+            return {'path': artifact.relative_to(root).as_posix(), 'sha256': load_receipt.file_digest(artifact)}
+    except (OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+def promotion_index(root):
+    path = Path(root) / 'artifacts/suite/state.sqlite'
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        # One snapshot, including pending cases and the exact first or latest attempt.
+        rows = db.execute("""SELECT c.spec, c.id, a.number, a.status, a.result
+                             FROM cases c LEFT JOIN attempts a ON a.case_id = c.id
+                               AND a.number = CASE json_extract(c.spec, '$.promotion.attempt_policy')
+                                                  WHEN 'first' THEN 1 ELSE c.attempts END
+                             WHERE json_type(c.spec, '$.promotion') = 'object'""").fetchall()
+    cohorts = collections.defaultdict(list)
+    for row in rows:
+        spec = json.loads(row['spec'])
+        manifest = spec['promotion']
+        name, arms = manifest.get('id'), manifest.get('arms')
+        if isinstance(name, str) and name and isinstance(arms, dict):
+            cohorts[name].append({**dict(row), 'spec': spec, 'result': json.loads(row['result'] or '{}')})
+    return cohorts
+
+
+def _case_key(spec):
+    task, digest, seed = (spec.get(name) for name in ('task', 'task_sha256', 'seed'))
+    if all(isinstance(name, str) and name for name in (task, digest)) and type(seed) is int and seed >= 0:
+        return task, digest, seed
+    return None
+
+
+def _test_failures(result, kind):
+    names, total = result.get(kind + '_failed'), result.get(kind + '_total')
+    if (type(total) is int and isinstance(names, list) and 0 <= len(names) <= total
+            and all(isinstance(name, str) and name for name in names)
+            and len(set(names)) == len(names)):
+        return set(names)
+    return None
+
+
+def _promotion_score(row, config_id):
+    result = row['result']
+    prov = result.get('provenance') or {}
+    grader = result.get('pytest_returncode')
+    wall = result.get('wall_s')
+    if (row['status'] not in ('complete', 'failed') or result.get('infrastructure_error')
+            or result.get('timed_out') or type(grader) is not int or grader not in (0, 1)
+            or type(result.get('passed')) is not bool
+            or type(wall) not in (float, int) or not math.isfinite(wall) or wall < 0
+            or prov.get('config_id') != config_id or (prov.get('unknowns') or {}).get('identity')
+            or not load_receipt.valid(result.get('load_receipt'))):
+        return None
+    acceptance = _test_failures(result, 'acceptance')
+    regression = _test_failures(result, 'regression')
+    if (acceptance is None or regression is None or bool(acceptance or regression) != (grader == 1)
+            or result['passed'] != (grader == 0)):
+        return None
+    return result
+
+
+def promotion_pairs(root, candidate_id, incumbent_id, *, cohort_id=None, index=None):
+    """Build the promotion index directly from immutable Suite records."""
+    report = {'cohort_ids': [], 'attempt_policy': None, 'expected': 0, 'pairs': [],
+              'issues': [], 'rollback': None}
+    cohorts = promotion_index(root) if index is None else index
+    ids = sorted(name for name, rows in cohorts.items()
+                 if any(incumbent_id in row['spec']['promotion']['arms'].values() for row in rows))
+    report['cohort_ids'] = ids
+    if cohort_id is None and len(ids) == 1:
+        cohort_id = ids[0]
+    if cohort_id not in ids:
+        report['issues'].append('select a recorded incumbent cohort' if ids else 'no recorded incumbent cohort')
+        return report
+    report['cohort_ids'] = [cohort_id]
+    rows = cohorts[cohort_id]
+    manifest = rows[0]['spec']['promotion']
+    policy = manifest.get('attempt_policy')
+    report['attempt_policy'] = policy
+    if policy not in ('first', 'latest') or any(row['spec']['promotion'] != manifest for row in rows):
+        report['issues'].append('cohort manifests or attempt policies disagree')
+        return report
+    expected = manifest.get('expected')
+    keys = [_case_key(item) if isinstance(item, dict) else None for item in expected] if isinstance(expected, list) else []
+    if not keys or None in keys or len(set(keys)) != len(keys):
+        report['issues'].append('invalid or duplicate expected cases')
+        return report
+    report['expected'] = len(keys)
+    rollback = manifest.get('rollback')
+    if isinstance(rollback, dict):
+        report['rollback'] = {**rollback, 'verified': rollback_artifact(root, rollback.get('path')) == rollback}
+    if not report['rollback'] or not report['rollback']['verified']:
+        report['issues'].append('rollback artifact missing or changed')
+
+    arms = manifest['arms']
+    if candidate_id == incumbent_id or any(list(arms.values()).count(config) != 1
+                                           for config in (candidate_id, incumbent_id)):
+        report['issues'].append('candidate or incumbent arm missing or ambiguous')
+        return report
+    by_case = collections.defaultdict(list)
+    for row in rows:
+        spec = row['spec']
+        config = arms.get(spec.get('alias'))
+        if config in (candidate_id, incumbent_id):
+            by_case[config, _case_key(spec)].append(row)
+    expected_keys = set(keys)
+    if any(key not in expected_keys for _, key in by_case):
+        report['issues'].append('unexpected cases in an arm')
+    current = failures.manifests(root)
+    generations = collections.defaultdict(set)
+    workload_variants = set()
+    for key in sorted(keys):
+        task, digest, seed = key
+        mine, theirs = (by_case[config, key] for config in (candidate_id, incumbent_id))
+        if current.get(task) != digest or len(mine) != 1 or len(theirs) != 1:
+            report['issues'].append(f'{task} seed {seed}: missing, duplicate or superseded case')
+            continue
+        pair = (mine[0], theirs[0])
+        # Keep the complete workload declaration, excluding the varying model and route.
+        excluded_fields = ('alias', 'model', 'task', 'task_sha256', 'trial', 'seed', 'promotion')
+        profiles = [json.dumps({k: v for k, v in row['spec'].items() if k not in excluded_fields},
+                               sort_keys=True) for row in pair]
+        workload_variants.update(profiles)
+        scores = [_promotion_score(row, config) for row, config in zip(pair, (candidate_id, incumbent_id))]
+        if (profiles[0] != profiles[1] or any(row['spec'].get('trial') != seed for row in pair)
+                or any(score is None for score in scores)):
+            report['issues'].append(f'{task} seed {seed}: workload, receipt or grade unverified')
+            continue
+        a, b = scores
+        if any(a[field] != b[field] for field in ('acceptance_total', 'regression_total')):
+            report['issues'].append(f'{task} seed {seed}: test denominators disagree')
+            continue
+        for side, score in zip(('candidate', 'incumbent'), scores):
+            generations[side].add(score['load_receipt']['generation'])
+        report['pairs'].append({
+            'task': task, 'seed': seed, 'task_sha256': digest,
+            'candidate_case': pair[0]['id'], 'incumbent_case': pair[1]['id'],
+            'candidate_attempt': pair[0]['number'], 'incumbent_attempt': pair[1]['number'],
+            'candidate_passed': a['passed'], 'incumbent_passed': b['passed'],
+            'candidate_wall_s': a['wall_s'], 'incumbent_wall_s': b['wall_s'],
+            'candidate_generation': a['load_receipt']['generation'],
+            'incumbent_generation': b['load_receipt']['generation'],
+            'new_acceptance_failures': sorted(set(a['acceptance_failed']) - set(b['acceptance_failed'])),
+            'new_regressions': sorted(failures.regression_names(a) - failures.regression_names(b)),
+            'acceptance_total': a['acceptance_total'], 'regression_total': a['regression_total'],
+        })
+    if len(workload_variants) > 1:
+        report['issues'].append('workload settings changed within the cohort')
+    if any(len(values) > 1 for values in generations.values()):
+        report['issues'].append('load generation changed within an arm')
+    return report
