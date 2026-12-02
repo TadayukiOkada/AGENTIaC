@@ -937,7 +937,7 @@ def completion(args):
     fn = f'_{ident}'
 
     def offered(action):
-        return [c for c in action.choices if not (getattr(action, 'offer_node_first', False) and c in hidden)]
+        return [str(c) for c in action.choices if not (getattr(action, 'offer_node_first', False) and c in hidden)]
 
     def walk(parser, key):
         entries = []
