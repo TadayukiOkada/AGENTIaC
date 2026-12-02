@@ -78,7 +78,7 @@ GIT_SUBCOMMANDS = ('add', 'apply', 'blame', 'branch', 'checkout', 'cherry-pick',
                    'restore', 'rev-parse', 'rm', 'show', 'stash', 'status', 'switch', 'tag', 'worktree')
 AGENTIAC_SUBCOMMANDS = ('agent', 'chatgpt', 'check', 'claim', 'code', 'completion', 'dashboard', 'doctor', 'eval',
                            'evidence', 'log-task', 'model', 'models', 'observe', 'ops', 'reclaim',
-                           'release', 'route', 'sessions', 'status', 'unload', 'warm', 'worktrees')
+                           'release', 'route', 'run', 'sessions', 'status', 'unload', 'warm', 'worktrees')
 SUBCOMMANDS = {'git': GIT_SUBCOMMANDS, 'agentiac': AGENTIAC_SUBCOMMANDS}
 
 NAME = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')             # a tool name, and nothing else

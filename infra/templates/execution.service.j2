@@ -1,0 +1,19 @@
+[Unit]
+Description=Local serial agent execution
+After=docker.service
+
+[Service]
+Type=simple
+User={{ ansible_user }}
+WorkingDirectory={{ instance_root }}
+Environment=AGENTIAC_ROOT={{ instance_root }}
+ExecStart={{ code_root }}/bin/agentiac run serve
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

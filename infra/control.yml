@@ -133,6 +133,28 @@
           changed_when: true
           when: chatgpt.changed or chatgpt_config.stdout == 'pending'
 
+    - name: Install optional local execution service
+      tags: [execution]
+      vars:
+        execution_policy: "{{ lookup('ansible.builtin.file', instance_root ~ '/agents/execution.yml', errors='ignore') | default('{}', true) | from_yaml | default({}, true) }}"
+      when: execution_policy.enabled | default(false) is sameas true
+      block:
+        - name: Install serial execution unit
+          become: true
+          ansible.builtin.template:
+            src: templates/execution.service.j2
+            dest: '/etc/systemd/system/{{ resource_prefix }}-execution.service'
+            mode: '0644'
+          register: execution_unit
+        - name: Enable the serial execution worker
+          become: true
+          ansible.builtin.systemd_service:
+            name: '{{ resource_prefix }}-execution'
+            daemon_reload: '{{ execution_unit.changed }}'
+            enabled: true
+            state: started
+          when: not ansible_check_mode
+
     - name: Evaluation watchdog
       tags: [watch]
       vars:

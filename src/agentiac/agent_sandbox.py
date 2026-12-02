@@ -8,9 +8,11 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -114,6 +116,8 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
         if any(character in str(destination) for character in (',', '\n', '\r')):
             raise SandboxError('unsupported session output mount path')
         command += ['--mount', f'type=bind,src={destination},dst=/session-output.jsonl']
+        if (layout / 'candidate.tar').exists():
+            command += ['--mount', f'type=bind,src={layout}/candidate.tar,dst=/candidate-output.tar']
     command += ['-w', '/work', '--entrypoint', '/usr/bin/python3', image,
                 '-I', '-B', '/input/bootstrap.py', str(timeout_s), executable, *_agent_argv(legacy.argv, image)]
     return tuple(command)
@@ -245,7 +249,7 @@ def run_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Li
 
 @contextmanager
 def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Limits(), root=None,
-                    native_layout=None, launch_id=None, resume=None):
+                    native_layout=None, launch_id=None, resume=None, capture=False):
     """Run a managed adapter using a private snapshot and a one-session relay.
 
     The caller is the controller. It supplies an immutable local image ID, a staged
@@ -283,18 +287,36 @@ def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limit
         layout = Path(temporary)
         (layout / 'docker').mkdir(mode=0o700)
         (layout / 'inputs').mkdir(mode=0o755)
+        if capture:
+            target = layout / 'candidate.tar'
+            target.touch(mode=0o600, exist_ok=False)
+            target.chmod(0o622)
         (layout / 'inputs').chmod(0o755)
         shutil.copyfile(__file__, layout / 'inputs/bootstrap.py')
         (layout / 'inputs/bootstrap.py').chmod(0o644)
         _verify_image(layout, image)
         _snapshot(Path(request.folder) / 'workspace', layout / 'inputs/work')
-        with agent_relay.serve(layout / 'relay.sock', session):
-            if launch_id is None:
-                invocation = adapter.managed_invocation(request, layout, session, limits)
-            else:
-                invocation = adapter.managed_invocation(request, layout, session, limits,
-                                                        launch_id=launch_id, resume=resume)
-            yield invocation, layout, session
+        declared_socket = layout / 'relay.sock'
+        socket_manager = (tempfile.TemporaryDirectory(prefix='agentiac-relay-', dir='/tmp')
+                          if len(os.fsencode(declared_socket)) >= 104 else nullcontext(None))
+        with socket_manager as short_root:
+            relay_socket = declared_socket
+            if short_root is not None:
+                relay_socket = Path(short_root) / 'relay.sock'
+                declared_socket.symlink_to(relay_socket)
+            try:
+                with agent_relay.serve(relay_socket, session):
+                    if launch_id is None:
+                        invocation = adapter.managed_invocation(request, layout, session, limits)
+                    else:
+                        invocation = adapter.managed_invocation(request, layout, session, limits,
+                                                                launch_id=launch_id, resume=resume)
+                        if capture:
+                            (layout / 'inputs/native-prompt').write_text(request.task['issue'])
+                    yield invocation, layout, session
+            finally:
+                if short_root is not None:
+                    declared_socket.unlink(missing_ok=True)
 
 
 async def _copy_stream(reader, writer):
@@ -334,7 +356,8 @@ async def _inside(timeout, argv):
         import resource
 
         # Keep the single writable host file within the private session budget.
-        resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))
+        budget = WORK_BYTES if Path('/candidate-output.tar').is_file() else 8 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_FSIZE, (budget, budget))
         prompt = Path('/input/native-prompt').open('rb')
     server = await asyncio.start_server(_bridge, '127.0.0.1', PORT, limit=65536)
     async with server:
@@ -348,11 +371,60 @@ async def _inside(timeout, argv):
             session = Path('/state/native.jsonl')
             if native and status == 0 and session.is_file() and session.stat().st_size <= 8 * 1024 * 1024:
                 shutil.copyfile(session, '/session-output.jsonl')
+            output = Path('/candidate-output.tar')
+            if native and status == 0 and output.is_file():
+                _freeze_workspace()
+                _export_candidate(output)
             return status if status >= 0 else 128 - status
         except TimeoutError:
             process.kill()
             await process.wait()
             return 124
+
+
+def _freeze_workspace():
+    """Stop every remaining sandbox process before archiving as the namespace init."""
+    if os.getpid() != 1:
+        raise SandboxError('workspace freeze requires a private PID namespace')
+    try:
+        os.kill(-1, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        active = False
+        for process in Path('/proc').iterdir():
+            if process.name.isdecimal() and process.name != '1':
+                try:
+                    status = (process / 'stat').read_text().rsplit(')', 1)[1].split()[0]
+                except FileNotFoundError:
+                    continue
+                active |= status != 'Z'
+        if not active:
+            return
+        time.sleep(0.01)
+    raise SandboxError('sandbox processes did not stop before candidate export')
+
+
+def _export_candidate(output):
+    """Export only regular files with deterministic metadata from the isolated work tree."""
+    root = Path('/work')
+    paths = sorted(root.rglob('*'))
+    if len(paths) > 20000:
+        raise SandboxError('candidate exceeds file count')
+    with tarfile.open(output, 'w') as archive:
+        for path in paths:
+            relative = path.relative_to(root)
+            mode = path.lstat().st_mode
+            if '.git' in relative.parts or (not stat.S_ISREG(mode) and not stat.S_ISDIR(mode)):
+                raise SandboxError('candidate includes an unsupported path')
+            if stat.S_ISDIR(mode):
+                continue
+            metadata = tarfile.TarInfo(relative.as_posix())
+            metadata.mode = 0o755 if mode & 0o111 else 0o644
+            metadata.size = path.stat().st_size
+            with path.open('rb') as file:
+                archive.addfile(metadata, file)
 
 
 if __name__ == '__main__':
