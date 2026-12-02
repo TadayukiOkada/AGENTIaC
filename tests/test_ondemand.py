@@ -116,6 +116,100 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.get('/v1/chat/completions', 'POST'))[0], 200)
         self.assertEqual((self.ondemand.loads, self.ondemand.unloads), (2, 1))
 
+    async def delayed_request(self, path):
+        """Hold the backend before its first response byte."""
+        entered, release = asyncio.Event(), asyncio.Event()
+        self.delays[path] = entered, release
+        reader, writer = await asyncio.open_connection('127.0.0.1', self.port)
+        self.addCleanup(writer.close)
+        writer.write(f'POST {path} HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: 0\r\n\r\n'.encode())
+        await writer.drain()
+        writer.write_eof()
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        return reader, release
+
+    def enable_delays(self):
+        self.delays = {}
+        backend_writers = set()
+        command = self.ondemand.command
+
+        async def stop_connections(argv, timeout):
+            if argv[0] == 'stop':
+                for writer in backend_writers:
+                    writer.close()
+            return await command(argv, timeout)
+
+        async def backend(reader, writer):
+            backend_writers.add(writer)
+            try:
+                head = await reader.readuntil(b'\r\n\r\n')
+                path = head.split(b' ')[1].decode()
+                if path in self.delays:
+                    entered, release = self.delays[path]
+                    entered.set()
+                    await release.wait()
+                writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}')
+                await writer.drain()
+            except (ConnectionError, OSError):
+                pass
+            finally:
+                backend_writers.discard(writer)
+                writer.close()
+
+        self.ondemand.backend = backend
+        self.ondemand.command = stop_connections
+
+    async def assert_stops_when_idle(self):
+        async with asyncio.timeout(2):
+            while self.ondemand.state != 'unloaded':
+                await asyncio.sleep(0.02)
+
+    async def test_silent_prefill_stays_loaded_and_final_completion_starts_idle_timer(self):
+        self.enable_delays()
+        reader, release = await self.delayed_request('/slow')
+        await asyncio.sleep(0.55)
+        self.assertEqual(self.ondemand.state, 'ready')
+        self.assertNotIn('stop', self.ondemand.calls)
+        release.set()
+        self.assertIn(b'200 OK', await asyncio.wait_for(reader.read(), 2))
+        self.assertEqual(self.ondemand.state, 'ready')
+        await self.assert_stops_when_idle()
+
+    async def test_one_completion_does_not_unprotect_another_request(self):
+        self.enable_delays()
+        first, release_first = await self.delayed_request('/first')
+        second, release_second = await self.delayed_request('/second')
+        release_first.set()
+        self.assertIn(b'200 OK', await asyncio.wait_for(first.read(), 2))
+        await asyncio.sleep(0.55)
+        self.assertEqual(len(self.ondemand.active_requests), 1)
+        self.assertEqual(self.ondemand.state, 'ready')
+        release_second.set()
+        self.assertIn(b'200 OK', await asyncio.wait_for(second.read(), 2))
+        await self.assert_stops_when_idle()
+
+    async def test_expired_request_does_not_prevent_idle_unload(self):
+        self.ondemand.active_timeout = 0.65
+        self.enable_delays()
+        reader, release = await self.delayed_request('/stalled')
+        try:
+            await asyncio.sleep(0.45)
+            self.assertEqual(self.ondemand.state, 'ready')
+            await self.assert_stops_when_idle()
+            self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+        finally:
+            release.set()
+
+    async def test_explicit_unload_closes_protected_request_immediately(self):
+        self.enable_delays()
+        reader, release = await self.delayed_request('/active')
+        try:
+            code, status = await self.get('/ondemand/unload', 'POST')
+            self.assertEqual((code, status['state']), (200, 'unloaded'))
+            self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+        finally:
+            release.set()
+
     async def test_failed_load_returns_503_cleans_up_and_does_not_retry_at_once(self):
         self.ondemand.fail_start = True
         code, body = await self.get('/v1/models', load=True)
