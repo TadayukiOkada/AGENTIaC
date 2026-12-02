@@ -694,7 +694,7 @@ def model_recommend(args):
     try:
         report = catalog.recommend(ROOT, node=args.node, task=args.task, context=args.context,
                                    storage=None if args.no_storage else _storage_readings(),
-                                   current=_route_now())
+                                   current=_route_now(), cohort_id=args.cohort)
     except ValueError as error:
         raise SystemExit(str(error))
     if args.json:
@@ -713,15 +713,31 @@ def model_recommend(args):
             if check['status'] != 'ok' or args.explain:
                 print(f"      {check['status']:<9} {check['check']:<9} {check['reason'] or ''}")
         comparison = entry['comparison']
-        if comparison and (args.explain or comparison['passes']):
-            for name, condition in comparison['conditions'].items():
-                print(f"      {'met' if condition['ok'] else 'not met':<9} {name:<23} "
-                      f"candidate {condition['candidate']}  incumbent {condition['incumbent']}"
-                      + (f"  bound {condition['bound']}" if 'bound' in condition else ''))
-            if comparison['state'] == 'compared':
-                print(f"      compared on {len(comparison['shared_tasks'])} tasks both sides ran; "
-                      f"not run by the candidate: {', '.join(comparison['incumbent_only']) or 'none'}")
+        if comparison and not entry['excluded']:
+            paired = comparison['paired']
+            print(f"      {comparison['verdict']} | cohort {', '.join(paired['cohort_ids']) or 'unknown'} | "
+                  f"{len(paired['pairs'])}/{paired['expected']} cases paired")
             print(f'      {comparison["note"]}')
+            for side, quality in paired['quality'].items():
+                if quality['n']:
+                    print(f"      {side}: {quality['passed']}/{quality['n']} passed "
+                          f"(95% Wilson CI {quality['low']:.1%}–{quality['high']:.1%})")
+            rollback = paired['rollback']
+            if rollback:
+                print(f"      rollback artifact {rollback['path']}: "
+                      f"{'digest verified' if rollback['verified'] else 'unverified'}")
+            for pair in paired['pairs']:
+                names = pair['new_acceptance_failures'] + pair['new_regressions']
+                if args.explain or names or pair['candidate_passed'] != pair['incumbent_passed']:
+                    print(f"      {pair['task']} seed {pair['seed']}: "
+                          f"pass {pair['incumbent_passed']} → {pair['candidate_passed']}, "
+                          f"wall {pair['incumbent_wall_s']} → {pair['candidate_wall_s']} s")
+                    for name in names:
+                        print(f'        new failure: {name}')
+            if args.explain:
+                for name, condition in comparison['aggregate']['conditions'].items():
+                    print(f"      historical {name}: candidate {condition['candidate']}, "
+                          f"incumbent {condition['incumbent']}")
     meaning = {'incumbent': 'keep the current route: nothing that survived the filter met the promotion rule',
                'candidate': 'a candidate met the promotion rule; switching the route is still an operator '
                             f'action ({cli_name()} route TARGET, after a tested rollback)',
@@ -1142,6 +1158,7 @@ def build_parser(former=True):
     p.add_argument('--context', type=int, metavar='N',
                    help='recommend: the context a candidate must serve (default: what the route gives today)')
     p.add_argument('--explain', action='store_true', help='recommend: also print the checks that passed')
+    p.add_argument('--cohort', help='recommend: select a recorded paired evaluation cohort')
     p.add_argument('--no-storage', action='store_true',
                    help='recommend: do not read free space over SSH; the disk gate then reports unknown')
     p.add_argument('--write', action='store_true', help='names or compatibility: write the generated documentation')

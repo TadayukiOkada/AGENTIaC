@@ -221,6 +221,10 @@ def _example(row):
             'case': row['case'][:12], 'attempt': row['attempt'], 'trace': row['trace']}
 
 
+def regression_names(result):
+    return set(result.get('regression_failed') or ())
+
+
 def new_regressions(root=ROOT, candidate=None, against=None, task=None):
     """The comparison PA §9.3 could not make from aggregates: which test names break for one alias and not the other.
 
@@ -235,8 +239,7 @@ def new_regressions(root=ROOT, candidate=None, against=None, task=None):
                 and row['class'] not in (INFRASTRUCTURE, 'grader-error')]
         by_run = collections.defaultdict(set)
         for row in rows:
-            for name in row['result'].get('regression_failed') or ():
-                by_run[row['task'], row['variant']].add(name)
+            by_run[row['task'], row['variant']].update(regression_names(row['result']))
         return {(row['task'], row['variant']) for row in rows}, by_run
 
     candidate_runs, candidate_failing = failing(candidate)

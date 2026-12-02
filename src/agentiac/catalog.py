@@ -41,15 +41,15 @@ TASKS = ('coding',)
 CONCLUSIONS = ('incumbent', 'candidate', 'insufficient-evidence')
 
 #: Roadmap Phase 5, quoted in the output so a screen cannot drift from the rule it applies
-PROMOTION_RULE = ('pass rate not lower than the incumbent lower bound, no new regression class, '
-                  'and 25% shorter median wall time or a capacity gain')
+PROMOTION_RULE = ('no new failures on matched cases and either a 25% paired wall time gain '
+                  'or a capacity gain, with complete evidence and a verified rollback artifact')
 
 GIB = 2 ** 30
 DEFAULT_SCRATCH_GIB = 15           # scripts/storage.py's default for a node with no declared worker
 FLOOR_GIB = 40                     # what the owner keeps free at all times; scripts/storage.py and prepare both apply it
 WALL_MARGIN = 0.75                 # "25% shorter", as the promotion rule words it
 
-#: what the promotion rule reads; a task missing one of them cannot be set against anything
+#: historical aggregate metrics displayed alongside the case comparison
 COMPARED = ('pass_rate', 'regression_pass_rate', 'wall_time_s')
 
 
@@ -474,17 +474,8 @@ def _pooled(measured, keys):
     return out
 
 
-def compare(candidate, incumbent, root):
-    """The Roadmap Phase 5 promotion rule, one condition at a time, over rows that may rank (X21).
-
-    `no new regression class` is measured as the aggregate regression pass rate, because that is
-    all the Evidence database stores; the failing test *names* are in the trace, and comparing
-    those is T11.2's job. The output says so rather than claiming the stronger check.
-
-    Both sides are pooled over the same work only: the tasks each ran with the same Agent at the same
-    version. What only one side ran is listed, and `_conclude` will not promote a candidate that left
-    out any of the incumbent's tasks.
-    """
+def _aggregate_comparison(candidate, incumbent, root):
+    """Historical estimates for display."""
     candidate_rows = _measured(root, candidate['identity']['config_id'])
     incumbent_rows = _measured(root, incumbent['identity']['config_id'])
     if not candidate_rows or not incumbent_rows:
@@ -528,12 +519,41 @@ def compare(candidate, incumbent, root):
                     'proposes it and stops (PA §9.3)'}
 
 
+def compare(candidate, incumbent, root, *, cohort_id=None, index=None):
+    aggregate = _aggregate_comparison(candidate, incumbent, root)
+    paired = evidence.promotion_pairs(root, candidate['identity']['config_id'],
+                                      incumbent['identity']['config_id'], cohort_id=cohort_id, index=index)
+    pairs = paired['pairs']
+    quality_ok = all(not (pair['incumbent_passed'] and not pair['candidate_passed'])
+                     and not pair['new_acceptance_failures'] and not pair['new_regressions'] for pair in pairs)
+    wall_ok = bool(pairs) and statistics.median(
+        pair['candidate_wall_s'] - WALL_MARGIN * pair['incumbent_wall_s'] for pair in pairs) <= 0
+    capacity_ok = (candidate['declared']['context_window'] or 0) > (incumbent['declared']['context_window'] or 0)
+    paired['quality'] = {}
+    for side in ('candidate', 'incumbent'):
+        count = sum(pair[f'{side}_passed'] for pair in pairs)
+        low, high = evidence.wilson(count, len(pairs))
+        paired['quality'][side] = {'passed': count, 'n': len(pairs), 'low': low, 'high': high}
+    complete = bool(pairs) and not paired['issues']
+    passes = complete and quality_ok and (wall_ok or capacity_ok)
+    verdict = ('insufficient-evidence' if not complete else 'new-regression' if not quality_ok
+               else 'promotable' if passes else 'threshold-not-met')
+    return {**aggregate, 'comparison_schema': 2, 'verdict': verdict, 'passes': passes,
+            'state': 'compared' if complete else 'insufficient-evidence',
+            'aggregate': aggregate, 'paired': paired, 'cohort_ids': paired['cohort_ids'],
+            'paired_gates': {'quality': bool(pairs) and quality_ok, 'wall_time_s': wall_ok,
+                             'capacity_gain': capacity_ok},
+            'note': '; '.join(paired['issues']) or 'matched case comparison complete'}
+
+
+
 def _label(key):
     agent, version, task = key
     return f'{task} ({agent} {version})'
 
 
-def recommend(root=ROOT, *, node=None, task='coding', context=None, storage=None, current=None, now=None):
+def recommend(root=ROOT, *, node=None, task='coding', context=None, storage=None, current=None, now=None,
+              cohort_id=None):
     """`agentiac model recommend`: filter, then rank, then one of three conclusions. Never anything else."""
     if task not in TASKS:
         raise ValueError(f'--task {task} has no evidence; the tasks with measurements today are {", ".join(TASKS)}')
@@ -545,6 +565,7 @@ def recommend(root=ROOT, *, node=None, task='coding', context=None, storage=None
     required = context if context is not None else (incumbent['declared']['context_window'] or 0)
     ledger = _license_ledger(root)
     candidates = []
+    index = evidence.promotion_index(root)
     for row in targets(root, current=current, now=now, graph=graph):
         entry = {'target': row['target'], 'node': row['node'], 'incumbent': row['target'] == current,
                  'declared': row['declared'], 'identity': row['identity'], 'evidence': row['evidence']}
@@ -552,11 +573,12 @@ def recommend(root=ROOT, *, node=None, task='coding', context=None, storage=None
                                    storage=storage, ledger=ledger)
         entry['excluded'] = [check for check in entry['filters'] if check['status'] == 'excluded']
         entry['gaps'] = [check for check in entry['filters'] if check['status'] == 'unknown']
-        entry['comparison'] = None if entry['incumbent'] else compare(row, incumbent, root)
+        entry['comparison'] = None if entry['incumbent'] else compare(
+            row, incumbent, root, cohort_id=cohort_id, index=index)
         candidates.append(entry)
     return {'schema_version': 1, 'task': task, 'node': node, 'required_context': required,
             'rule': PROMOTION_RULE, 'incumbent': _brief(incumbent), 'conclusion': _conclude(candidates),
-            'candidates': candidates, 'recommended': None}
+            'candidates': candidates, 'recommended': None, 'comparison_schema': 2}
 
 
 def _brief(row):
@@ -577,7 +599,7 @@ def _conclude(candidates):
         return 'incumbent'
     compared = [entry for entry in survivors if entry['comparison']['state'] == 'compared']
     winners = [entry for entry in compared if entry['comparison']['passes']]
-    if any(not entry['gaps'] and not entry['comparison']['incumbent_only'] for entry in winners):
+    if any(not entry['gaps'] for entry in winners):
         return 'candidate'
     if winners:
         # something would win if the gates had been read or the incumbent's tasks had all been run: the
