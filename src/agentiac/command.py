@@ -367,6 +367,7 @@ def run(argv):
 
 def run_operation_plan(args):
     from agentiac.operations.plan_store import PlanStore, SCHEMA
+    from agentiac.operations.plan import AdoptionPlan, CalibrationPlan
     from sqlite3 import Error as DatabaseError
 
     if args.action == 'apply' and os.environ.get('AGENTIAC_OPERATION_PLAN') != '1':
@@ -378,6 +379,24 @@ def run_operation_plan(args):
         elif args.action == 'plan' and args.plan_action == 'route':
             route = operation_route()
             result = store.prepare_route(route.prepare_managed(args.target))
+        elif args.action == 'plan' and args.plan_action == 'calibrate':
+            import hashlib
+            credential = os.environ.get('AGENTIAC_CALIBRATION_KEY', '')
+            if len(credential) < 32:
+                raise ValueError('calibration requires a dedicated key of at least 32 characters')
+            result = store.prepare_calibration(CalibrationPlan(
+                args.endpoint, args.profile_digest, args.ttl, args.concurrency, args.memory_floor,
+                hashlib.sha256(credential.encode()).hexdigest()))
+        elif args.action == 'plan' and args.plan_action == 'adopt-profile':
+            import hashlib
+            from agentiac.operations.plan import canonical
+            review = json.loads(args.owner_review.read_text())
+            review_digest = hashlib.sha256(canonical(review).encode()).hexdigest()
+            result = store.prepare_adoption(AdoptionPlan(args.permit_digest, args.evidence_digest,
+                                                         args.profile_digest, review_digest), review)
+        elif args.action == 'plan' and args.plan_action == 'register-calibration':
+            result = store.register_calibration(args.permit_digest, json.loads(args.report.read_text()),
+                                                credential=os.environ.get('AGENTIAC_CALIBRATION_KEY'))
         elif args.action == 'plan':
             result = store.prepare(args.marker)
         elif args.action == 'approve':
@@ -1245,6 +1264,20 @@ def build_parser(former=True):
     q.add_argument('marker', nargs='+', metavar='MARKER')
     q = operation.add_parser('route', help='prepare a managed route switch and record its baseline')
     q.add_argument('target')
+    q = operation.add_parser('calibrate', help='prepare a dedicated, expiring benchmark permit')
+    q.add_argument('endpoint')
+    q.add_argument('profile_digest')
+    q.add_argument('--ttl', type=int, required=True)
+    q.add_argument('--concurrency', type=int, choices=(2, 4), required=True)
+    q.add_argument('--memory-floor', type=int, required=True, metavar='BYTES')
+    q = operation.add_parser('register-calibration', help='associate benchmark evidence with an issued permit')
+    q.add_argument('permit_digest')
+    q.add_argument('report', type=Path)
+    q = operation.add_parser('adopt-profile', help='prepare a separate reviewed profile adoption decision')
+    q.add_argument('permit_digest')
+    q.add_argument('evidence_digest')
+    q.add_argument('profile_digest')
+    q.add_argument('owner_review', type=Path)
     operation.add_parser('snapshot', help='create a consistent local SQLite backup of the plan ledger')
     q = o.add_parser('approve', help='approve an exact fixture plan digest')
     q.add_argument('digest')

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Measure a disposable loopback serving fixture with a repeatable cohort."""
 import argparse
+from contextlib import contextmanager
+import fcntl
+import hmac
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -12,6 +15,7 @@ from pathlib import Path
 import random
 import re
 import secrets
+import signal
 import socket
 import statistics
 import subprocess
@@ -107,6 +111,63 @@ class Fixture:
         return self.call('request', payload, timeout)
 
 
+def available_memory():
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemAvailable:'):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+class CalibratedReference:
+    """Guard each block and request, with an expiry enforced by the owned child."""
+    endpoint = 'cpu-reference'
+
+    def __init__(self, reference, permit, credential, *, clock=time.time, memory=available_memory):
+        self.reference, self.permit, self.credential = reference, permit, credential
+        self.clock, self.memory = clock, memory
+        self.concurrency = 0
+
+    def describe(self):
+        return self.reference.describe()
+
+    def check(self, concurrency):
+        if not self.permit.allowed(self.credential, endpoint=self.endpoint,
+                                   profile_digest=digest(self.describe()), concurrency=concurrency,
+                                   available_bytes=self.memory(), now=self.clock()):
+            raise ValueError('benchmark is outside its calibration permit')
+
+    def reset(self, block, timeout):
+        self.check(block['concurrency'])
+        self.concurrency = block['concurrency']
+        self.reference.permit_expires_at = self.permit.expires_at
+        return self.reference.reset(block, min(timeout, self.permit.expires_at - self.clock()))
+
+    def observe(self, timeout):
+        self.check(self.concurrency)
+        return self.reference.observe(timeout)
+
+    def request(self, payload, timeout):
+        self.check(self.concurrency)
+        result = self.reference.request(payload, min(timeout, self.permit.expires_at - self.clock()))
+        self.check(self.concurrency)
+        return result
+
+
+# Set the parent-death signal before entering timeout, which independently
+# terminates a disposable server when its approved wall-clock lease runs out.
+_CHILD = """
+import ctypes
+import os
+import signal
+import sys
+parent = int(sys.argv[1])
+prctl = ctypes.CDLL(None, use_errno=True).prctl
+if prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:
+    sys.exit(1)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
 class Reference:
     """Own a CPU-only llama.cpp process on a disposable loopback port."""
     def __init__(self, binary, model, revision, model_digest):
@@ -118,7 +179,8 @@ class Reference:
         if file_digest(self.model) != sha256(model_digest):
             raise ValueError('reference model checksum differs')
         # Do not pass inherited LLAMA_ARG_* settings into a controlled experiment.
-        self.env = {key: val for key, val in os.environ.items() if not key.startswith('LLAMA_ARG_')}
+        self.env = {key: os.environ[key] for key in ('PATH', 'LD_LIBRARY_PATH', 'LANG', 'LC_ALL')
+                    if key in os.environ}
         version = subprocess.run([str(self.binary), '--version'], env=self.env, timeout=10,
                                  capture_output=True, text=True, check=True)
         if not re.search(r'\b' + revision[:7] + r'[a-f0-9]*\b', version.stdout + version.stderr):
@@ -129,6 +191,8 @@ class Reference:
         self.process = None
         self.loads = 0
         self.origin = None
+        self.permit_expires_at = None
+        self.permit_lock_fd = None
 
     def __enter__(self):
         return self
@@ -146,7 +210,10 @@ class Reference:
                 try:
                     self.process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    self.process.kill()
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     self.process.wait()
             self.process = None
 
@@ -178,7 +245,15 @@ class Reference:
                 '--api-key', self.key, '--no-ui', '--parallel', str(block['concurrency']),
                 '--ctx-size', str((block['context'] + 128) * block['concurrency']),
                 '--n-gpu-layers', '0', '--threads', '2', '--threads-batch', '2']
-        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env)
+        if self.permit_expires_at is not None:
+            remaining = self.permit_expires_at - time.time()
+            if remaining <= 0:
+                raise ValueError('calibration permit expired before launch')
+            args = [sys.executable, '-c', _CHILD, str(os.getpid()), 'timeout', '--foreground',
+                    '--kill-after=1s', f'{remaining:.6f}s', *args]
+        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env,
+                                        pass_fds=() if self.permit_lock_fd is None else (self.permit_lock_fd,),
+                                        start_new_session=True)
         self.loads += 1
         self.generation = digest({'nonce': secrets.token_hex(16), 'loads': self.loads, 'build': self.info})
         deadline = time.monotonic() + timeout
@@ -204,7 +279,13 @@ class Reference:
             raise ValueError('reference server exited')
         slots = self._get('/slots', timeout)
         ram = None
-        for line in Path(f'/proc/{self.process.pid}/status').read_text().splitlines():
+        pid = self.process.pid
+        if self.permit_expires_at is not None:
+            children = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
+            if len(children) != 1:
+                raise ValueError('calibration server process could not be identified')
+            pid = int(children[0])
+        for line in Path(f'/proc/{pid}/status').read_text().splitlines():
             if line.startswith('VmRSS:'):
                 ram = int(line.split()[1]) * 1024
                 break
@@ -339,6 +420,20 @@ def benchmark(fixture, cohort, concurrency, *, clock=time.monotonic):
     return report
 
 
+@contextmanager
+def calibration_lock(store, endpoint):
+    path = store.directory / f'calibrate-{endpoint}.lock'
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError('dedicated calibration endpoint is already in use') from error
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -347,6 +442,7 @@ def main():
     parser.add_argument('--reference-model', type=Path)
     parser.add_argument('--reference-revision')
     parser.add_argument('--reference-model-sha256')
+    parser.add_argument('--permit-digest', help='Site ledger permit for the local CPU reference')
     parser.add_argument('--concurrency', default='1,2,4')
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
@@ -359,8 +455,35 @@ def main():
                 raise ValueError('reference run requires a model, revision and model SHA-256')
             with Reference(args.reference_binary, args.reference_model,
                            args.reference_revision, args.reference_model_sha256) as reference:
-                report = benchmark(reference, cohort, concurrency)
+                if args.permit_digest:
+                    from agentiac import mutation, paths
+                    from agentiac.operations.plan_store import PlanStore
+
+                    store = PlanStore(mutation.state_root(paths.root()))
+                    permit = store.calibration_permit(args.permit_digest)
+                    credential = os.environ.get('AGENTIAC_CALIBRATION_KEY')
+                    local = CalibratedReference(reference, permit, credential)
+                    local.check(max(concurrency))
+                    with calibration_lock(store, local.endpoint) as lock:
+                        reference.permit_lock_fd = lock
+                        started = time.time()
+                        try:
+                            report = benchmark(local, cohort, concurrency)
+                            local.check(max(concurrency))
+                        finally:
+                            reference.close()
+                    report['calibration'] = {'permit_digest': permit.digest, 'endpoint': local.endpoint,
+                                             'profile_digest': permit.profile_digest,
+                                             'started_at': started, 'finished_at': time.time()}
+                    report.pop('evidence_digest')
+                    report['evidence_digest'] = digest(report)
+                    report['calibration_signature'] = hmac.new(
+                        credential.encode(), report['evidence_digest'].encode(), hashlib.sha256).hexdigest()
+                else:
+                    report = benchmark(reference, cohort, concurrency)
         else:
+            if args.permit_digest:
+                raise ValueError('permits are supported only for the owned CPU reference process')
             report = benchmark(Fixture(args.endpoint), cohort, concurrency)
         with args.out.open('x') as stream:
             json.dump(report, stream, indent=2, sort_keys=True, allow_nan=False)

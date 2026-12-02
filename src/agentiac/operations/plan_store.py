@@ -1,6 +1,8 @@
 """SQLite intent and receipt ledger for immutable operations."""
 from contextlib import closing, contextmanager
 import fcntl
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -10,7 +12,8 @@ import sqlite3
 import time
 import uuid
 
-from agentiac.operations.plan import EffectNotStarted, FixtureExecutor, FixtureStep, Plan, RoutePlan, SCHEMA, canonical, private_dir
+from agentiac.operations.plan import (AdoptionPlan, CalibrationPlan, EffectNotStarted, FixtureExecutor, FixtureStep,
+                                      Plan, RoutePlan, SCHEMA, canonical, private_dir)
 
 STATE_PATH = Path('artifacts/operation-plans')
 DATABASE = 'plans.sqlite'
@@ -71,7 +74,8 @@ class PlanStore:
         if row is None:
             raise ValueError('operation plan digest was not found')
         document = json.loads(row['document'])
-        plan = RoutePlan.parse(document) if document.get('scope') == 'route' else Plan.parse(document)
+        schemas = {'route': RoutePlan, 'calibrate': CalibrationPlan, 'adopt-profile': AdoptionPlan}
+        plan = schemas.get(document.get('scope'), Plan).parse(document)
         if plan.digest != digest:
             raise ValueError('operation plan digest does not match its document')
         return row, plan
@@ -84,7 +88,7 @@ class PlanStore:
         result = {'schema_version': SCHEMA, 'digest': row['digest'], 'state': row['state'],
                   'plan': plan.document(), 'steps': [{'position': step['position'], 'state': step['state']}
                                                      for step in self._steps(db, row['digest'])]}
-        if isinstance(plan, RoutePlan):
+        if not isinstance(plan, Plan):
             for step in result['steps']:
                 step['phase'] = plan.steps[step['position']]
         if row['expires_at'] is not None:
@@ -98,6 +102,96 @@ class PlanStore:
         if not isinstance(plan, RoutePlan):
             raise ValueError('expected a route plan')
         return self._prepare(plan)
+
+    def prepare_calibration(self, plan):
+        if not isinstance(plan, CalibrationPlan):
+            raise ValueError('expected a calibration plan')
+        return self._prepare(plan)
+
+    def calibration_permit(self, digest):
+        from agentiac.serving.capacity import CalibrationPermit
+
+        with self._locked() as db:
+            row, plan = self._load(db, digest)
+            if not isinstance(plan, CalibrationPlan) or row['receipt'] is None:
+                raise ValueError('calibration permit has not been issued')
+            return CalibrationPermit.parse(json.loads(row['receipt']))
+
+    def register_calibration(self, digest, report, *, credential):
+        """Store an evidence summary under the already issued permit."""
+        from agentiac.serving.capacity import CalibrationPermit
+
+        with self._locked() as db:
+            row, plan = self._load(db, digest)
+            if not isinstance(plan, CalibrationPlan) or row['receipt'] is None:
+                raise ValueError('calibration permit has not been issued')
+            permit = CalibrationPermit.parse(json.loads(row['receipt']))
+            if (not isinstance(credential, str) or not hmac.compare_digest(
+                    hashlib.sha256(credential.encode()).hexdigest(), permit.credential_digest)):
+                raise ValueError('calibration evidence requires its dedicated credential')
+            metadata = report.get('calibration') or {}
+            claimed = report.get('evidence_digest')
+            measured = hashlib.sha256(canonical({key: value for key, value in report.items()
+                                                  if key not in ('evidence_digest', 'calibration_signature')}).encode()).hexdigest()
+            signature = hmac.new(credential.encode(), measured.encode(), hashlib.sha256).hexdigest()
+            if (not hmac.compare_digest(str(report.get('calibration_signature', '')), signature)
+                    or report.get('schema_version') != 1 or claimed != measured
+                    or metadata.get('permit_digest') != digest or metadata.get('profile_digest') != permit.profile_digest
+                    or metadata.get('endpoint') != permit.endpoint
+                    or not permit.issued_at <= metadata.get('started_at', -1)
+                    <= metadata.get('finished_at', -1) < permit.expires_at):
+                raise ValueError('measurement does not match the permit')
+            rows = report.get('results')
+            if not isinstance(rows, list) or not rows:
+                raise ValueError('empty calibration report')
+            def bucket(block):
+                return tuple(block.get(key) for key in ('context', 'temperature', 'workload', 'repetition'))
+
+            baseline = {bucket(block) for block in rows if block.get('concurrency') == 1
+                        and block.get('completed') == 1 and not block.get('errors')}
+            candidates = [block for block in rows if block.get('concurrency') == permit.max_concurrency]
+            eligible = bool(candidates) and all(
+                bucket(block) in baseline and
+                block.get('completed') == permit.max_concurrency and not block.get('errors')
+                and block.get('parallel', {}).get('state') == 'observed' for block in candidates)
+            if any(type(block.get('concurrency')) is not int or not 1 <= block['concurrency'] <= permit.max_concurrency
+                   for block in rows):
+                raise ValueError('calibration exceeded its permitted concurrency')
+            # Keep the permit receipt immutable. Store registration as an independent ledger record.
+            db.execute("""CREATE TABLE IF NOT EXISTS calibration_evidence
+                          (digest TEXT PRIMARY KEY, permit_digest TEXT NOT NULL, eligible INTEGER NOT NULL)""")
+            existing = db.execute('SELECT permit_digest FROM calibration_evidence WHERE digest = ?', (claimed,)).fetchone()
+            if existing and existing[0] != digest:
+                raise ValueError('evidence digest is already associated with another permit')
+            with db:
+                db.execute('INSERT OR IGNORE INTO calibration_evidence VALUES (?, ?, ?)',
+                           (claimed, digest, int(eligible)))
+            return {'state': 'registered', 'permit_digest': digest, 'evidence_digest': claimed,
+                    'parallel_candidate': eligible}
+
+    def prepare_adoption(self, plan, review):
+        if not isinstance(plan, AdoptionPlan):
+            raise ValueError('expected a profile adoption plan')
+        if (not isinstance(review, dict) or review.get('quality_passed') is not True
+                or review.get('slo_passed') is not True
+                or review.get('profile_digest') != plan.profile_digest
+                or review.get('evidence_digest') != plan.evidence_digest
+                or hashlib.sha256(canonical(review).encode()).hexdigest() != plan.owner_review_digest):
+            raise ValueError('profile adoption requires a matching positive quality and SLO review')
+        with self._locked() as db:
+            self._adoption_evidence(db, plan)
+        return self._prepare(plan)
+
+    def _adoption_evidence(self, db, plan):
+        row, calibration = self._load(db, plan.permit_digest)
+        if not isinstance(calibration, CalibrationPlan) or calibration.profile_digest != plan.profile_digest or not row['receipt']:
+            raise ValueError('adoption profile does not match the permit')
+        if db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='calibration_evidence'").fetchone() is None:
+            raise ValueError('no calibration evidence was registered')
+        found = db.execute('SELECT eligible FROM calibration_evidence WHERE digest=? AND permit_digest=?',
+                           (plan.evidence_digest, plan.permit_digest)).fetchone()
+        if not found or not found[0]:
+            raise ValueError('registered evidence does not support the requested parallel profile')
 
     def _prepare(self, plan):
         with self._locked(create=True) as db:
@@ -153,6 +247,8 @@ class PlanStore:
                 return json.loads(row['receipt'])
             if row['state'] not in ('approved', 'applying', 'retryable'):
                 raise ValueError('operation plan requires explicit approval')
+            if isinstance(plan, (CalibrationPlan, AdoptionPlan)):
+                return self._apply_calibration(db, row, plan)
             if isinstance(plan, RoutePlan):
                 if route_executor is None:
                     raise ValueError('route plan requires a route executor')
@@ -212,6 +308,24 @@ class PlanStore:
                 if self.executor.observe(step, record['token']) != 'owned':
                     return outcome('needs-attention', f'marker {step.marker} changed before final verification')
             return self._result(db, digest, 'verified')
+
+    def _apply_calibration(self, db, row, plan):
+        now = self.clock()
+        if now >= row['expires_at']:
+            raise ValueError('operation plan approval expired')
+        if isinstance(plan, AdoptionPlan):
+            self._adoption_evidence(db, plan)
+        with db:
+            db.execute("UPDATE steps SET state='verified' WHERE digest=? AND position=0", (row['digest'],))
+            result = self._view(db, row, plan)
+            result.update(state='verified', recorded_at=now)
+            if isinstance(plan, CalibrationPlan):
+                result['permit'] = {'issued_at': now, 'expires_at': min(now + plan.ttl_s, row['expires_at'])}
+            else:
+                result['decision'] = 'approved-candidate'
+            db.execute("UPDATE plans SET state='verified', receipt=? WHERE digest=?",
+                       (canonical(result), row['digest']))
+        return result
 
     def _apply_route(self, db, row, plan, executor):
         digest = row['digest']

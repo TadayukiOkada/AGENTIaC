@@ -267,3 +267,47 @@ class Capacity:
                     'usage': {key: value for key, value in self._usage.items() if value},
                     'reservations': {key: row for key, (_, row) in self._history.items()},
                     'cold_loads': dict(self._cold)}
+
+
+@dataclass(frozen=True)
+class CalibrationPermit:
+    """A ledger receipt authorizing only a dedicated benchmark endpoint."""
+    digest: str
+    endpoint: str
+    profile_digest: str
+    credential_digest: str
+    issued_at: float
+    expires_at: float
+    max_concurrency: int
+    memory_floor_bytes: int
+
+    @classmethod
+    def parse(cls, receipt):
+        from agentiac.operations.plan import CalibrationPlan
+
+        if not isinstance(receipt, dict) or receipt.get('state') != 'verified':
+            raise ValueError('calibration requires a verified ledger receipt')
+        plan = CalibrationPlan.parse(receipt.get('plan'))
+        approval = receipt.get('approval') or {}
+        permit = receipt.get('permit') or {}
+        issued = permit.get('issued_at')
+        expires = permit.get('expires_at')
+        approved_until = approval.get('expires_at')
+        if (not approval.get('actor') or receipt.get('digest') != plan.digest
+                or any(type(value) not in (int, float) or not math.isfinite(value)
+                       for value in (issued, expires, approved_until))
+                or not issued < expires <= min(issued + plan.ttl_s, approved_until)):
+            raise ValueError('calibration receipt does not match its approval')
+        return cls(plan.digest, plan.endpoint, plan.profile_digest, plan.credential_digest, issued, expires,
+                   plan.max_concurrency, plan.memory_floor_bytes)
+
+    def allowed(self, credential, *, endpoint, profile_digest, concurrency, available_bytes, now):
+        import hashlib
+        import hmac
+
+        return (isinstance(credential, str) and len(credential) >= 32
+                and hmac.compare_digest(hashlib.sha256(credential.encode()).hexdigest(), self.credential_digest)
+                and endpoint == self.endpoint and profile_digest == self.profile_digest
+                and type(concurrency) is int and 1 <= concurrency <= self.max_concurrency
+                and type(available_bytes) is int and available_bytes >= self.memory_floor_bytes
+                and self.issued_at <= now < self.expires_at)
