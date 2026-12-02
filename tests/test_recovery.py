@@ -391,3 +391,15 @@ class ManagedDrainTests(unittest.TestCase):
                     mock.patch.object(recovery, 'worker_epochs', return_value={'worker': 'epoch'}):
                 with recovery.managed_drain(root, timeout=0) as epochs:
                     self.assertEqual(epochs, {'worker': 'epoch'})
+
+    def test_running_managed_mode_remains_fenced_after_flag_is_removed(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / 'artifacts/gateway/admission.managed'
+            marker.parent.mkdir(parents=True)
+            with marker.open('w') as active:
+                fcntl.flock(active, fcntl.LOCK_SH)
+                self.assertTrue(recovery.managed_enabled(root))
+            self.assertFalse(recovery.managed_enabled(root))

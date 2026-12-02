@@ -389,6 +389,7 @@ def startup_handoff(root, folder):
 
 def main():
     import argparse
+    import fcntl
     from importlib.metadata import version
     import json
     import os
@@ -452,7 +453,13 @@ def main():
         generated = Path(directory) / 'config.yaml'
         generated.write_text(yaml.safe_dump(config, sort_keys=False))
         os.environ['WORKER_CONFIG'] = json.dumps({'config': str(generated)})
-        uvicorn.run(app, host='127.0.0.1', port=args.port, workers=1, timeout_graceful_shutdown=20)
+        live = os.open(args.config.parent / 'admission.managed',
+                       os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(live, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            uvicorn.run(app, host='127.0.0.1', port=args.port, workers=1, timeout_graceful_shutdown=20)
+        finally:
+            os.close(live)
 
 
 if __name__ == '__main__':

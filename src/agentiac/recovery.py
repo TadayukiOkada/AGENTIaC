@@ -176,7 +176,24 @@ def managed_settings(root):
 
 
 def managed_enabled(root):
-    return managed_settings(root).get('AGENTIAC_MANAGED_GATEWAY') == '1'
+    import fcntl
+
+    if managed_settings(root).get('AGENTIAC_MANAGED_GATEWAY') == '1':
+        return True
+    # Detect the running mode even if the environment file has been edited.
+    path = Path(root) / 'artifacts/gateway/admission.managed'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -185,7 +202,7 @@ def managed_drain(root, *, timeout=30, clock=time.monotonic, sleep=time.sleep):
     import fcntl
     root = Path(root)
     settings = managed_settings(root)
-    if settings.get('AGENTIAC_MANAGED_GATEWAY') != '1':
+    if settings.get('AGENTIAC_MANAGED_GATEWAY') != '1' and not managed_enabled(root):
         yield
         return
     path = root / 'artifacts/gateway/admission.lock'
