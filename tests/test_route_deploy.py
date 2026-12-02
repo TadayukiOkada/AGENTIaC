@@ -31,6 +31,9 @@ class Checkout(unittest.TestCase):
                            ('infra/inventory.yml', INVENTORY)):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(text)
+        for path in ('gateway/serving_ingress.py', *route._SERVING):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text('# serving fixture\n')
         (root / 'artifacts').mkdir()
         self.root = root
         for name, value in (('ROOT', root), ('ROUTES', root / 'gateway/local-coder.json'), ('OUT', root / 'artifacts/gateway')):
@@ -63,6 +66,13 @@ class SignatureTests(Checkout):
                 path.write_text(path.read_text() + '# changed\n')
                 for unit in route.SOURCES:
                     self.assertNotEqual(route.signature(unit), before[unit])
+
+    def test_serving_policy_change_makes_only_local_gateway_pending(self):
+        route.record('gateway')
+        route.record('chatgpt')
+        (self.root / 'infra/serving.yml').write_text('version: 1\n')
+        self.assertTrue(route.pending('gateway'))
+        self.assertFalse(route.pending('chatgpt'))
 
     def test_a_new_lock_is_pending_for_both_gateways_because_they_share_the_venv(self):
         route.write('a')

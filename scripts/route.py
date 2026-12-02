@@ -38,8 +38,11 @@ OUT = ROOT / 'artifacts/gateway'
 # .venv-gateway: without it a new LiteLLM would be installed and never loaded.
 _CALLBACKS = ('gateway/gateway_callbacks.py', 'gateway/task_policy.py', 'gateway/identity_policy.py',
               'gateway/chatgpt_auth.py', 'gateway/cloud_session.py', 'src/agentiac/repo_policy.py',
-              'secrets/gateway.env', 'requirements-gateway.lock')
-SOURCES = {'gateway': _CALLBACKS, 'chatgpt': ('gateway/chatgpt.yaml', *_CALLBACKS)}
+              'secrets/gateway.env', 'requirements-gateway.lock', 'gateway/serving_ingress.py')
+_SERVING = ('scripts/ondemand-proxy.py', 'src/agentiac/load_receipt.py', 'src/agentiac/serving/__init__.py',
+            'src/agentiac/serving/capacity.py', 'src/agentiac/serving/policy.py')
+_SERVING_DECLARATIONS = ('infra/serving.yml', 'infra/serving-workers.yml')
+SOURCES = {'gateway': (*_CALLBACKS, *_SERVING), 'chatgpt': ('gateway/chatgpt.yaml', *_CALLBACKS)}
 
 
 def target_params(base, routes, target):
@@ -169,6 +172,11 @@ def signature(kind):
     if kind == 'gateway':
         files = rendered(current())
         digest.update((files['config.yaml'] + files['routes.json'] + files['nodes.json']).encode())
+        for path in _SERVING_DECLARATIONS:
+            declaration = ROOT / path
+            digest.update(path.encode())
+            if declaration.is_file():
+                digest.update(hashlib.sha256(declaration.read_bytes()).digest())
     for path in SOURCES[kind]:
         digest.update(paths.locate(path, ROOT).read_bytes())
     return digest.hexdigest()

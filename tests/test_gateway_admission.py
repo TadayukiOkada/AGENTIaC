@@ -67,3 +67,30 @@ class SettlementTests(unittest.TestCase):
     def test_worker_stop_proof_requires_rotation(self):
         self.assertEqual(self.settle(state='stopped').state, 'uncertain')
         self.assertEqual(self.settle(state='stopped', current='new-epoch').state, 'stopped')
+
+
+class EpochTests(unittest.TestCase):
+    def test_restart_requires_a_new_worker_epoch_without_active_work(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import yaml
+        from agentiac.serving.policy import Policy
+
+        fixture = GATEWAY.parents[1] / 'examples/site/infra/serving.yml'
+        policy = Policy.parse(yaml.safe_load(fixture.read_text()))
+        routes = {'example': ('http://127.0.0.1:19082', 'model', {})}
+        workers = {'example-endpoint': {'base': 'http://127.0.0.1:19082', 'key_env': 'FIXTURE_WORKER_KEY',
+                                        'deploy_epoch': 'deploy'}}
+        with TemporaryDirectory() as directory, patch.dict('os.environ', {'FIXTURE_WORKER_KEY': 'fixture'}):
+            path = Path(directory) / 'epochs.json'
+            dispatch = ingress.Dispatch(policy, routes, workers, path)
+            endpoint = 'example-endpoint'
+            status = {'closed': False, 'admission_epoch': 'initial', 'requests': {'active': 0, 'uncertain': 0}}
+            self.assertEqual(dispatch.admit_epoch(endpoint, status), 'initial')
+            restarted = ingress.Dispatch(policy, routes, workers, path)
+            self.assertIsNone(restarted.admit_epoch(endpoint, status))
+            status['admission_epoch'] = 'rotated'
+            status['requests']['active'] = 1
+            self.assertIsNone(restarted.admit_epoch(endpoint, status))
+            status['requests']['active'] = 0
+            self.assertEqual(restarted.admit_epoch(endpoint, status), 'rotated')

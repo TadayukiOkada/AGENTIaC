@@ -40,6 +40,29 @@ class MetadataLogger(CustomLogger):
                 raise HTTPException(status_code=403, detail='Cloud capability is no longer authorized') from error
             if not task_policy.model_allowed(data.get('model'), aliases):
                 raise HTTPException(status_code=403, detail='Model is not allowed for this key')
+        if os.environ.get('AGENTIAC_MANAGED_GATEWAY') == '1' and not REFRESH:
+            import serving_ingress
+            dispatch = serving_ingress.DISPATCH
+            if dispatch is None:
+                from fastapi import HTTPException
+                raise HTTPException(status_code=503, detail='Managed gateway is not initialized')
+            alias = data.get('model')
+            extra = data.get('extra_headers') or {}
+            if isinstance(extra, dict):
+                data['extra_headers'] = {name: value for name, value in extra.items()
+                                         if not str(name).lower().startswith('x-agentiac-')}
+            if alias in dispatch.capacity.policy.aliases:
+                from fastapi import HTTPException
+                if not isinstance(extra, dict) or any(key in data for key in (
+                        'api_base', 'api_key', 'custom_llm_provider', 'base_url', 'extra_body',
+                        'fallbacks', 'model_list', 'router_settings')):
+                    raise HTTPException(status_code=400, detail='Managed transport overrides are forbidden')
+                principal = user if user in task_policy.CODE_USERS or user == task_policy.TASK_USER else 'gateway-user'
+                ticket = dispatch.issue(alias, principal)
+                if ticket is None:
+                    raise HTTPException(status_code=429, detail='Managed gateway is busy')
+                data['extra_headers'][serving_ingress.BRIDGE_HEADER] = ticket
+                return data
         if data.get('model') in SUBSCRIPTION:
             await asyncio.to_thread(_require_chatgpt_signin)
         else:
