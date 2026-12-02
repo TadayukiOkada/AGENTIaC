@@ -1,0 +1,131 @@
+"""Immutable declarations and the executor for local operation fixtures."""
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+SCHEMA = 1
+SCOPE = 'filesystem-fixture'
+KIND = 'create-marker'
+NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', re.ASCII)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+
+
+def marker_name(value):
+    if not isinstance(value, str) or not NAME.fullmatch(value):
+        raise ValueError('marker names must be 1–64 ASCII letters, digits, underscores or hyphens')
+    return value
+
+
+@dataclass(frozen=True)
+class FixtureStep:
+    marker: str
+
+    def __post_init__(self):
+        marker_name(self.marker)
+
+    def document(self):
+        return {'kind': KIND, 'marker': self.marker, 'baseline': 'absent'}
+
+
+STEP_TYPES = {KIND: FixtureStep}
+
+
+@dataclass(frozen=True)
+class Plan:
+    steps: tuple[FixtureStep, ...]
+
+    def __post_init__(self):
+        if (type(self.steps) is not tuple or not 1 <= len(self.steps) <= 32
+                or any(type(step) is not FixtureStep for step in self.steps)
+                or len({step.marker for step in self.steps}) != len(self.steps)):
+            raise ValueError('a fixture plan requires 1–32 distinct markers')
+
+    def document(self):
+        return {'schema_version': SCHEMA, 'scope': SCOPE, 'steps': [step.document() for step in self.steps]}
+
+    @property
+    def digest(self):
+        return hashlib.sha256(canonical(self.document()).encode('ascii')).hexdigest()
+
+    @classmethod
+    def parse(cls, document):
+        try:
+            plan = cls(tuple(STEP_TYPES[step['kind']](step['marker']) for step in document['steps']))
+            if canonical(plan.document()) == canonical(document):
+                return plan
+        except (KeyError, TypeError, ValueError):
+            pass
+        raise ValueError('invalid or unsupported operation plan')
+
+
+def private_dir(path):
+    """Use only actual directories within the fixture state tree."""
+    path.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise ValueError(f'expected a real directory at {path}')
+    return path
+
+
+class EffectNotStarted(Exception):
+    """An error occurred before the marker was published."""
+
+
+class FixtureExecutor:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+
+    def observe(self, step, token=None):
+        path = self.folder / step.marker
+        try:
+            if not stat.S_ISDIR(self.folder.lstat().st_mode):
+                return 'foreign'
+            if token is None:
+                path.lstat()
+                return 'foreign'
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return 'absent'
+        except OSError:
+            return 'foreign'
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return 'foreign'
+            expected = self._content(token)
+            return 'owned' if stream.read(len(expected) + 1) == expected else 'foreign'
+
+    @staticmethod
+    def _content(token):
+        return f'agentiac fixture marker v1\n{token}\n'.encode('ascii')
+
+    def effect(self, step, token):
+        """Publish a complete marker atomically, with no replacement."""
+        staging = None
+        try:
+            private_dir(self.folder)
+            with tempfile.NamedTemporaryFile(dir=self.folder, prefix='.stage-', delete=False) as stream:
+                staging = Path(stream.name)
+                stream.write(self._content(token))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(staging, self.folder / step.marker)
+        except OSError as error:
+            raise EffectNotStarted(str(error)) from error
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
+
+    def sync(self):
+        for path in (self.folder, self.folder.parent):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)

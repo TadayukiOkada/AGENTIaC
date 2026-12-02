@@ -59,6 +59,7 @@ test_mutation
 test_netwatch
 test_observe
 test_ondemand
+test_operation_plan
 test_paths
 test_pathwatch
 test_pi_pin
