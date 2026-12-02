@@ -368,3 +368,26 @@ class UnitTests(unittest.TestCase):
         for name in armed:
             self.assertTrue(hosts[name].get('ondemand_persistent'), name)
             self.assertNotIn('borrowed', hosts[name], name)
+
+
+class ManagedDrainTests(unittest.TestCase):
+    def test_active_gateway_lock_causes_drain_timeout_without_worker_probe(self):
+        import fcntl
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'artifacts/gateway/admission.lock'
+            path.parent.mkdir(parents=True)
+            with path.open('w') as active, \
+                    mock.patch.object(recovery, 'managed_settings', return_value={'AGENTIAC_MANAGED_GATEWAY': '1'}), \
+                    mock.patch.object(recovery, 'worker_epochs') as check:
+                fcntl.flock(active, fcntl.LOCK_SH)
+                with self.assertRaisesRegex(TimeoutError, 'did not drain'):
+                    with recovery.managed_drain(root, timeout=0):
+                        self.fail('drain must fail before side effects')
+                check.assert_not_called()
+            with mock.patch.object(recovery, 'managed_settings', return_value={'AGENTIAC_MANAGED_GATEWAY': '1'}), \
+                    mock.patch.object(recovery, 'worker_epochs', return_value={'worker': 'epoch'}):
+                with recovery.managed_drain(root, timeout=0) as epochs:
+                    self.assertEqual(epochs, {'worker': 'epoch'})

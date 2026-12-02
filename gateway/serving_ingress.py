@@ -47,7 +47,7 @@ DISPATCH = None
 
 
 class Dispatch:
-    def __init__(self, policy, routes, workers, epoch_file):
+    def __init__(self, policy, routes, workers, epoch_file, *, handoff=None):
         from agentiac.serving.capacity import Capacity
         from agentiac.serving.policy import identifier
         from urllib.parse import urlsplit
@@ -59,8 +59,10 @@ class Dispatch:
         self.epoch_file = epoch_file
         self.ticket = {}
         self.pending = {}
+        self.fence_tasks = set()
         self.seen = {}
         self.epochs = {}
+        self.handoff = {} if handoff is None else handoff
         if epoch_file.exists():
             import json
             self.epochs = json.loads(epoch_file.read_text())
@@ -162,7 +164,8 @@ class Dispatch:
         if self.seen.get(endpoint) == epoch:
             return epoch
         counts = managed.get('requests') or {}
-        if counts.get('active') != 0 or counts.get('uncertain') != 0 or self.epochs.get(endpoint) == epoch:
+        if (counts.get('active') != 0 or counts.get('uncertain') != 0
+                or self.epochs.get(endpoint) == epoch and self.handoff.get(endpoint) != epoch):
             return None
         epochs = {**self.epochs, endpoint: epoch}
         with tempfile.NamedTemporaryFile(dir=self.epoch_file.parent, mode='w', delete=False) as output:
@@ -179,6 +182,7 @@ class Dispatch:
             os.fsync(directory)
         finally:
             os.close(directory)
+        self.handoff.pop(endpoint, None)
         self.seen[endpoint] = epoch
         self.epochs = epochs
         return epoch
@@ -190,6 +194,25 @@ class Dispatch:
             status = await self.worker_status(client, endpoint, key)
             if settle_reservation(self.capacity, reservation, status).state != 'uncertain':
                 self.pending.pop(key, None)
+
+    def enter_drain_fence(self):
+        import fcntl
+        import os
+
+        base = self.epoch_file.parent / 'admission'
+        gate = os.open(base.with_suffix('.gate'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = None
+        try:
+            fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fd = os.open(base.with_suffix('.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if fd is not None:
+                os.close(fd)
+            raise
+        finally:
+            os.close(gate)
 
     async def request(self, alias, path, request):
         import anyio
@@ -218,6 +241,10 @@ class Dispatch:
         body = bytes(body)
         profile = self.capacity.policy.profiles[self.capacity.policy.aliases[alias]]
         endpoint = profile.endpoint
+        try:
+            fence = self.enter_drain_fence()
+        except OSError:
+            return refuse(503, 'managed admission is draining')
         client = httpx.AsyncClient(timeout=httpx.Timeout(1300, connect=10), trust_env=False)
         reservation = None
         handed_off = False
@@ -286,7 +313,10 @@ class Dispatch:
                         try:
                             await upstream.aclose()
                         finally:
-                            await self.finish(client, reservation)
+                            try:
+                                await self.finish(client, reservation)
+                            finally:
+                                self.release_fence(fence, reservation)
 
             handed_off = True
             forward = {name: val for name, val in upstream.headers.items()
@@ -297,10 +327,35 @@ class Dispatch:
         finally:
             if not handed_off:
                 with anyio.CancelScope(shield=True):
-                    if reservation is not None:
-                        await self.finish(client, reservation)
-                    else:
-                        await client.aclose()
+                    try:
+                        if reservation is not None:
+                            await self.finish(client, reservation)
+                        else:
+                            await client.aclose()
+                    finally:
+                        self.release_fence(fence, reservation)
+
+    def release_fence(self, fd, reservation):
+        import asyncio
+        import os
+        import httpx
+
+        if reservation is None or reservation.request_id not in self.pending:
+            os.close(fd)
+            return
+
+        async def reconcile_before_release():
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    while reservation.request_id in self.pending:
+                        await asyncio.sleep(1)
+                        await self.reconcile(client, reservation.endpoint)
+            finally:
+                os.close(fd)
+
+        task = asyncio.create_task(reconcile_before_release())
+        self.fence_tasks.add(task)
+        task.add_done_callback(self.fence_tasks.discard)
 
     async def finish(self, client, reservation):
         try:
@@ -311,6 +366,25 @@ class Dispatch:
                 self.pending.pop(reservation.request_id, None)
         finally:
             await client.aclose()
+
+
+def startup_handoff(root, folder):
+    """Use a one-time handoff only while its owning Site mutation is unresolved."""
+    import json
+    import time
+    from agentiac import mutation
+
+    path = folder / 'admission-handoff.json'
+    try:
+        proof = json.loads(path.read_text())
+        intent = json.loads((root / mutation.INTENT).read_text())
+        if proof['intent'] == intent['id'] and time.time() < proof['expires_at'] and isinstance(proof['epochs'], dict):
+            return proof['epochs']
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    finally:
+        path.unlink(missing_ok=True)
+    return {}
 
 
 def main():
@@ -348,7 +422,8 @@ def main():
     # The script runs as __main__, while callbacks import this module by name.
     sys.modules['serving_ingress'] = sys.modules[__name__]
     global DISPATCH
-    DISPATCH = Dispatch(policy, routes, workers, args.config.parent / 'admission-epochs.json')
+    DISPATCH = Dispatch(policy, routes, workers, args.config.parent / 'admission-epochs.json',
+                        handoff=startup_handoff(root, args.config.parent))
     managed_ports = {urlsplit(worker['base']).port for worker in workers.values()}
     configured = set()
     for model in config['model_list']:

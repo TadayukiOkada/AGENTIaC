@@ -10,7 +10,9 @@ it, or what the reclaim cost, and nothing more.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
+import time
 import json
 import os
 from pathlib import Path
@@ -163,3 +165,109 @@ def next_step(record):
     if decision == 'stand_down':
         return f'{cli_name()} ops recover status'
     return None
+
+
+def managed_settings(root):
+    from agentiac.secrets import read_env
+
+    path = Path(root) / 'secrets/gateway.env'
+    return read_env(path) if path.is_file() else {}
+
+
+def managed_enabled(root):
+    return managed_settings(root).get('AGENTIAC_MANAGED_GATEWAY') == '1'
+
+
+@contextlib.contextmanager
+def managed_drain(root, *, timeout=30, clock=time.monotonic, sleep=time.sleep):
+    """Fence the managed ingress from local serving mutations."""
+    import fcntl
+    root = Path(root)
+    settings = managed_settings(root)
+    if settings.get('AGENTIAC_MANAGED_GATEWAY') != '1':
+        yield
+        return
+    path = root / 'artifacts/gateway/admission.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    gate = os.open(path.with_suffix('.gate'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = None
+    try:
+        try:
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise TimeoutError('another managed drain owns the admission gate') from error
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        deadline = clock() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    raise TimeoutError('managed ingress did not drain')
+                sleep(0.05)
+        before = worker_epochs(root, settings)
+        yield before
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(gate)
+
+
+def worker_epochs(root, settings=None, *, expected=None):
+    """Read managed worker generations only when all report zero outstanding work."""
+    import urllib.request
+    from urllib.parse import urlsplit
+    import yaml
+    from agentiac.secrets import read_env
+
+    root = Path(root)
+    settings = read_env(root / 'secrets/gateway.env') if settings is None else settings
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    epochs = {}
+    identified = expected is None
+    for endpoint, worker in yaml.safe_load((root / 'infra/serving-workers.yml').read_text()).items():
+        origin = urlsplit(worker['base'])
+        if (origin.scheme, origin.netloc, origin.path, origin.query, origin.fragment) != (
+                'http', f'127.0.0.1:{origin.port}', '', '', '') or not origin.port:
+            raise ValueError('invalid managed worker origin')
+        request = urllib.request.Request(worker['base'] + '/ondemand/status',
+                                         headers={'Authorization': 'Bearer ' + settings[worker['key_env']]})
+        with client.open(request, timeout=5) as response:
+            payload = json.load(response)
+        state = payload['managed']
+        if expected is not None and worker['base'] == expected[0]:
+            if payload.get('identity') != expected[2]:
+                raise ValueError('target worker does not match the declared identity')
+            identified = True
+        counts = state['requests']
+        epoch = state.get('admission_epoch')
+        if (state.get('deploy_epoch') != worker['deploy_epoch'] or state.get('closed') is not False
+                or counts.get('active') != 0 or counts.get('uncertain') != 0 or not epoch):
+            raise TimeoutError(f'managed worker {endpoint} is not drained')
+        epochs[endpoint] = epoch
+    if not epochs or not identified:
+        raise ValueError('no managed worker matches the declared target')
+    return epochs
+
+
+def prepare_gateway_handoff(root, owner, epochs):
+    """Authorize the next Gateway startup to inherit these drained worker epochs."""
+    import tempfile
+    from agentiac import mutation
+
+    mutation.require(root, owner)
+    folder = Path(root) / 'artifacts/gateway'
+    with tempfile.NamedTemporaryFile(dir=folder, mode='w', delete=False) as stream:
+        stage = Path(stream.name)
+        try:
+            json.dump({'intent': owner.record['id'], 'expires_at': time.time() + 120, 'epochs': epochs}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(stage, folder / 'admission-handoff.json')
+        finally:
+            stage.unlink(missing_ok=True)

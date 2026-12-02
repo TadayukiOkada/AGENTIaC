@@ -10,13 +10,13 @@ import sqlite3
 import time
 import uuid
 
-from agentiac.operations.plan import EffectNotStarted, FixtureExecutor, FixtureStep, Plan, SCHEMA, canonical, private_dir
+from agentiac.operations.plan import EffectNotStarted, FixtureExecutor, FixtureStep, Plan, RoutePlan, SCHEMA, canonical, private_dir
 
 STATE_PATH = Path('artifacts/operation-plans')
 DATABASE = 'plans.sqlite'
 DIGEST = re.compile(r'[a-f0-9]{64}')
 MAX_APPROVAL_SECONDS = 86400
-TERMINAL = ('verified', 'stale', 'needs-attention')
+TERMINAL = ('verified', 'stale', 'needs-attention', 'compensated')
 
 DDL = """
 CREATE TABLE plans (
@@ -70,7 +70,8 @@ class PlanStore:
         row = db.execute('SELECT * FROM plans WHERE digest = ?', (digest,)).fetchone()
         if row is None:
             raise ValueError('operation plan digest was not found')
-        plan = Plan.parse(json.loads(row['document']))
+        document = json.loads(row['document'])
+        plan = RoutePlan.parse(document) if document.get('scope') == 'route' else Plan.parse(document)
         if plan.digest != digest:
             raise ValueError('operation plan digest does not match its document')
         return row, plan
@@ -83,17 +84,27 @@ class PlanStore:
         result = {'schema_version': SCHEMA, 'digest': row['digest'], 'state': row['state'],
                   'plan': plan.document(), 'steps': [{'position': step['position'], 'state': step['state']}
                                                      for step in self._steps(db, row['digest'])]}
+        if isinstance(plan, RoutePlan):
+            for step in result['steps']:
+                step['phase'] = plan.steps[step['position']]
         if row['expires_at'] is not None:
             result['approval'] = {'actor': row['approved_by'], 'expires_at': row['expires_at']}
         return result
 
     def prepare(self, markers):
-        plan = Plan(tuple(FixtureStep(marker) for marker in markers))
+        return self._prepare(Plan(tuple(FixtureStep(marker) for marker in markers)))
+
+    def prepare_route(self, plan):
+        if not isinstance(plan, RoutePlan):
+            raise ValueError('expected a route plan')
+        return self._prepare(plan)
+
+    def _prepare(self, plan):
         with self._locked(create=True) as db:
             digest = plan.digest
             existing = db.execute('SELECT 1 FROM plans WHERE digest = ?', (digest,)).fetchone()
             if not existing:
-                if any(self.executor.observe(step) != 'absent' for step in plan.steps):
+                if isinstance(plan, Plan) and any(self.executor.observe(step) != 'absent' for step in plan.steps):
                     raise ValueError('fixture baseline requires every marker to be absent')
                 with db:
                     db.execute("INSERT INTO plans (digest, document, state) VALUES (?, ?, 'planned')",
@@ -135,13 +146,17 @@ class PlanStore:
             db.execute('UPDATE plans SET state = ?, receipt = ? WHERE digest = ?', (state, receipt, digest))
         return result
 
-    def apply(self, digest):
+    def apply(self, digest, *, route_executor=None):
         with self._locked() as db:
             row, plan = self._load(db, digest)
             if row['receipt'] is not None:
                 return json.loads(row['receipt'])
             if row['state'] not in ('approved', 'applying', 'retryable'):
                 raise ValueError('operation plan requires explicit approval')
+            if isinstance(plan, RoutePlan):
+                if route_executor is None:
+                    raise ValueError('route plan requires a route executor')
+                return self._apply_route(db, row, plan, route_executor)
             steps = self._steps(db, digest)
             if ([step['position'] for step in steps] != list(range(len(plan.steps)))
                     or any(step['state'] not in ('pending', 'intent', 'verified')
@@ -197,6 +212,25 @@ class PlanStore:
                 if self.executor.observe(step, record['token']) != 'owned':
                     return outcome('needs-attention', f'marker {step.marker} changed before final verification')
             return self._result(db, digest, 'verified')
+
+    def _apply_route(self, db, row, plan, executor):
+        digest = row['digest']
+        if row['state'] == 'applying' and any(step['position'] > 0 and step['state'] != 'pending'
+                                              for step in self._steps(db, digest)):
+            return self._result(db, digest, 'needs-attention', 'interrupted route apply needs manual reconciliation')
+        if self.clock() >= row['expires_at']:
+            raise ValueError('operation plan approval expired')
+
+        def phase(name, state):
+            with db:
+                db.execute("UPDATE plans SET state = 'applying' WHERE digest = ?", (digest,))
+                db.execute("UPDATE steps SET state = ? WHERE digest = ? AND position = ?",
+                           (state, digest, plan.steps.index(name)))
+
+        outcome, reason = executor(plan, phase, lambda: self.clock() < row['expires_at'])
+        if outcome not in ('verified', 'stale', 'retryable', 'needs-attention', 'compensated'):
+            raise ValueError('route executor returned an invalid outcome')
+        return self._result(db, digest, outcome, reason)
 
     def snapshot(self):
         """Make a consistent SQLite copy while no apply can change the ledger."""
