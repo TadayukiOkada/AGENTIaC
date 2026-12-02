@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Measure a disposable loopback serving fixture with a repeatable cohort."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import socket
+import statistics
+import subprocess
+import sys
+from threading import Event
+import time
+import urllib.request
+from urllib.parse import urlsplit
+
+CODE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CODE / 'src'))
+from agentiac.serving.drivers import finite, natural, parallel_evidence, parse_observation, sha256  # noqa: E402
+
+SCHEMA = 1
+MAX_PAYLOAD = 2**20
+MAX_COHORT_SECONDS = 3600
+ENGINES = {'llama.cpp', 'vllm', 'ollama', 'strata'}
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Cohort:
+    seed: int
+    repetitions: int
+    contexts: tuple[int, ...]
+    temperatures: tuple[str, ...]
+    workloads: tuple[str, ...]
+    sample_s: float
+    duration_s: float
+
+    @classmethod
+    def parse(cls, value):
+        configuration = cls(value['seed'], value['repetitions'], tuple(value['contexts']),
+                            tuple(value['temperatures']), tuple(value['workloads']),
+                            value.get('sample_s', 0.05), value.get('duration_s', 60))
+        if (not 0 <= natural(configuration.seed) <= 2**32 - 1
+                or not 1 <= natural(configuration.repetitions) <= 10
+                or not configuration.contexts or len(configuration.contexts) > 8
+                or any(not 1 <= natural(n) <= 131072 for n in configuration.contexts)
+                or not configuration.temperatures or set(configuration.temperatures) - {'cold', 'warm'}
+                or not configuration.workloads or set(configuration.workloads) - {'uniform', 'mixed'}
+                or not 0.01 <= finite(configuration.sample_s) <= finite(configuration.duration_s) <= 120):
+            raise ValueError('invalid fixture cohort bounds')
+        for values in (configuration.contexts, configuration.temperatures, configuration.workloads):
+            if len(set(values)) != len(values):
+                raise ValueError('duplicate cohort bucket')
+        return configuration
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Fixture:
+    def __init__(self, endpoint):
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme != 'http' or not parsed.hostname or not parsed.port or parsed.username or parsed.password
+                or parsed.path not in ('', '/') or parsed.query or parsed.fragment
+                or not ipaddress.ip_address(parsed.hostname).is_loopback):
+            raise ValueError('endpoint must be a disposable numeric HTTP loopback origin')
+        self.origin = endpoint.rstrip('/')
+        self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def call(self, path, payload=None, timeout=5):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(self.origin + '/serving-fixture/v1/' + path, data=data,
+                                         headers={'Content-Type': 'application/json'})
+        with self.client.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_PAYLOAD + 1)
+        if len(raw) > MAX_PAYLOAD:
+            raise ValueError('fixture response exceeded size limit')
+        return json.loads(raw)
+
+    def describe(self):
+        report = self.call('describe')
+        if report.get('fixture') != 'agentiac-serving-v1' or report.get('engine') not in ENGINES:
+            raise ValueError('endpoint did not assert the isolated fixture contract')
+        return {'engine': report['engine'], 'build_digest': sha256(report['build_digest']),
+                'fixture': report['fixture']}
+
+    def reset(self, block, timeout):
+        self.call('reset', block, timeout)
+
+    def observe(self, timeout):
+        return self.call('observe', timeout=timeout)
+
+    def request(self, payload, timeout):
+        return self.call('request', payload, timeout)
+
+
+class Reference:
+    """Own a CPU-only llama.cpp process on a disposable loopback port."""
+    def __init__(self, binary, model, revision, model_digest):
+        from agentiac.load_receipt import file_digest
+
+        if not re.fullmatch('[a-f0-9]{40}', revision):
+            raise ValueError('reference revision must be a full Git object ID')
+        self.binary, self.model = binary.resolve(strict=True), model.resolve(strict=True)
+        if file_digest(self.model) != sha256(model_digest):
+            raise ValueError('reference model checksum differs')
+        # Do not pass inherited LLAMA_ARG_* settings into a controlled experiment.
+        self.env = {key: val for key, val in os.environ.items() if not key.startswith('LLAMA_ARG_')}
+        version = subprocess.run([str(self.binary), '--version'], env=self.env, timeout=10,
+                                 capture_output=True, text=True, check=True)
+        if not re.search(r'\b' + revision[:7] + r'[a-f0-9]*\b', version.stdout + version.stderr):
+            raise ValueError('reference binary does not identify the required revision')
+        self.info = {'engine': 'llama.cpp', 'build_digest': file_digest(self.binary),
+                     'engine_revision': revision, 'model_digest': model_digest, 'fixture': 'local-cpu-reference'}
+        self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.process = None
+        self.loads = 0
+        self.origin = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def describe(self):
+        return self.info
+
+    def close(self):
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+            self.process = None
+
+    def _open(self, path, timeout, payload=None):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(self.origin + path, data=data,
+                                         headers={'Content-Type': 'application/json',
+                                                  'Authorization': 'Bearer ' + self.key})
+        return self.client.open(request, timeout=timeout)
+
+    def _get(self, path, timeout):
+        with self._open(path, timeout) as response:
+            data = response.read(MAX_PAYLOAD + 1)
+        if len(data) > MAX_PAYLOAD:
+            raise ValueError('reference response exceeded size limit')
+        return json.loads(data)
+
+    def reset(self, block, timeout):
+        self.close()
+        if block['context'] > 4096:
+            raise ValueError('CPU reference context is capped at 4096 tokens')
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        self.origin = f'http://127.0.0.1:{port}'
+        self.key = secrets.token_hex(24)
+        # A single worker process, fixed CPU threads and no GPU layers.
+        args = [str(self.binary), '-m', str(self.model), '--host', '127.0.0.1', '--port', str(port),
+                '--api-key', self.key, '--no-ui', '--parallel', str(block['concurrency']),
+                '--ctx-size', str((block['context'] + 128) * block['concurrency']),
+                '--n-gpu-layers', '0', '--threads', '2', '--threads-batch', '2']
+        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env)
+        self.loads += 1
+        self.generation = digest({'nonce': secrets.token_hex(16), 'loads': self.loads, 'build': self.info})
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise ValueError('reference server failed to start')
+            try:
+                if self._get('/health', min(1, timeout)).get('status') == 'ok':
+                    # Verify this is the server we spawned using its random API key.
+                    self._get('/slots', min(1, timeout))
+                    if block['temperature'] == 'warm':
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError('reference warmup exceeded its budget')
+                        self.request({'context': block['context'], 'seed': block['seed'], 'index': 0}, remaining)
+                    return
+            except OSError:
+                time.sleep(0.03)
+        raise TimeoutError('reference server never became ready')
+
+    def observe(self, timeout):
+        if self.process.poll() is not None:
+            raise ValueError('reference server exited')
+        slots = self._get('/slots', timeout)
+        ram = None
+        for line in Path(f'/proc/{self.process.pid}/status').read_text().splitlines():
+            if line.startswith('VmRSS:'):
+                ram = int(line.split()[1]) * 1024
+                break
+        return {'time_s': time.monotonic(), 'slots': slots, 'generation': self.generation,
+                'loads': self.loads, 'ram_bytes': ram, 'vram_bytes': 0}
+
+    def request(self, payload, timeout):
+        started = time.monotonic()
+        first, terminal = None, None
+        rng = random.Random(payload['seed'])
+        prompt = [rng.randrange(4, 100) for _ in range(payload['context'])]
+        request = {'prompt': prompt, 'seed': payload['seed'], 'n_predict': 96,
+                   'temperature': 0, 'stream': True, 'ignore_eos': True, 'cache_prompt': False}
+        with self._open('/completion', timeout, request) as response:
+            while line := response.readline(MAX_PAYLOAD + 1):
+                if len(line) > MAX_PAYLOAD or time.monotonic() - started > timeout:
+                    raise TimeoutError('reference stream exceeded its budget')
+                if not line.startswith(b'data: '):
+                    continue
+                event = json.loads(line[6:])
+                if event.get('content') and first is None:
+                    first = time.monotonic() - started
+                if event.get('stop') is True:
+                    terminal = event.get('timings')
+                    break
+        if terminal is None:
+            raise ValueError('reference stream did not carry terminal timings')
+        return {'state': 'complete', 'decode_tokens': terminal['predicted_n'],
+                'ttft_s': first, 'latency_s': time.monotonic() - started, 'queue_s': None,
+                'prefill_tok_s': terminal.get('prompt_per_second'), 'decode_tok_s': terminal.get('predicted_per_second')}
+
+
+def percentile(values, fraction=0.95):
+    if not values:
+        return None
+    return round(sorted(values)[math.ceil(len(values) * fraction) - 1], 6)
+
+
+def _metrics(cases, observations, elapsed):
+    def stat(key):
+        values = [finite(case[key]) for case in cases if case.get(key) is not None]
+        return {'median': round(statistics.median(values), 6) if values else None,
+                'p95': percentile(values), 'n': len(values)}
+
+    def peak(key):
+        return max((getattr(row, key) for row in observations if getattr(row, key) is not None), default=None)
+
+    return {'ttft_s': stat('ttft_s'), 'queue_s': stat('queue_s'), 'latency_s': stat('latency_s'),
+            'prefill_tok_s': stat('prefill_tok_s'), 'decode_tok_s': stat('decode_tok_s'),
+            'ram_peak_bytes': peak('ram_bytes'), 'vram_peak_bytes': peak('vram_bytes'),
+            'elapsed_s': round(elapsed, 6),
+            'total_decode_tok_s': round(sum(natural(case['decode_tokens']) for case in cases)
+                                        / elapsed, 6) if elapsed and cases else None}
+
+
+def measure(fixture, engine, cohort, block, *, clock=time.monotonic):
+    fixture.reset(block, cohort.duration_s)
+    stop = Event()
+    start_requests = Event()
+    observations = []
+    observation_error = None
+
+    def sample():
+        nonlocal observation_error
+        try:
+            while not stop.is_set():
+                observations.append(parse_observation(engine, fixture.observe(min(5, cohort.duration_s))))
+                start_requests.set()
+                stop.wait(cohort.sample_s)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            observation_error = type(error).__name__
+        finally:
+            start_requests.set()
+
+    def run(index):
+        start_requests.wait()
+        context = block['context']
+        if block['workload'] == 'mixed' and index % 2:
+            context = max(1, context // 4)
+        return fixture.request({'context': context, 'seed': (block['seed'] + index) % 2**32,
+                                'index': index}, cohort.duration_s)
+
+    started = clock()
+    cases, failures = [], []
+    with ThreadPoolExecutor(max_workers=block['concurrency'] + 1) as pool:
+        observer = pool.submit(sample)
+        requests = [pool.submit(run, index) for index in range(block['concurrency'])]
+        try:
+            for request in requests:
+                try:
+                    case = request.result()
+                    natural(case['decode_tokens'])
+                    if case.get('state') != 'complete':
+                        raise ValueError('fixture did not complete a request')
+                    _metrics([case], (), 1)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    failures.append(type(error).__name__)
+                else:
+                    cases.append(case)
+        finally:
+            stop.set()
+            observer.result()
+    elapsed = clock() - started
+    proof = parallel_evidence(observations)
+    if failures or observation_error or elapsed > cohort.duration_s:
+        proof.update(state='unknown', reason='measurement incomplete', decode_overlap_intervals=[])
+    return {**block, 'completed': len(cases), 'errors': failures,
+            'observation_error': observation_error, 'parallel': proof,
+            'stats': _metrics(cases, observations, elapsed)}
+
+
+def benchmark(fixture, cohort, concurrency, *, clock=time.monotonic):
+    if not concurrency or any(type(n) is not int or n not in (1, 2, 4) for n in concurrency):
+        raise ValueError('concurrency must select from 1, 2, 4')
+    if len(set(concurrency)) != len(concurrency):
+        raise ValueError('duplicate concurrency level')
+    info = fixture.describe()
+    rng = random.Random(cohort.seed)
+    blocks = [{'concurrency': n, 'context': c, 'temperature': t, 'workload': w,
+               'repetition': repetition, 'seed': rng.randrange(2**32)}
+              for repetition in range(cohort.repetitions)
+              for c in cohort.contexts for t in cohort.temperatures for w in cohort.workloads
+              for n in sorted(concurrency)]
+    if len(blocks) * cohort.duration_s > MAX_COHORT_SECONDS:
+        raise ValueError('cohort upper duration exceeds one hour')
+    rng.shuffle(blocks)
+    params = {**cohort.__dict__, 'concurrency': sorted(concurrency)}
+    report = {'schema_version': SCHEMA, 'capability': info, 'cohort_digest': digest(params),
+              'cohort': params,
+              'results': [measure(fixture, info['engine'], cohort, block, clock=clock) for block in blocks]}
+    report['evidence_digest'] = digest(report)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--endpoint')
+    source.add_argument('--reference-binary', type=Path)
+    parser.add_argument('--reference-model', type=Path)
+    parser.add_argument('--reference-revision')
+    parser.add_argument('--reference-model-sha256')
+    parser.add_argument('--concurrency', default='1,2,4')
+    parser.add_argument('--config', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        cohort = Cohort.parse(json.loads(args.config.read_text()))
+        concurrency = tuple(int(n) for n in args.concurrency.split(','))
+        if args.reference_binary:
+            if not all((args.reference_model, args.reference_revision, args.reference_model_sha256)):
+                raise ValueError('reference run requires a model, revision and model SHA-256')
+            with Reference(args.reference_binary, args.reference_model,
+                           args.reference_revision, args.reference_model_sha256) as reference:
+                report = benchmark(reference, cohort, concurrency)
+        else:
+            report = benchmark(Fixture(args.endpoint), cohort, concurrency)
+        with args.out.open('x') as stream:
+            json.dump(report, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write('\n')
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        parser.exit(2, f'serving benchmark failed: {error}\n')
+
+
+if __name__ == '__main__':
+    main()
