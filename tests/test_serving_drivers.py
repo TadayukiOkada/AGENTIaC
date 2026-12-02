@@ -43,6 +43,15 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(result['state'], 'unknown')
                 self.assertIsNone(result['peak_active_sequences'])
 
+    def test_pinned_server_wraps_the_decode_counter_in_a_single_item_list(self):
+        last = observation(2, 4, 6)
+        for slot in last['slots']:
+            slot['next_token'] = [slot['next_token']]
+        self.assertEqual(self.prove(observation(1, 2, 3), last)['state'], 'observed')
+        last['slots'][0]['next_token'].append({'n_decoded': 5})
+        with self.assertRaises(ValueError):
+            parse_observation('llama.cpp', last)
+
     def test_duplicate_tasks_are_rejected(self):
         sample = observation(1, 2, 3)
         sample['slots'][1]['id_task'] = sample['slots'][0]['id_task']

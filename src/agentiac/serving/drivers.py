@@ -57,7 +57,12 @@ def parse_observation(engine, payload):
         slots.add(slot)
         if row['is_processing']:
             task = natural(row['id_task'])
-            active[slot, task] = natural(row['next_token']['n_decoded'])
+            token = row['next_token']
+            if isinstance(token, list) and len(token) == 1:
+                token = token[0]
+            if not isinstance(token, dict):
+                raise ValueError('ambiguous llama.cpp sequence decode counters')
+            active[slot, task] = natural(token['n_decoded'])
     if len({task for _, task in active}) != len(active):
         raise ValueError('a llama.cpp task appeared in multiple slots')
     return Observation(timestamp, generation, loads, tuple(sorted(active.items())), ram, vram)
