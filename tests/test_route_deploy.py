@@ -74,6 +74,11 @@ class SignatureTests(Checkout):
         self.assertTrue(route.pending('gateway'))
         self.assertFalse(route.pending('chatgpt'))
 
+    def test_bridge_source_removal_makes_gateway_pending(self):
+        route.record('gateway')
+        (self.root / 'gateway/serving_ingress.py').unlink()
+        self.assertTrue(route.pending('gateway'))
+
     def test_a_new_lock_is_pending_for_both_gateways_because_they_share_the_venv(self):
         route.write('a')
         route.record('gateway')

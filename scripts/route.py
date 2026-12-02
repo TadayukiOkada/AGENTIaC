@@ -178,7 +178,15 @@ def signature(kind):
             if declaration.is_file():
                 digest.update(hashlib.sha256(declaration.read_bytes()).digest())
     for path in SOURCES[kind]:
-        digest.update(paths.locate(path, ROOT).read_bytes())
+        source = paths.locate(path, ROOT)
+        if path == 'gateway/serving_ingress.py' or path in _SERVING:
+            # A legacy checkout without the bridge can still describe its current deployment.
+            # Addition, removal, or modification of any new source invalidates the signature.
+            digest.update(path.encode())
+            if source.is_file():
+                digest.update(hashlib.sha256(source.read_bytes()).digest())
+        else:
+            digest.update(source.read_bytes())
     return digest.hexdigest()
 
 
