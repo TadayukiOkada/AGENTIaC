@@ -365,6 +365,28 @@ def run(argv):
         raise SystemExit(missing_program(argv[0]))
 
 
+def run_operation_plan(args):
+    from agentiac.operations.plan_store import PlanStore, SCHEMA
+    from sqlite3 import Error as DatabaseError
+
+    if args.action == 'apply' and os.environ.get('AGENTIAC_OPERATION_PLAN') != '1':
+        raise SystemExit('fixture apply is disabled; set AGENTIAC_OPERATION_PLAN=1')
+    store = PlanStore(mutation.state_root(ROOT))
+    try:
+        if args.action == 'plan' and args.plan_action == 'snapshot':
+            result = {'schema_version': SCHEMA, 'snapshot': str(store.snapshot())}
+        elif args.action == 'plan':
+            result = store.prepare(args.marker)
+        elif args.action == 'approve':
+            result = store.approve(args.digest, actor=mutation.actor(), expires_at=args.expires_at)
+        else:
+            result = store.apply(args.digest)
+    except (ValueError, OSError, DatabaseError) as error:
+        raise SystemExit(str(error)) from None
+    print(json.dumps(result, sort_keys=True, indent=2))
+    return 1 if result.get('state') in ('retryable', 'needs-attention', 'stale') else 0
+
+
 def run_deploy(args):
     """Keep a monitoring process alive throughout a mutating deploy."""
     plan = ops(args)
@@ -1198,6 +1220,16 @@ def build_parser(former=True):
 
     p = sub.add_parser('ops', help='operations: build, download, start, stop, deploy, logs, ...')
     o = p.add_subparsers(dest='action', required=True, metavar='ACTION')
+    q = o.add_parser('plan', help='record a fixture plan or snapshot the plan ledger')
+    operation = q.add_subparsers(dest='plan_action', required=True)
+    q = operation.add_parser('filesystem-fixture', help='plan the creation of local fixture markers')
+    q.add_argument('marker', nargs='+', metavar='MARKER')
+    operation.add_parser('snapshot', help='create a consistent local SQLite backup of the plan ledger')
+    q = o.add_parser('approve', help='approve an exact fixture plan digest')
+    q.add_argument('digest')
+    q.add_argument('--expires-at', required=True, type=float, metavar='EPOCH', help='expiry as Unix time in seconds')
+    q = o.add_parser('apply', help='apply and verify an approved fixture plan')
+    q.add_argument('digest')
     for name, text in (('build', 'build the pinned backend'), ('runtime', 'build the runtime image'),
                        ('stop', 'stop project inference and the on-demand front')):
         o.add_parser(name, help=text).add_argument('host', choices=hosts)
@@ -1478,6 +1510,8 @@ def main(argv=None):
         return args.func(args)
     if args.command in NATIVE:
         return NATIVE[args.command](args)
+    if args.command == 'ops' and args.action in ('plan', 'approve', 'apply'):
+        return run_operation_plan(args)
     if args.command == 'ops' and args.action == 'deploy' and not args.check:
         return run_deploy(args)
     if args.command == 'ops' and args.action == 'reconcile-mutation':
