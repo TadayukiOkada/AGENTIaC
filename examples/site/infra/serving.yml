@@ -1,0 +1,26 @@
+version: 1
+pools:
+  example-pool:
+    slots: 1
+    kv: 8192
+    prefill: 4096
+endpoints:
+  example-endpoint:
+    pool: example-pool
+    slots: 1
+    kv: 8192
+    prefill: 4096
+profiles:
+  example-profile:
+    endpoint: example-endpoint
+    context: 8192
+aliases:
+  example: example-profile
+limits:
+  principal_slots: 1
+  run_slots: 1
+  session_slots: 1
+  queue_bytes: 1048576
+  queue_items: 64
+  quantum: 1024
+  max_skips: 2
