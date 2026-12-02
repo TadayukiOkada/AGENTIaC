@@ -171,7 +171,8 @@ def managed_settings(root):
     from agentiac.secrets import read_env
 
     path = Path(root) / 'secrets/gateway.env'
-    return read_env(path) if path.is_file() else {}
+    parsed = read_env(path) if path.is_file() else {}
+    return {key.strip(): value.strip().strip('\'"') for key, value in parsed.items()}
 
 
 def managed_enabled(root):
