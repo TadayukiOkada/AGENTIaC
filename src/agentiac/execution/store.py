@@ -1,0 +1,532 @@
+"""Local SQLite v1 store. The coordinator and external runtimes are separate callers."""
+from contextlib import closing, contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from uuid import uuid4
+
+from .contracts import (Attempt, Conflict, Event, EventPage, IntegrationIntent, RUN_EDGES, SESSION_EDGES, TASK_EDGES, Run, RunSpecV1,
+                        RunState, RuntimeHandle, SchemaError, Session, SessionState, VERSION, WriterLease, bounded_int, digest, document, graph_document,
+                        hash_id, request_key, text_id)
+
+DDL = """
+CREATE TABLE runs (
+    run_id TEXT PRIMARY KEY, spec TEXT NOT NULL, actor_id TEXT NOT NULL,
+    profile_digest TEXT NOT NULL, policy_rev TEXT NOT NULL, state TEXT NOT NULL,
+    revision INTEGER NOT NULL, owner_epoch INTEGER NOT NULL DEFAULT 0, owner TEXT,
+    deadline_at REAL NOT NULL
+);
+CREATE TABLE integration_intents (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id), revision INTEGER NOT NULL, document TEXT NOT NULL
+);
+CREATE TABLE graph_revisions (
+    run_id TEXT NOT NULL REFERENCES runs(run_id), revision INTEGER NOT NULL,
+    digest TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(run_id, revision)
+);
+CREATE TABLE tasks (
+    run_id TEXT NOT NULL, graph_rev INTEGER NOT NULL, task_id TEXT NOT NULL, spec TEXT NOT NULL,
+    state TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id, graph_rev, task_id),
+    FOREIGN KEY(run_id, graph_rev) REFERENCES graph_revisions(run_id, revision)
+);
+CREATE TABLE dependencies (
+    run_id TEXT NOT NULL, graph_rev INTEGER NOT NULL, task_id TEXT NOT NULL, predecessor TEXT NOT NULL,
+    PRIMARY KEY(run_id, graph_rev, task_id, predecessor),
+    FOREIGN KEY(run_id, graph_rev, task_id) REFERENCES tasks(run_id, graph_rev, task_id),
+    FOREIGN KEY(run_id, graph_rev, predecessor) REFERENCES tasks(run_id, graph_rev, task_id)
+);
+CREATE TABLE workspaces (
+    workspace_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, common_dir_id TEXT NOT NULL, base_commit TEXT NOT NULL
+);
+CREATE TABLE attempts (
+    run_id TEXT NOT NULL, task_id TEXT NOT NULL, attempt_no INTEGER NOT NULL, graph_rev INTEGER NOT NULL,
+    owner_epoch INTEGER NOT NULL, runtime_pin TEXT NOT NULL, config_id TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(workspace_id), start_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, request_digest TEXT NOT NULL,
+    PRIMARY KEY(run_id, task_id, attempt_no),
+    FOREIGN KEY(run_id, graph_rev, task_id) REFERENCES tasks(run_id, graph_rev, task_id)
+);
+CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, attempt_no INTEGER, state TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(workspace_id),
+    revision INTEGER NOT NULL DEFAULT 0, handle TEXT, config_ref TEXT NOT NULL,
+    FOREIGN KEY(run_id, task_id, attempt_no) REFERENCES attempts(run_id, task_id, attempt_no),
+    CHECK((run_id IS NULL AND task_id IS NULL AND attempt_no IS NULL) OR
+          (run_id IS NOT NULL AND task_id IS NOT NULL AND attempt_no IS NOT NULL))
+);
+CREATE TABLE writer_leases (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id), workspace_id TEXT NOT NULL REFERENCES workspaces,
+    epoch INTEGER NOT NULL, deadline_at REAL NOT NULL, writer_active INTEGER NOT NULL CHECK(writer_active IN (0, 1))
+);
+CREATE UNIQUE INDEX one_writer ON writer_leases(workspace_id) WHERE writer_active = 1;
+CREATE TABLE request_keys (
+    actor_id TEXT NOT NULL, command TEXT NOT NULL, request_id TEXT NOT NULL, body_digest TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs, PRIMARY KEY(actor_id, command, request_id)
+);
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, kind TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs,
+    actor_id TEXT NOT NULL, task_id TEXT, attempt_id INTEGER, state_from TEXT, state_to TEXT,
+    reason_code TEXT, artifact_ref TEXT
+);
+CREATE INDEX run_events ON events(run_id, seq);
+CREATE TRIGGER immutable_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'immutable event'); END;
+CREATE TRIGGER immutable_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'immutable event'); END;
+CREATE TABLE messages (
+    message_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs, payload_digest TEXT NOT NULL
+);
+"""
+
+ATTEMPT_EDGES = {'prepared': ('starting', 'terminated'), 'starting': ('live', 'unknown', 'terminated'),
+                 'live': ('unknown', 'terminated'), 'unknown': ('live', 'terminated')}
+
+
+class ExecutionStore:
+    def __init__(self, path, *, clock=time.time):
+        self.path = Path(path).absolute()
+        self.clock = clock
+
+    @contextmanager
+    def _connection(self, *, write=False):
+        if self.path.is_symlink():
+            raise SchemaError('execution DB path must not be a symlink')
+        if not write and not self.path.is_file():
+            yield None
+            return
+        if write:
+            self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        uri = self.path.as_uri() + ('?mode=rw' if write else '?mode=ro')
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys=ON')
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if write and version == 0:
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    version = db.execute('PRAGMA user_version').fetchone()[0]
+                    if version == 0:
+                        if db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone() is not None:
+                            raise SchemaError('unversioned execution database is not empty')
+                        sql = ''
+                        for line in DDL.splitlines():
+                            sql += line + '\n'
+                            if sqlite3.complete_statement(sql):
+                                db.execute(sql)
+                                sql = ''
+                        db.execute(f'PRAGMA user_version={VERSION}')
+                        version = VERSION
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+            if version != VERSION:
+                if not write and version == 0 and db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone() is None:
+                    yield None
+                    return
+                raise SchemaError(f'unsupported execution DB schema {version}')
+            if write:
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                            raise SchemaError('execution DB requires WAL support')
+                        break
+                    except sqlite3.OperationalError as error:
+                        code = error.sqlite_errorcode & 0xff
+                        if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
+                db.execute('PRAGMA synchronous=FULL')
+                db.execute('BEGIN IMMEDIATE')
+            try:
+                yield db
+            except BaseException:
+                if write:
+                    db.rollback()
+                raise
+            else:
+                if write:
+                    db.commit()
+
+    @staticmethod
+    def _run(db, run_id):
+        if db is None:
+            return None
+        return db.execute('SELECT * FROM runs WHERE run_id=?', (run_id,)).fetchone()
+
+    @staticmethod
+    def _dto(row):
+        return Run(row['run_id'], RunSpecV1(**json.loads(row['spec'])), row['actor_id'], row['profile_digest'],
+                   row['policy_rev'], RunState(row['state']), row['revision'], row['owner_epoch'], row['deadline_at'])
+
+    def get(self, run_id):
+        with self._connection() as db:
+            row = self._run(db, run_id)
+            return self._dto(row) if row is not None else None
+
+    def events(self, run_id, *, after=0, limit=50):
+        bounded_int(after, 0, 2**63 - 1)
+        bounded_int(limit, 1, 200)
+        with self._connection() as db:
+            rows = () if db is None else db.execute(
+                'SELECT * FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?', (run_id, after, limit))
+            events = tuple(Event(**dict(row)) for row in rows)
+        return EventPage(events, events[-1].seq if events else after)
+
+    def _event(self, db, run_id, actor, kind, *, before=None, after=None, task_id=None, attempt=None,
+               reason=None, artifact=None):
+        ts = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
+        db.execute("""INSERT INTO events(ts,kind,run_id,actor_id,task_id,attempt_id,state_from,state_to,
+                                        reason_code,artifact_ref) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   (ts, kind, run_id, actor, task_id, attempt, before, after, reason, artifact))
+
+    def submit(self, spec, *, actor, request_id, profile_digest, policy_rev):
+        if not isinstance(spec, RunSpecV1):
+            raise ValueError('expected RunSpecV1')
+        text_id(actor)
+        text_id(policy_rev)
+        request_key(request_id)
+        hash_id(profile_digest)
+        body = digest({'spec': asdict(spec), 'profile_digest': profile_digest, 'policy_rev': policy_rev})
+        with self._connection(write=True) as db:
+            existing = db.execute("SELECT * FROM request_keys WHERE actor_id=? AND command='submit' AND request_id=?",
+                                  (actor, request_id)).fetchone()
+            if existing is not None:
+                if existing['body_digest'] != body:
+                    raise Conflict('request key was used with another body')
+                return self._dto(self._run(db, existing['run_id']))
+            run_id = str(uuid4())
+            db.execute("""INSERT INTO runs(run_id,spec,actor_id,profile_digest,policy_rev,state,revision,deadline_at)
+                          VALUES(?,?,?,?,?,'queued',0,?)""",
+                       (run_id, document(asdict(spec)), actor, profile_digest, policy_rev,
+                        self.clock() + spec.deadline_s))
+            db.execute("INSERT INTO request_keys VALUES(?,'submit',?,?,?)", (actor, request_id, body, run_id))
+            self._event(db, run_id, actor, 'run.state', after='queued')
+            return self._dto(self._run(db, run_id))
+
+    def cancel(self, run_id, expected_revision, *, actor, request_id):
+        """Persist an authenticated submitter's cancellation intent atomically."""
+        text_id(actor)
+        request_key(request_id)
+        body = digest({'run_id': run_id, 'expected_revision': expected_revision})
+        with self._connection(write=True) as db:
+            row = self._run(db, run_id)
+            if row is None or row['actor_id'] != actor:
+                raise Conflict('run is not available to this actor')
+            existing = db.execute("SELECT body_digest FROM request_keys WHERE actor_id=? AND command='cancel' "
+                                  'AND request_id=?', (actor, request_id)).fetchone()
+            if existing is not None:
+                if existing['body_digest'] != body:
+                    raise Conflict('request key was used with another body')
+                return self._dto(row)
+            if row['state'] == 'integrating':
+                raise Conflict('integration_committed')
+            self._edge(RUN_EDGES, row, expected_revision, 'cancelling')
+            db.execute("INSERT INTO request_keys VALUES(?,'cancel',?,?,?)", (actor, request_id, body, run_id))
+            db.execute("UPDATE runs SET state='cancelling',revision=revision+1 WHERE run_id=?", (run_id,))
+            self._event(db, run_id, actor, 'run.state', before=row['state'], after='cancelling')
+            return self._dto(self._run(db, run_id))
+
+    def claim_owner(self, run_id, *, owner, expected_epoch):
+        text_id(owner)
+        bounded_int(expected_epoch, 0, 2**63 - 2)
+        with self._connection(write=True) as db:
+            row = self._run(db, run_id)
+            if row is None or row['owner_epoch'] != expected_epoch or row['owner'] is not None:
+                raise Conflict('coordinator ownership changed')
+            if row['state'] not in RUN_EDGES:
+                raise Conflict('terminal run cannot be claimed')
+            epoch = expected_epoch + 1
+            db.execute('UPDATE runs SET owner=?,owner_epoch=? WHERE run_id=?', (owner, epoch, run_id))
+            self._event(db, run_id, owner, 'runtime.gap', reason='owner_claimed')
+            return epoch
+
+    def takeover_owner(self, run_id, *, owner, expected_epoch, prior_fenced):
+        """After external fencing, move coordination ownership without freeing a writer."""
+        text_id(owner)
+        bounded_int(expected_epoch, 1, 2**63 - 2)
+        if prior_fenced is not True:
+            raise Conflict('prior coordinator has not been fenced')
+        with self._connection(write=True) as db:
+            row = self._run(db, run_id)
+            if row is None or row['owner'] is None or row['owner_epoch'] != expected_epoch or row['state'] not in RUN_EDGES:
+                raise Conflict('coordinator ownership changed')
+            epoch = expected_epoch + 1
+            db.execute('UPDATE runs SET owner=?,owner_epoch=? WHERE run_id=?', (owner, epoch, run_id))
+            for session in db.execute("SELECT * FROM sessions WHERE run_id=? AND state NOT IN ('prepared','terminated')",
+                                      (run_id,)).fetchall():
+                key = run_id, session['task_id'], session['attempt_no']
+                attempt = db.execute('SELECT state FROM attempts WHERE (run_id,task_id,attempt_no)=(?,?,?)', key).fetchone()
+                if attempt['state'] != 'unknown':
+                    db.execute("UPDATE attempts SET state='unknown',revision=revision+1 "
+                               "WHERE (run_id,task_id,attempt_no)=(?,?,?)", key)
+                    self._event(db, run_id, owner, 'attempt.state', before=attempt['state'], after='unknown',
+                                task_id=session['task_id'], attempt=session['attempt_no'])
+                if session['state'] != 'unknown':
+                    db.execute("UPDATE sessions SET state='unknown',revision=revision+1 WHERE session_id=?",
+                               (session['session_id'],))
+                    self._event(db, run_id, owner, 'session.state', before=session['state'], after='unknown',
+                                task_id=session['task_id'], attempt=session['attempt_no'])
+            db.execute("UPDATE attempts SET owner_epoch=? WHERE run_id=? AND state!='terminated'", (epoch, run_id))
+            db.execute('UPDATE writer_leases SET epoch=? WHERE writer_active=1 AND session_id IN '
+                       '(SELECT session_id FROM sessions WHERE run_id=?)', (epoch, run_id))
+            self._event(db, run_id, owner, 'runtime.gap', reason='owner_fenced')
+            return epoch
+
+    def _owned(self, db, run_id, owner, epoch):
+        text_id(owner)
+        bounded_int(epoch, 1, 2**63 - 1)
+        row = self._run(db, run_id)
+        if row is None or row['owner'] != owner or row['owner_epoch'] != epoch:
+            raise Conflict('coordinator epoch or owner changed')
+        return row
+
+    def release_owner(self, run_id, *, owner, epoch):
+        with self._connection(write=True) as db:
+            self._owned(db, run_id, owner, epoch)
+            if db.execute("SELECT 1 FROM attempts WHERE run_id=? AND state!='terminated'", (run_id,)).fetchone():
+                raise Conflict('attempts require reconciliation before owner release')
+            db.execute('UPDATE runs SET owner=NULL WHERE run_id=?', (run_id,))
+            self._event(db, run_id, owner, 'runtime.gap', reason='owner_released')
+
+    def accept_graph(self, run_id, graph_rev, tasks, *, owner, epoch, roles, recipes, reason):
+        bounded_int(graph_rev, 1, 2**31 - 1)
+        text_id(reason)
+        with self._connection(write=True) as db:
+            row = self._owned(db, run_id, owner, epoch)
+            if row['state'] != 'active':
+                raise Conflict('graph requires an active run')
+            graph = graph_document(tuple(tasks), self._dto(row).spec, roles, recipes)
+            checksum = digest(graph)
+            previous = db.execute('SELECT MAX(revision) FROM graph_revisions WHERE run_id=?', (run_id,)).fetchone()[0]
+            if graph_rev != (previous or 0) + 1:
+                raise Conflict('graph revision is stale')
+            if db.execute("SELECT 1 FROM attempts WHERE run_id=? AND state!='terminated'", (run_id,)).fetchone():
+                raise Conflict('previous graph still has an unsettled attempt')
+            db.execute('INSERT INTO graph_revisions VALUES(?,?,?,?)', (run_id, graph_rev, checksum, reason))
+            db.executemany('INSERT INTO tasks(run_id,graph_rev,task_id,spec,state) VALUES(?,?,?,?,?)',
+                           ((run_id, graph_rev, task['id'], document(task), 'blocked' if task['depends_on'] else 'ready')
+                            for task in graph))
+            db.executemany('INSERT INTO dependencies VALUES(?,?,?,?)',
+                           ((run_id, graph_rev, task['id'], parent) for task in graph for parent in task['depends_on']))
+            self._event(db, run_id, owner, 'graph.accepted', reason=reason, artifact=checksum)
+            return checksum
+
+    def cas_transition(self, run_id, expected_revision, state, *, owner, epoch, reason=None, artifact=None,
+                       integration=None):
+        """Run-level CAS. Integration requires a durable immutable intent reference."""
+        if reason is not None:
+            text_id(reason)
+        if artifact is not None:
+            text_id(artifact)
+        if (state == 'integrating') != isinstance(integration, IntegrationIntent):
+            raise ValueError('integration requires a typed intent')
+        with self._connection(write=True) as db:
+            row = self._owned(db, run_id, owner, epoch)
+            self._edge(RUN_EDGES, row, expected_revision, state)
+            if state in ('succeeded', 'failed', 'cancelled', 'integrating') and db.execute(
+                    "SELECT 1 FROM attempts WHERE run_id=? AND state!='terminated'", (run_id,)).fetchone():
+                raise Conflict('unsettled attempts prevent this transition')
+            if integration is not None:
+                if self._dto(row).spec.mode != 'workspace_write':
+                    raise Conflict('read-only run cannot integrate')
+                db.execute('INSERT INTO integration_intents VALUES(?,?,?)',
+                           (run_id, expected_revision + 1, document(asdict(integration))))
+                artifact = digest(asdict(integration))
+            db.execute('UPDATE runs SET state=?,revision=revision+1 WHERE run_id=?', (state, run_id))
+            self._event(db, run_id, owner, 'run.state', before=row['state'], after=state, reason=reason, artifact=artifact)
+            return self._dto(self._run(db, run_id))
+
+    def integration_intent(self, run_id):
+        with self._connection() as db:
+            row = None if db is None else db.execute(
+                'SELECT document FROM integration_intents WHERE run_id=?', (run_id,)).fetchone()
+            return None if row is None else IntegrationIntent(**json.loads(row['document']))
+
+    @staticmethod
+    def _edge(edges, row, expected_revision, state):
+        bounded_int(expected_revision, 0, 2**63 - 2)
+        if row is None or row['revision'] != expected_revision or state not in edges.get(row['state'], ()):
+            raise Conflict('stale revision or illegal execution transition')
+
+    def transition_task(self, run_id, graph_rev, task_id, revision, state, *, owner, epoch):
+        if state == 'running':
+            raise Conflict('a running task requires an atomic attempt start')
+        with self._connection(write=True) as db:
+            run = self._owned(db, run_id, owner, epoch)
+            latest = db.execute('SELECT MAX(revision) FROM graph_revisions WHERE run_id=?', (run_id,)).fetchone()[0]
+            if run['state'] not in ('active', 'cancelling', 'needs_attention') or graph_rev != latest:
+                raise Conflict('task graph or run state is stale')
+            if run['state'] == 'cancelling' and state not in ('cancelling', 'cancelled', 'needs_attention'):
+                raise Conflict('run is cancelling')
+            key = (run_id, graph_rev, task_id)
+            row = db.execute('SELECT * FROM tasks WHERE run_id=? AND graph_rev=? AND task_id=?', key).fetchone()
+            self._edge(TASK_EDGES, row, revision, state)
+            if state == 'ready' and db.execute("""SELECT 1 FROM dependencies d JOIN tasks t ON
+                    (d.run_id,d.graph_rev,d.predecessor)=(t.run_id,t.graph_rev,t.task_id)
+                    WHERE (d.run_id,d.graph_rev,d.task_id)=(?,?,?) AND t.state!='succeeded'""", key).fetchone():
+                raise Conflict('task dependencies have not succeeded')
+            if state in ('ready', 'verifying', 'succeeded', 'failed', 'cancelled') and db.execute(
+                    "SELECT 1 FROM attempts WHERE run_id=? AND task_id=? AND state!='terminated'",
+                    (run_id, task_id)).fetchone():
+                raise Conflict('task has an unsettled attempt')
+            db.execute('UPDATE tasks SET state=?,revision=revision+1 WHERE (run_id,graph_rev,task_id)=(?,?,?)',
+                       (state, *key))
+            self._event(db, run_id, owner, 'task.state', before=row['state'], after=state, task_id=task_id)
+            return revision + 1
+
+    def task(self, run_id, graph_rev, task_id):
+        with self._connection() as db:
+            if db is None:
+                return None
+            row = db.execute('SELECT * FROM tasks WHERE (run_id,graph_rev,task_id)=(?,?,?)',
+                             (run_id, graph_rev, task_id)).fetchone()
+            if row is not None:
+                return {**dict(row), 'spec': json.loads(row['spec'])}
+            return None
+
+    @staticmethod
+    def _attempt(row):
+        return Attempt(**{key: row[key] for key in Attempt.__dataclass_fields__})
+
+    @staticmethod
+    def _session(row):
+        return Session(**{**dict(row), 'state': SessionState(row['state']),
+                          'handle': RuntimeHandle(**json.loads(row['handle'])) if row['handle'] else None})
+
+    def session(self, session_id):
+        with self._connection() as db:
+            row = None if db is None else db.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            return None if row is None else self._session(row)
+
+    def lease(self, session_id):
+        with self._connection() as db:
+            row = None if db is None else db.execute('SELECT * FROM writer_leases WHERE session_id=?', (session_id,)).fetchone()
+            return None if row is None else WriterLease(**{**dict(row), 'writer_active': bool(row['writer_active'])})
+
+    def start_attempt(self, run_id, graph_rev, task_id, revision, *, owner, epoch, start_key,
+                      runtime_pin, config_id, config_ref, workspace_id=None, common_dir_id=None, lease_s=None):
+        request_key(start_key)
+        for field in (runtime_pin, config_id, config_ref):
+            text_id(field)
+        if workspace_id is not None:
+            text_id(workspace_id)
+            text_id(common_dir_id)
+            bounded_int(lease_s, 1, 86400)
+        with self._connection(write=True) as db:
+            run = self._owned(db, run_id, owner, epoch)
+            prior = db.execute('SELECT * FROM attempts WHERE start_key=?', (start_key,)).fetchone()
+            request_digest = digest([run_id, graph_rev, task_id, revision, runtime_pin, config_id,
+                                     config_ref, workspace_id, common_dir_id, lease_s])
+            if prior is not None:
+                if prior['request_digest'] != request_digest:
+                    raise Conflict('attempt start key was used with another body')
+                session = db.execute('SELECT * FROM sessions WHERE (run_id,task_id,attempt_no)=(?,?,?)',
+                                     (prior['run_id'], prior['task_id'], prior['attempt_no'])).fetchone()
+                return self._attempt(prior), self._session(session)
+            if run['state'] != 'active' or run['deadline_at'] <= self.clock():
+                raise Conflict('run cannot start another attempt')
+            latest = db.execute('SELECT MAX(revision) FROM graph_revisions WHERE run_id=?', (run_id,)).fetchone()[0]
+            if graph_rev != latest:
+                raise Conflict('attempt graph revision is stale')
+            key = run_id, graph_rev, task_id
+            task = db.execute('SELECT * FROM tasks WHERE (run_id,graph_rev,task_id)=(?,?,?)', key).fetchone()
+            self._edge(TASK_EDGES, task, revision, 'running')
+            if db.execute("SELECT 1 FROM attempts WHERE run_id=? AND task_id=? AND state!='terminated'",
+                          (run_id, task_id)).fetchone():
+                raise Conflict('prior attempt requires reconciliation')
+            if bool(json.loads(task['spec'])['write_scope']) != (workspace_id is not None):
+                raise Conflict('workspace writer lease must match the task write scope')
+            if workspace_id is not None:
+                spec = RunSpecV1(**json.loads(run['spec']))
+                identity = spec.repo_id, common_dir_id, spec.base_commit
+                db.execute('INSERT OR IGNORE INTO workspaces VALUES(?,?,?,?)', (workspace_id, *identity))
+                recorded = db.execute('SELECT repo_id,common_dir_id,base_commit FROM workspaces WHERE workspace_id=?',
+                                      (workspace_id,)).fetchone()
+                if tuple(recorded) != identity:
+                    raise Conflict('workspace identity changed')
+            number = db.execute('SELECT COALESCE(MAX(attempt_no),0)+1 FROM attempts WHERE run_id=? AND task_id=?',
+                                (run_id, task_id)).fetchone()[0]
+            session_id = str(uuid4())
+            db.execute("""INSERT INTO attempts(run_id,task_id,attempt_no,graph_rev,owner_epoch,runtime_pin,config_id,
+                                               workspace_id,start_key,state,request_digest) VALUES(?,?,?,?,?,?,?,?,?,'prepared',?)""",
+                       (run_id, task_id, number, graph_rev, epoch, runtime_pin, config_id, workspace_id, start_key,
+                        request_digest))
+            db.execute("""INSERT INTO sessions(session_id,run_id,task_id,attempt_no,state,workspace_id,config_ref)
+                          VALUES(?,?,?,?,'prepared',?,?)""",
+                       (session_id, run_id, task_id, number, workspace_id, config_ref))
+            if workspace_id is not None:
+                try:
+                    db.execute('INSERT INTO writer_leases VALUES(?,?,?,?,1)',
+                               (session_id, workspace_id, epoch, min(run['deadline_at'], self.clock() + lease_s)))
+                except sqlite3.IntegrityError as error:
+                    raise Conflict('workspace already has a writer') from error
+            db.execute("UPDATE tasks SET state='running',revision=revision+1 WHERE (run_id,graph_rev,task_id)=(?,?,?)",
+                       key)
+            self._event(db, run_id, owner, 'task.state', before=task['state'], after='running', task_id=task_id)
+            self._event(db, run_id, owner, 'attempt.state', after='prepared', task_id=task_id, attempt=number)
+            self._event(db, run_id, owner, 'session.state', after='prepared', task_id=task_id, attempt=number)
+            attempt = db.execute('SELECT * FROM attempts WHERE start_key=?', (start_key,)).fetchone()
+            session = db.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            return self._attempt(attempt), self._session(session)
+
+    def transition_session(self, session_id, revision, state, *, owner, epoch, handle=None, proof=None):
+        """Persist start intent and only release a writer after confirmed termination."""
+        if handle is not None and not isinstance(handle, RuntimeHandle):
+            raise ValueError('expected a runtime handle with process identity')
+        with self._connection(write=True) as db:
+            row = db.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone()
+            self._edge(SESSION_EDGES, row, revision, state)
+            if row['run_id'] is None:
+                raise Conflict('session is not managed by a run')
+            run = self._owned(db, row['run_id'], owner, epoch)
+            if state in ('starting', 'live') and (run['state'] != 'active' or run['deadline_at'] <= self.clock()):
+                raise Conflict('run cannot launch or resume a session')
+            original = self._session(row).handle
+            if state == 'live' and (handle is None or original is not None and original != handle):
+                raise Conflict('runtime handle is absent or changed')
+            if handle is not None and state != 'live':
+                raise Conflict('runtime identity must be bound when entering live')
+            if state == 'terminated' and row['state'] != 'prepared' and proof not in ('exited', 'stopped', 'never-started'):
+                raise Conflict('terminating a started session requires evidence')
+            if proof == 'never-started' and (original is not None or row['state'] not in ('starting', 'unknown')):
+                raise Conflict('never-started proof contradicts runtime identity')
+            if state == 'starting':
+                lease = db.execute('SELECT deadline_at FROM writer_leases WHERE session_id=?', (session_id,)).fetchone()
+                if lease and lease['deadline_at'] <= self.clock():
+                    raise Conflict('writer lease expired before launch intent')
+            db.execute('UPDATE sessions SET state=?,revision=revision+1,handle=COALESCE(?,handle) WHERE session_id=?',
+                       (state, document(asdict(handle)) if handle else None, session_id))
+            key = row['run_id'], row['task_id'], row['attempt_no']
+            attempt = db.execute('SELECT state FROM attempts WHERE (run_id,task_id,attempt_no)=(?,?,?)', key).fetchone()
+            if state in ATTEMPT_EDGES.get(attempt['state'], ()):
+                db.execute('UPDATE attempts SET state=?,revision=revision+1 WHERE (run_id,task_id,attempt_no)=(?,?,?)',
+                           (state, *key))
+                self._event(db, row['run_id'], owner, 'attempt.state', before=attempt['state'], after=state,
+                            task_id=row['task_id'], attempt=row['attempt_no'])
+            if state == 'terminated':
+                db.execute('UPDATE writer_leases SET writer_active=0 WHERE session_id=?', (session_id,))
+            self._event(db, row['run_id'], owner, 'session.state', before=row['state'], after=state,
+                        task_id=row['task_id'], attempt=row['attempt_no'], reason=proof)
+            return self._session(db.execute('SELECT * FROM sessions WHERE session_id=?', (session_id,)).fetchone())
+
+    def backup(self, destination):
+        """Make an independent SQLite snapshot before a future schema migration."""
+        path = Path(destination)
+        with self._connection() as source:
+            if source is None:
+                raise ValueError('no Execution database to back up')
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+            try:
+                with closing(sqlite3.connect(path)) as target:
+                    source.backup(target)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        return path
