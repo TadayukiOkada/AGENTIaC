@@ -5,6 +5,7 @@
 # Every tracked Core test module is registered. No modules are assigned exclusively to another CI job.
 # make example-check runs test_check_manifest before reading this file.
 test_adapters
+test_agent_relay
 test_aggregate
 test_audit
 test_backend_names
