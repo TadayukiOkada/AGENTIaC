@@ -60,6 +60,17 @@ class CalibrationTests(unittest.TestCase):
             guard.request({}, 1)
         self.assertFalse(fake.calls)
 
+    def test_parallel_reference_refuses_to_launch_without_permit(self):
+        from unittest.mock import patch
+
+        reference = object.__new__(bench.Reference)
+        reference.process = None
+        reference.permit_expires_at = None
+        with patch.object(bench.subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(ValueError, 'require a calibration permit'):
+                reference.reset({'concurrency': 2, 'context': 32}, 1)
+            spawn.assert_not_called()
+
     def test_exclusive_endpoint_lease(self):
         self.issue()
         with bench.calibration_lock(self.store, 'cpu-reference'):

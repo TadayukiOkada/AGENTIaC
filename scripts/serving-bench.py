@@ -233,6 +233,8 @@ class Reference:
 
     def reset(self, block, timeout):
         self.close()
+        if block['concurrency'] > 1 and self.permit_expires_at is None:
+            raise ValueError('parallel CPU reference runs require a calibration permit')
         if block['context'] > 4096:
             raise ValueError('CPU reference context is capped at 4096 tokens')
         with socket.socket() as probe:
