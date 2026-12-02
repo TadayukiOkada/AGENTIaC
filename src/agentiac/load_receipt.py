@@ -1,0 +1,304 @@
+"""Readiness-bound worker evidence for a single observed serving generation.
+
+This module is copied to workers and uses only the Python 3.10 standard library.
+"""
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import stat
+import subprocess
+import tempfile
+
+NAME = 'load-receipt.json'
+HEX = re.compile(r'[a-f0-9]{64}')
+DIGEST_FIELDS = ('manifest_sha256', 'engine_build_digest', 'model_artifact_digest', 'actual_options_digest',
+                 'launch_argv_digest', 'hardware_fingerprint', 'process_argv_digest', 'process_executable_digest')
+FIELDS = frozenset((*DIGEST_FIELDS, 'schema_version', 'endpoint_id', 'backend_port', 'claim_or_deploy_epoch',
+                    'boot_id', 'pid', 'process_start_ticks', 'context_per_request', 'readiness_at',
+                    'provenance', 'generation'))
+MAX_RECORD_BYTES = 128 * 1024
+OBSERVATION_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError, StopIteration,
+                      AttributeError, RuntimeError, subprocess.SubprocessError)
+PROVENANCE = {'launch': 'worker', 'process': 'docker-procfs', 'weights': 'verified-marker',
+              'readiness': 'worker-probe', 'hardware': 'worker-host'}
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def file_digest(path):
+    checksum = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def _stamp(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('artifact must be a regular file')
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _pins(rows):
+    pins = {}
+    for row in rows:
+        path = row['path']
+        size = row.get('bytes', row.get('size'))
+        checksum = row['sha256']
+        relative = Path(path)
+        if (not isinstance(path, str) or str(relative) != path or relative.is_absolute()
+                or '..' in relative.parts or not relative.parts or path in pins
+                or type(size) is not int or size <= 0 or not isinstance(checksum, str) or not HEX.fullmatch(checksum)):
+            raise ValueError('invalid artifact pin')
+        pins[path] = [size, checksum]
+    if not pins:
+        raise ValueError('empty artifact pins')
+    return pins
+
+
+def _verified_artifacts(directory, model):
+    """Use a marker that proves verification of these exact pins and unchanged files."""
+    directory = Path(directory).resolve(strict=True)
+    marker = directory / 'verified.json'
+    evidence = _stamp(marker)
+    proof = json.loads(marker.read_text())
+    expected = _pins(model['files'])
+    recorded = proof.get('profile', proof)
+    if (recorded.get('revision') != model['revision'] or _pins(recorded.get('files', [])) != expected
+            or _stamp(marker) != evidence):
+        raise ValueError('verification marker does not match the launch pins')
+    snapshots = {str(marker): evidence}
+    for relative, (size, _) in expected.items():
+        path = directory / relative
+        if path.resolve(strict=True) != path:
+            raise ValueError('artifact path is not a direct file')
+        snapshot = _stamp(path)
+        if snapshot[2] != size or max(snapshot[3:]) > evidence[4]:
+            raise ValueError('verified artifact changed after verification')
+        snapshots[str(path)] = snapshot
+    return directory, expected, snapshots
+
+
+def _process(pid, proc=Path('/proc')):
+    if type(pid) is not int or pid <= 0:
+        raise ValueError('invalid process ID')
+    folder = proc / str(pid)
+    boot = (proc / 'sys/kernel/random/boot_id').read_text().strip()
+    raw_stat = (folder / 'stat').read_text().rsplit(')', 1)[1].split()
+    started = int(raw_stat[19])
+    if started <= 0 or raw_stat[0] in ('Z', 'X'):
+        raise ValueError('process is not live')
+    raw_args = (folder / 'cmdline').read_bytes()
+    if not raw_args.endswith(b'\0'):
+        raise ValueError('process arguments unavailable')
+    argv = [os.fsdecode(arg) for arg in raw_args[:-1].split(b'\0')]
+    executable = _stamp(folder / 'exe')
+    if (folder / 'stat').read_text().rsplit(')', 1)[1].split()[19] != str(started):
+        raise ValueError('process identity changed during observation')
+    return (boot, started, argv, digest(executable))
+
+
+def _hardware():
+    cpu = Path('/proc/cpuinfo').read_text().splitlines()
+    cpu_names = sorted({line.partition(':')[2].strip() for line in cpu
+                        if line.partition(':')[0].strip() in ('model name', 'Hardware')})
+    ram = next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:'))
+    gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=uuid,name,driver_version,memory.total',
+                                   '--format=csv,noheader,nounits'], timeout=10, text=True)
+    rows = sorted(line.strip() for line in gpu.splitlines() if line.strip())
+    if not rows or any(len(line.split(',')) != 4 for line in rows):
+        raise ValueError('hardware observation unavailable')
+    return digest({'cpu': [platform.machine(), cpu_names], 'memory_kib': int(ram), 'gpu': rows})
+
+
+def _launch_command(argv, image, image_tag):
+    positions = [index for index, word in enumerate(argv) if word in (image, image_tag)]
+    if len(positions) != 1 or argv[:2] != ['docker', 'run']:
+        raise ValueError('immutable launch argv has no unique image')
+    index = positions[0]
+    command = argv[index + 1:]
+    if not command:
+        raise ValueError('engine command unavailable')
+    docker_env = []
+    iterator = iter(argv[2:index])
+    for word in iterator:
+        if word in ('-e', '--env'):
+            value = next(iterator)
+        elif word.startswith('--env='):
+            value = word[6:]
+        else:
+            continue
+        if '=' not in value:
+            raise ValueError('unbound launch environment')
+        docker_env.append(value)
+    if len({item.split('=', 1)[0] for item in docker_env}) != len(docker_env):
+        raise ValueError('ambiguous launch environment')
+    return command, docker_env
+
+
+def command_context(command, fallback):
+    options = ('--max-context', '--context', '--ctx-size', '--kv-unified-per-slot')
+    contexts = []
+    for index, item in enumerate(command):
+        flag, equals, value = item.partition('=')
+        if flag in options:
+            contexts.append(int(value if equals else command[index + 1]))
+    if not contexts or len(set(contexts)) != 1 or contexts[0] <= 0 or contexts[0] != fallback:
+        raise ValueError('actual context is unavailable or differs from the launch spec')
+    return contexts[0]
+
+
+def _serves_port(inspected, command, port):
+    flags = []
+    for index, argument in enumerate(command):
+        flag, equals, value = argument.partition('=')
+        if flag == '--port':
+            flags.append(int(value if equals else command[index + 1]))
+    if len(flags) != 1 or not 0 < flags[0] <= 65535:
+        return False
+    if inspected['HostConfig']['NetworkMode'] == 'host':
+        return flags[0] == port
+    bindings = inspected['NetworkSettings']['Ports'].get(f'{flags[0]}/tcp') or []
+    return any(binding.get('HostIp') == '127.0.0.1' and binding.get('HostPort') == str(port) for binding in bindings)
+
+
+class Launch:
+    """Snapshot immutable launch facts before starting a serving process."""
+
+    def __init__(self, *, manifest_bytes, model, weights, argv, image, image_tag, endpoint, port, context,
+                 epoch, engine=None):
+        if not isinstance(image, str) or not image.startswith('sha256:') or not HEX.fullmatch(image[7:]):
+            raise ValueError('launch image has no immutable ID')
+        if not isinstance(epoch, str) or not epoch or not isinstance(endpoint, str) or not endpoint:
+            raise ValueError('launch epoch and endpoint are required')
+        self.image = image
+        self.command, self.env = _launch_command(argv, image, image_tag)
+        self.directory, self.pins, self.artifacts = _verified_artifacts(weights, model)
+        engine_digest = image[7:]
+        self.engine = Path(engine).resolve(strict=True) if engine is not None else None
+        if self.engine is not None:
+            signature = _stamp(self.engine)
+            engine_digest = digest({'image': image, 'executable': file_digest(self.engine)})
+            if _stamp(self.engine) != signature:
+                raise ValueError('mounted engine changed during capture')
+            self.artifacts[str(self.engine)] = signature
+        self.facts = {
+            'schema_version': 1, 'endpoint_id': endpoint, 'backend_port': port, 'claim_or_deploy_epoch': epoch,
+            'engine_build_digest': engine_digest, 'manifest_sha256': hashlib.sha256(manifest_bytes).hexdigest(),
+            'model_artifact_digest': digest(self.pins), 'launch_argv_digest': digest(argv),
+            'context_per_request': command_context(self.command, context), 'provenance': PROVENANCE,
+        }
+
+    def process_identity(self, inspected, *, proc=Path('/proc')):
+        state = inspected['State']
+        if (state['Running'] is not True or inspected['Image'] != self.image
+                or [inspected['Path'], *inspected['Args']] != self.command):
+            raise ValueError('process does not match the launch snapshot')
+        pid = state['Pid']
+        boot, start, argv, executable = _process(pid, proc)
+        if argv != self.command:
+            raise ValueError('engine process argv differs from Docker')
+        return inspected['Id'], pid, boot, start, executable
+
+    def observe(self, inspected, initial, *, proc=Path('/proc'), hardware=_hardware):
+        """Join established readiness with the running Docker and Linux process facts."""
+        if self.process_identity(inspected, proc=proc) != initial:
+            raise ValueError('engine generation changed before readiness')
+        command = [inspected['Path'], *inspected['Args']]
+        if (not set(self.env) <= set(inspected['Config'].get('Env') or [])
+                or not _serves_port(inspected, command, self.facts['backend_port'])):
+            raise ValueError('running environment or listening port differs from the launch snapshot')
+        mounts = inspected['Mounts']
+        model_mounts = [Path(mount['Destination']) for mount in mounts
+                        if mount.get('Type') == 'bind' and mount.get('RW') is False
+                        and Path(mount['Source']).resolve() == self.directory]
+        if not any(str(destination / path) in command for destination in model_mounts for path in self.pins):
+            raise ValueError('loaded model path does not match the verified read-only mount')
+        if self.engine is not None and not any(
+            mount.get('Type') == 'bind' and mount.get('RW') is False
+            and (Path(mount['Source']).resolve() / self.engine.name) == self.engine
+            and str(Path(mount['Destination']) / self.engine.name) == command[0] for mount in mounts
+        ):
+            raise ValueError('running engine path does not match the observed read-only mount')
+        if any(_stamp(Path(path)) != stamp for path, stamp in self.artifacts.items()):
+            raise ValueError('verified artifacts changed during launch')
+        _, pid, boot, start, executable = initial
+        receipt = {**self.facts, 'boot_id': boot, 'pid': pid, 'process_start_ticks': start,
+                   'process_argv_digest': digest(command), 'process_executable_digest': executable,
+                   'actual_options_digest': digest({'argv': command, 'env': sorted(self.env)}),
+                   'hardware_fingerprint': hardware(),
+                   'readiness_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        if self.process_identity(inspected, proc=proc) != initial:
+            raise ValueError('engine generation changed during observation')
+        receipt['generation'] = generation(receipt)
+        return {'receipt': receipt, 'artifacts': self.artifacts}
+
+
+def generation(receipt):
+    return digest({key: receipt[key] for key in sorted(FIELDS - {'generation', 'readiness_at', 'provenance'})})
+
+
+def valid(receipt):
+    """Structural validation only; remote observations still need worker provenance."""
+    try:
+        return (set(receipt) == FIELDS and type(receipt['schema_version']) is int and receipt['schema_version'] == 1
+                and all(isinstance(receipt[name], str) and HEX.fullmatch(receipt[name]) for name in DIGEST_FIELDS)
+                and all(type(receipt[name]) is int and receipt[name] > 0
+                        for name in ('backend_port', 'pid', 'process_start_ticks', 'context_per_request'))
+                and receipt['backend_port'] <= 65535
+                and all(isinstance(receipt[name], str) and receipt[name]
+                        for name in ('boot_id', 'endpoint_id', 'claim_or_deploy_epoch'))
+                and receipt['provenance'] == PROVENANCE
+                and datetime.datetime.fromisoformat(receipt['readiness_at']).utcoffset() is not None
+                and receipt['generation'] == generation(receipt))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def publish(path, record):
+    """Replace a worker receipt atomically and with private permissions."""
+    path = Path(path)
+    if not valid(record['receipt']):
+        raise ValueError('invalid load receipt')
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(record, stream, separators=(',', ':'))
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read_live(path, endpoint, port, *, proc=Path('/proc')):
+    """Revalidate a saved generation locally, without contacting or loading the backend."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_RECORD_BYTES:
+                return None
+            record = json.loads(stream.read(MAX_RECORD_BYTES + 1))
+        receipt, artifacts = record['receipt'], record['artifacts']
+        if (not valid(receipt) or receipt['endpoint_id'] != endpoint or receipt['backend_port'] != port
+                or not isinstance(artifacts, dict) or not artifacts
+                or any(_stamp(Path(path)) != snapshot for path, snapshot in artifacts.items())):
+            return None
+        boot, start, argv, executable = _process(receipt['pid'], proc)
+        if (boot, start, digest(argv), executable) != (
+            receipt['boot_id'], receipt['process_start_ticks'], receipt['process_argv_digest'],
+            receipt['process_executable_digest'],
+        ):
+            return None
+        return receipt
+    except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError):
+        return None

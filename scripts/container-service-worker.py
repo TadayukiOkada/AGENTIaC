@@ -34,18 +34,24 @@ import sys
 import time
 import urllib.request
 
+try:
+    import load_receipt
+except ModuleNotFoundError:
+    from agentiac import load_receipt
+
 R = pathlib.Path(__file__).resolve().parent
 SERVICE = json.loads((R / 'service.json').read_text())
-MANIFEST = json.loads((R / 'backend-manifest.json').read_text())
+MANIFEST_BYTES = (R / 'backend-manifest.json').read_bytes()
+MANIFEST = json.loads(MANIFEST_BYTES)
 N = SERVICE.get('container')
 PORT = SERVICE['port']
 STATUS_PATH = '/' + (SERVICE.get('status_path') or '/v1/models').lstrip('/')
 PIN = (MANIFEST.get('image') or {}).get('id')
 LABEL = 'io.agent-infra.owner'
 RESERVED = {'api.key', 'service.json', 'launch-args.json', 'backend-manifest.json', 'worker.py', 'status.json',
-            'status.json.tmp', 'memory.jsonl', 'trial-watch.py', 'watch', 'manifest.json', 'ondemand'}
+            'status.json.tmp', 'load_receipt.py', 'load-receipt.json', 'memory.jsonl', 'trial-watch.py', 'watch', 'manifest.json', 'ondemand'}
 STOP = 'service termination requested'
-S = {'phase': 'starting'}
+S = {'phase': 'starting', 'load_receipt_status': 'unknown'}
 started = False
 
 
@@ -178,7 +184,7 @@ def guard():
 def ready():
     request = urllib.request.Request(f'http://127.0.0.1:{PORT}{STATUS_PATH}', headers=bearer_headers())
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3) as response:
             if not 200 <= response.status < 300:
                 return False
             raw = response.read()
@@ -194,6 +200,29 @@ def ready():
         if STATUS_PATH == '/v1/models' and 'data' in body and not body['data']:
             return False
     return True
+
+
+def capture_launch(argv):
+    try:
+        model = MANIFEST['model']
+        project = pathlib.Path(SERVICE['project_root']).resolve(strict=True)
+        directory = (project / model['directory']).resolve(strict=True)
+        if not directory.is_relative_to(project):
+            return None
+        return load_receipt.Launch(manifest_bytes=MANIFEST_BYTES, model=model, weights=directory,
+                                   argv=argv, image=PIN, image_tag=MANIFEST['image'].get('tag'),
+                                   endpoint=SERVICE['unit'], port=PORT,
+                                   context=SERVICE.get('context') or MANIFEST['context'],
+                                   epoch=os.environ['INVOCATION_ID'])
+    except load_receipt.OBSERVATION_ERRORS:
+        return None
+
+
+def inspect_container():
+    inspected = cmd(['docker', 'inspect', N])
+    if inspected.returncode:
+        raise ValueError('container identity unavailable')
+    return json.loads(inspected.stdout)[0]
 
 
 try:
@@ -219,7 +248,9 @@ try:
             raise RuntimeError('port occupied')
     if existing.returncode == 0 and cmd(['docker', 'rm', N]).returncode:
         raise RuntimeError('could not remove stopped owned container')
-    launched = cmd(json.loads((R / 'launch-args.json').read_text()))
+    argv = json.loads((R / 'launch-args.json').read_text())
+    proof = capture_launch(argv)
+    launched = cmd(argv)
     if launched.returncode:
         raise RuntimeError('docker launch failed: ' + launched.stderr)
     started = True
@@ -228,6 +259,14 @@ try:
         actual = json.loads(now.stdout)[0].get('Image') if now.returncode == 0 else None
         if actual != PIN:
             raise RuntimeError(f'launched container holds {actual}, the manifest pins {PIN}')
+    initial = None
+    if proof is not None:
+        try:
+            initial = proof.process_identity(inspect_container())
+            if launched.stdout.strip() != initial[0]:
+                raise ValueError('launch output did not identify the running container')
+        except load_receipt.OBSERVATION_ERRORS:
+            proof = None
     S['phase'] = 'loading'
     save()
     deadline = time.monotonic() + int(SERVICE.get('start_timeout_s') or 1300)
@@ -239,6 +278,13 @@ try:
         time.sleep(min(5, max(0.1, deadline - time.monotonic())))
     else:
         raise TimeoutError('readiness timeout on ' + STATUS_PATH)
+    if proof is not None:
+        try:
+            record = proof.observe(inspect_container(), initial)
+            load_receipt.publish(R / load_receipt.NAME, record)
+            S['load_receipt_status'] = 'observed'
+        except load_receipt.OBSERVATION_ERRORS:
+            pass
     S['phase'] = 'ready'
     save()
     while True:
@@ -250,6 +296,7 @@ except BaseException as error:
     if stopping:
         print(STOP, file=sys.stderr, flush=True)
     S['phase'] = 'stopped' if stopping else 'failed'
+    S['load_receipt_status'] = 'unknown'
     S['reason'] = STOP if stopping else str(error)
     save()
     raise

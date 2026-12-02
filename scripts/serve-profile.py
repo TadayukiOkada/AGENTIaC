@@ -7,6 +7,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
+import urllib.request
+
+try:
+    import load_receipt
+except ModuleNotFoundError:
+    from agentiac import load_receipt
 
 
 def gpu_used_mib():
@@ -77,6 +85,61 @@ def command(root, p, node, image, cors_origin=None, container=None):
     return argv, inspected['Id']
 
 
+def capture_launch(root, raw, profile, node, image, argv, container):
+    if profile.get('local_model_path'):
+        return None
+    try:
+        backend = profile['backend']
+        engine = root / 'backends' / ('llama-' + backend['revision']) / ('runtime-sm' + node['cuda_arch']) / 'llama-server'
+        return load_receipt.Launch(manifest_bytes=raw, model=profile,
+                                   weights=root / 'models' / profile['id'] / profile['revision'],
+                                   argv=argv, image=image, image_tag=None, endpoint=container, port=node['port'],
+                                   context=backend['context'], epoch=os.environ['INVOCATION_ID'], engine=engine)
+    except load_receipt.OBSERVATION_ERRORS:
+        return None
+
+
+def inspect_container(container):
+    return json.loads(subprocess.check_output(['docker', 'inspect', container],
+                                              stderr=subprocess.DEVNULL, timeout=5))[0]
+
+
+def ready(root, port):
+    key = (root / 'api.key').read_text().strip()
+    request = urllib.request.Request(f'http://127.0.0.1:{port}/health',
+                                     headers={'Authorization': 'Bearer ' + key})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3) as response:
+        data = json.loads(response.read(65536) or b'{}')
+        return (response.status == 200 and isinstance(data, dict)
+                and data.get('loaded') is not False and data.get('status') == 'ok')
+
+
+def serve_observed(root, node, container, argv, proof):
+    """Keep the Docker client in the unit and record only confirmed readiness."""
+    with tempfile.TemporaryDirectory(prefix='.receipt-', dir=root) as temporary:
+        cidfile = Path(temporary) / 'container'
+        launch = [*argv[:2], '--cidfile', str(cidfile), *argv[2:]]
+        with subprocess.Popen(launch) as running:
+            deadline = time.monotonic() + 900
+            initial = None
+            while running.poll() is None and time.monotonic() < deadline:
+                try:
+                    observed = proof.process_identity(inspect_container(container))
+                    if cidfile.read_text().strip() != observed[0]:
+                        raise ValueError('container did not come from this launcher')
+                    if initial is None:
+                        initial = observed
+                    if observed == initial and ready(root, node['port']):
+                        record = proof.observe(inspect_container(container), initial)
+                        load_receipt.publish(root / load_receipt.NAME, record)
+                        break
+                except load_receipt.OBSERVATION_ERRORS:
+                    pass
+                time.sleep(1)
+            code = running.wait()
+            return code if code >= 0 else 128 - code
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
@@ -89,7 +152,8 @@ def main():
     if not args.check and not (args.cors_origin and args.container):
         parser.error('--cors-origin and --container are required to serve (infra/templates/inference.service.j2 passes them)')
     root = args.root
-    p = json.loads((root / 'active-profile.json').read_text())
+    manifest_bytes = (root / 'active-profile.json').read_bytes()
+    p = json.loads(manifest_bytes)
     node = json.loads((root / 'node.json').read_text())
     try:
         argv, image = command(root, p, node, node['image'], cors_origin=args.cors_origin, container=args.container)
@@ -102,7 +166,11 @@ def main():
         return
     # Metadata only; request text is never printed by this launcher.
     print(json.dumps({'profile': p['id'], 'revision': p['revision'], 'backend': p['backend'], 'image': image}), flush=True)
-    os.execvp(argv[0], argv)
+    proof = capture_launch(root, manifest_bytes, p, node, image, argv, args.container)
+    if proof is None:
+        os.execvp(argv[0], argv)
+    return serve_observed(root, node, args.container, argv, proof)
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
