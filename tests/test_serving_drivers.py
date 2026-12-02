@@ -1,0 +1,59 @@
+"""Engine slot evidence never substitutes HTTP concurrency for decode progress."""
+import unittest
+
+from agentiac.serving.drivers import parallel_evidence, parse_observation
+
+
+def observation(timestamp, *counters, generation='a' * 64, loads=1):
+    return {'time_s': timestamp, 'generation': generation, 'loads': loads, 'ram_bytes': 1024,
+            'slots': [{'id': index, 'id_task': index + 10, 'is_processing': True,
+                       'next_token': {'n_decoded': tokens}} for index, tokens in enumerate(counters)]}
+
+
+class DriverTests(unittest.TestCase):
+    def prove(self, *samples, engine='llama.cpp'):
+        return parallel_evidence(parse_observation(engine, sample) for sample in samples)
+
+    def test_overlapping_sequence_progress_is_observed(self):
+        result = self.prove(observation(1, 2, 3), observation(2, 4, 6))
+        self.assertEqual(result['state'], 'observed')
+        self.assertEqual(result['peak_active_sequences'], 2)
+        self.assertEqual(result['decode_overlap_intervals'], [{'start_s': 1, 'end_s': 2, 'sequences': 2}])
+
+    def test_two_open_streams_or_two_slots_are_insufficient(self):
+        result = self.prove(observation(1, 2, 3), observation(2, 4, 3))
+        self.assertEqual(result['state'], 'not-observed')
+        self.assertEqual(result['peak_active_sequences'], 2)
+
+    def test_slot_reuse_never_counts_as_continuous_progress(self):
+        first, second = observation(1, 2, 3), observation(2, 4, 6)
+        second['slots'][1]['id_task'] = 20
+        self.assertEqual(self.prove(first, second)['state'], 'not-observed')
+
+    def test_reload_or_regression_invalidates_the_block(self):
+        first = observation(1, 2, 3)
+        for last in (observation(2, 4, 6, generation='b' * 64), observation(2, 4, 6, loads=2),
+                     observation(2, 1, 6), observation(1, 4, 6)):
+            self.assertEqual(self.prove(first, last)['state'], 'unknown')
+
+    def test_other_engine_aggregates_do_not_prove_parallelism(self):
+        for engine in ('vllm', 'ollama', 'strata'):
+            with self.subTest(engine=engine):
+                result = self.prove(observation(1, 2, 3), observation(2, 4, 6), engine=engine)
+                self.assertEqual(result['state'], 'unknown')
+                self.assertIsNone(result['peak_active_sequences'])
+
+    def test_pinned_server_wraps_the_decode_counter_in_a_single_item_list(self):
+        last = observation(2, 4, 6)
+        for slot in last['slots']:
+            slot['next_token'] = [slot['next_token']]
+        self.assertEqual(self.prove(observation(1, 2, 3), last)['state'], 'observed')
+        last['slots'][0]['next_token'].append({'n_decoded': 5})
+        with self.assertRaises(ValueError):
+            parse_observation('llama.cpp', last)
+
+    def test_duplicate_tasks_are_rejected(self):
+        sample = observation(1, 2, 3)
+        sample['slots'][1]['id_task'] = sample['slots'][0]['id_task']
+        with self.assertRaises(ValueError):
+            parse_observation('llama.cpp', sample)
