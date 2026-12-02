@@ -147,7 +147,7 @@ class NativeRuntime:
         request_key(start_key)
         identity = self._identity(spec)
         payload = spec.payload
-        body_digest = (digest([payload.request.spec, payload.request.task, str(payload.request.folder.resolve())])
+        body_digest = (digest([payload.request.spec, payload.request.task, str(payload.request.folder.resolve()), payload.capture])
                        if isinstance(payload, PiPayload) else None)
         label = uuid4().hex
         with self._db() as db:
@@ -218,6 +218,7 @@ class PiPayload:
     request: object
     profile: object
     gateway_key: str = field(repr=False)
+    capture: bool = False
 
 
 class DockerBackend:
@@ -280,7 +281,7 @@ class DockerBackend:
         try:
             invocation, _, _ = cleanups.enter_context(agent_sandbox.prepare_managed(
                 'pi', payload.request, enabled=True, profile=payload.profile, gateway_key=payload.gateway_key,
-                root=self.site, native_layout=layout, launch_id=launch_id, resume=previous))
+                root=self.site, native_layout=layout, launch_id=launch_id, resume=previous, capture=payload.capture))
             raw_id = self._docker(*invocation.argv[len(agent_sandbox.DOCKER):], env=invocation.env)
             container_id = hash_id(raw_id.decode().strip())
             if self.inspect(launch_id) != Observation('created', container_id):
@@ -330,6 +331,14 @@ class DockerBackend:
         except (KeyError, TypeError, ValueError, OSError, TimeoutError):
             pass
         return Observation('unknown')
+
+    def candidate(self, receipt):
+        if receipt.result is None or receipt.result.exit_code != 0:
+            raise ValueError('candidate requires a successful confirmed exit')
+        observed = self.inspect(receipt.launch_id)
+        if (observed.state, observed.container_id, observed.exit_code) != ('exited', receipt.container_id, 0):
+            raise ValueError('candidate identity has changed')
+        return self.root / receipt.launch_id / 'candidate.tar'
 
     def stop(self, container_id, deadline):
         import math

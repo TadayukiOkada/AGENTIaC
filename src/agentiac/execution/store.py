@@ -354,7 +354,11 @@ class ExecutionStore:
         if row is None or row['revision'] != expected_revision or state not in edges.get(row['state'], ()):
             raise Conflict('stale revision or illegal execution transition')
 
-    def transition_task(self, run_id, graph_rev, task_id, revision, state, *, owner, epoch):
+    def transition_task(self, run_id, graph_rev, task_id, revision, state, *, owner, epoch, artifact=None):
+        if artifact is not None:
+            hash_id(artifact)
+            if state != 'succeeded':
+                raise ValueError('only a successful task can publish an artifact')
         if state == 'running':
             raise Conflict('a running task requires an atomic attempt start')
         with self._connection(write=True) as db:
@@ -377,7 +381,7 @@ class ExecutionStore:
                 raise Conflict('task has an unsettled attempt')
             db.execute('UPDATE tasks SET state=?,revision=revision+1 WHERE (run_id,graph_rev,task_id)=(?,?,?)',
                        (state, *key))
-            self._event(db, run_id, owner, 'task.state', before=row['state'], after=state, task_id=task_id)
+            self._event(db, run_id, owner, 'task.state', before=row['state'], after=state, task_id=task_id, artifact=artifact)
             return revision + 1
 
     def task(self, run_id, graph_rev, task_id):
@@ -389,6 +393,55 @@ class ExecutionStore:
             if row is not None:
                 return {**dict(row), 'spec': json.loads(row['spec'])}
             return None
+
+    def pending(self):
+        with self._connection() as db:
+            if db is None:
+                return ()
+            return tuple(row[0] for row in db.execute(
+                "SELECT run_id FROM runs WHERE state IN ('queued','active','cancelling') ORDER BY rowid"))
+
+    def graph_revision(self, run_id):
+        with self._connection() as db:
+            return 0 if db is None else db.execute(
+                'SELECT COALESCE(MAX(revision), 0) FROM graph_revisions WHERE run_id=?', (run_id,)
+            ).fetchone()[0]
+
+    def unsettled_other(self, run_id):
+        with self._connection() as db:
+            return db is not None and db.execute(
+                "SELECT 1 FROM attempts WHERE run_id!=? AND state!='terminated' LIMIT 1", (run_id,)
+            ).fetchone() is not None
+
+    def task_artifact(self, run_id, task_id, *, graph_rev=None):
+        with self._connection() as db:
+            if db is None:
+                return None
+            accepted = db.execute(
+                "SELECT seq FROM events WHERE run_id=? AND kind='graph.accepted' ORDER BY seq", (run_id,)
+            ).fetchall()
+            revision = len(accepted) if graph_rev is None else graph_rev
+            if not 1 <= revision <= len(accepted):
+                return None
+            after = accepted[revision - 1][0]
+            before = accepted[revision][0] if revision < len(accepted) else 2**63 - 1
+            row = db.execute(
+                "SELECT artifact_ref FROM events WHERE run_id=? AND task_id=? AND kind='task.state' "
+                "AND state_to='succeeded' AND seq>? AND seq<? ORDER BY seq DESC LIMIT 1",
+                (run_id, task_id, after, before)).fetchone()
+            return None if row is None else row[0]
+
+    def latest_attempt(self, run_id, graph_rev, task_id):
+        with self._connection() as db:
+            row = None if db is None else db.execute(
+                "SELECT * FROM attempts WHERE run_id=? AND graph_rev=? AND task_id=? "
+                "ORDER BY attempt_no DESC LIMIT 1", (run_id, graph_rev, task_id)).fetchone()
+            if row is None:
+                return None
+            session = db.execute(
+                "SELECT * FROM sessions WHERE (run_id,task_id,attempt_no)=(?,?,?)",
+                (run_id, task_id, row['attempt_no'])).fetchone()
+            return self._attempt(row), self._session(session)
 
     @staticmethod
     def _attempt(row):

@@ -1160,6 +1160,56 @@ NATIVE = {'status': status, 'doctor': doctor, 'models': models, 'model': model, 
           'agent': agent, 'evidence': evidence, 'log-task': log_task, 'observe': observe, 'sessions': sessions}
 
 
+def configure_execution(parser):
+    verbs = parser.add_subparsers(dest='run_action', required=True)
+    submit = verbs.add_parser('submit', help='run an approved local workflow')
+    submit.add_argument('--repo', required=True)
+    submit.add_argument('--profile', type=Path, required=True)
+    submit.add_argument('--goal', type=Path, required=True)
+    submit.add_argument('--request-id', required=True)
+    submit.add_argument('--deadline', type=int, default=1800)
+    for name in ('show', 'events', 'cancel', 'resume'):
+        verb = verbs.add_parser(name)
+        verb.add_argument('run_id')
+        if name == 'events':
+            verb.add_argument('--after', type=int, default=0)
+        if name == 'cancel':
+            verb.add_argument('--revision', type=int, required=True)
+            verb.add_argument('--request-id', required=True)
+    verbs.add_parser('serve', help='process the local execution queue')
+
+
+def run_execution(args):
+    from dataclasses import asdict
+    from agentiac.execution.service import ExecutionService
+    import subprocess
+
+    service = ExecutionService(ROOT)
+    try:
+        action = args.run_action
+        if action == 'submit':
+            result = service.submit(repo=args.repo, profile=args.profile, goal=args.goal,
+                                    request_id=args.request_id, deadline=args.deadline)
+        elif action == 'cancel':
+            result = service.cancel(args.run_id, args.revision, args.request_id)
+        elif action == 'events':
+            result = service.events(args.run_id, args.after)
+        elif action == 'show':
+            result = service.show(args.run_id)
+        elif action == 'resume':
+            if service.site_execution_enabled() is not True:
+                raise ValueError('managed execution is disabled')
+            result = service.execute(args.run_id, resume=True)
+        else:
+            service.serve()
+            return 0
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(asdict(result), sort_keys=True))
+    return 0
+
+
 def build_parser(former=True):
     workers = inventory()
     # a former name (inventory former_names) is accepted wherever a host is, and main() names the current host;
@@ -1509,6 +1559,7 @@ def build_parser(former=True):
     q.add_argument('--stale', action='store_true', help='only rows whose keys no longer follow from the declaration')
     q.add_argument('--json', action='store_true')
     from agentiac.management.admin import configure as configure_dashboard
+    configure_execution(sub.add_parser('run', help='local serial execution workflow'))
     configure_dashboard(sub.add_parser('dashboard', help='private dashboard maintenance and reviewed local services'))
     q = sub.add_parser('agent', help='declared Agents: pinned path, version and the capability matrix (PA §12.2-12.3)')
     a = q.add_subparsers(dest='agent_command')
@@ -1544,6 +1595,10 @@ def resolve_former_hosts(args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['run']:
+        parser = argparse.ArgumentParser(prog=f'{cli_name()} run')
+        configure_execution(parser)
+        return run_execution(parser.parse_args(argv[1:]))
     extra = []
     if argv[:1] == ['code'] and '--' in argv:  # pi's own arguments, untouched
         argv, extra = argv[:argv.index('--')], argv[argv.index('--') + 1:]

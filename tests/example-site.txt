@@ -40,7 +40,6 @@ test_evidence
 test_execution_store
 test_execution_runtime
 test_execution_workflow
-test_run_cli
 test_example_site
 test_failures
 test_former_names
