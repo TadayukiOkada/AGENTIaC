@@ -204,3 +204,45 @@ class RemoteCalibrationTests(unittest.TestCase):
                 routes.write_text('{"targets":{}}')
                 self.assertEqual(borrow.calibration_host('dedicated', permit),
                                  (host, claim.return_value))
+
+    def test_worker_disconnect_cleans_only_its_temporary_container(self):
+        import os
+        from unittest.mock import MagicMock, patch
+
+        spec = importlib.util.spec_from_file_location('calibration_launcher', bench.CODE / 'scripts/serve-profile.py')
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        raw = b'fixture profile'
+        payload = {'credential': KEY, 'credential_digest': hashlib.sha256(KEY.encode()).hexdigest(),
+                   'profile_digest': hashlib.sha256(raw).hexdigest(), 'issued_at': 100, 'expires_at': 120,
+                   'concurrency': 2, 'max_concurrency': 2, 'port': 18090, 'memory_floor_bytes': 1,
+                   'engine_digest': 'a' * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'api.key').write_text('normal-serving-key')
+            (root / 'active-profile.json').write_bytes(raw)
+            reader, writer = os.pipe()
+            os.write(writer, (bench.json.dumps(payload) + '\n').encode())
+            os.close(writer)
+            with os.fdopen(reader) as stream, patch.object(launcher.sys, 'stdin', stream), \
+                    patch.object(launcher.time, 'time', return_value=101), \
+                    patch.object(launcher.load_receipt, 'file_digest', return_value='a' * 64), \
+                    patch.object(launcher, 'command', return_value=(
+                        ['docker', 'run', 'sha256:fixture', '/backend/llama-server'], 'sha256:fixture')) as command, \
+                    patch.object(launcher.subprocess, 'Popen') as run, \
+                    patch.object(launcher.subprocess, 'run', return_value=MagicMock(stdout=b'')) as docker:
+                process = run.return_value.__enter__.return_value
+                process.poll.return_value = None
+                self.assertEqual(launcher.serve_calibration(
+                    root, raw, {'backend': {'revision': 'fixture'}},
+                    {'port': 18091, 'cuda_arch': 'fixture', 'image': 'fixture'}), 0)
+            launch = run.call_args.args[0]
+            self.assertIn('/usr/bin/timeout', launch)
+            self.assertEqual(command.call_args.args[2]['port'], 18090)
+            self.assertEqual(command.call_args.kwargs['calibration']['concurrency'], 2)
+            owned = command.call_args.kwargs['container']
+            self.assertTrue(owned.startswith('agentiac-calibration-'))
+            self.assertEqual([call.args[0][1] for call in docker.call_args_list], ['stop', 'rm', 'ps'])
+            self.assertEqual(docker.call_args_list[1].args[0][-1], owned)
+            self.assertEqual((root / 'active-profile.json').read_bytes(), raw)
+            self.assertEqual((root / 'api.key').read_text(), 'normal-serving-key')
