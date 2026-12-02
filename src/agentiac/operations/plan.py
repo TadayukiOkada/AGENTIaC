@@ -173,3 +173,78 @@ class RoutePlan:
         except (KeyError, TypeError, ValueError):
             pass
         raise ValueError('invalid route operation plan')
+
+
+@dataclass(frozen=True)
+class CalibrationPlan:
+    endpoint: str
+    profile_digest: str
+    ttl_s: int
+    max_concurrency: int
+    memory_floor_bytes: int
+    credential_digest: str
+
+    def __post_init__(self):
+        marker_name(self.endpoint)
+        for value in (self.profile_digest, self.credential_digest):
+            if not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value):
+                raise ValueError('calibration requires SHA-256 digests')
+        if (type(self.ttl_s) is not int or not 1 <= self.ttl_s <= 900
+                or type(self.max_concurrency) is not int or self.max_concurrency not in (2, 4)
+                or type(self.memory_floor_bytes) is not int or self.memory_floor_bytes <= 0):
+            raise ValueError('invalid TTL, concurrency or memory floor')
+
+    @property
+    def steps(self):
+        return ('calibrate',)
+
+    def document(self):
+        return {'schema_version': SCHEMA, 'scope': 'calibrate', **self.__dict__}
+
+    @property
+    def digest(self):
+        return hashlib.sha256(canonical(self.document()).encode()).hexdigest()
+
+    @classmethod
+    def parse(cls, document):
+        try:
+            instance = cls(**{key: val for key, val in document.items() if key not in ('schema_version', 'scope')})
+            if canonical(instance.document()) == canonical(document):
+                return instance
+        except (AttributeError, TypeError, ValueError):
+            pass
+        raise ValueError('invalid calibration plan')
+
+
+@dataclass(frozen=True)
+class AdoptionPlan:
+    permit_digest: str
+    evidence_digest: str
+    profile_digest: str
+    owner_review_digest: str
+
+    def __post_init__(self):
+        if any(not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value)
+               for value in self.__dict__.values()):
+            raise ValueError('profile adoption requires SHA-256 digests')
+
+    @property
+    def steps(self):
+        return ('adopt-profile',)
+
+    def document(self):
+        return {'schema_version': SCHEMA, 'scope': 'adopt-profile', **self.__dict__}
+
+    @property
+    def digest(self):
+        return hashlib.sha256(canonical(self.document()).encode()).hexdigest()
+
+    @classmethod
+    def parse(cls, document):
+        try:
+            instance = cls(**{key: val for key, val in document.items() if key not in ('schema_version', 'scope')})
+            if canonical(instance.document()) == canonical(document):
+                return instance
+        except (AttributeError, TypeError, ValueError):
+            pass
+        raise ValueError('invalid adoption plan')

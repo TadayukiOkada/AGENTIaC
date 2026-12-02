@@ -85,6 +85,7 @@ test_router
 test_secrets
 test_serve_profile
 test_serving_bench
+test_serving_calibrate
 test_serving_capacity
 test_serving_drivers
 test_services
