@@ -61,6 +61,10 @@ class Worker(BaseHTTPRequestHandler):
             payload = {'state': 'loaded', 'idle_s': 3}
             if STATE['report_identity']:
                 payload['identity'] = STATE['identity']
+            if (STATE.get('protocol_probe') and self.headers.get('Authorization') == 'Bearer rehearsal-worker-status'
+                    and self.path.endswith('?request_id=' + STATE.get('request_id', ''))):
+                payload['managed'] = {'admission_epoch': STATE['worker_epoch'],
+                                      'receipt': STATE.get('worker_receipt')}
             return self._json(payload)
         self._json({'error': 'not found'}, 404)
 
@@ -125,7 +129,13 @@ class Worker(BaseHTTPRequestHandler):
             self.wfile.write(piece)
             self.wfile.flush()
             decoder.feed(piece)
-        STATE['worker_terminal'].append(decoder.complete())
+        terminal = decoder.complete()
+        STATE['worker_terminal'].append(terminal)
+        if self.headers.get('X-Rehearsal-Request') == STATE.get('request_id'):
+            STATE['worker_receipt'] = {
+                'request_id': STATE['request_id'], 'admission_epoch': STATE['worker_epoch'],
+                'state': 'complete' if terminal else 'uncertain',
+            }
 
 
 CONFIG = """
@@ -217,11 +227,14 @@ CASES = (
 )
 
 
-def probe_protocols(port, alias, key):
+def probe_protocols(port, alias, key, worker_port):
     """Capture paths and event types only. Keep prompts and responses out of the report."""
     import httpx
     sys.path.insert(0, str(CODE / 'gateway'))
-    from serving_ingress import TerminalEvents
+    from serving_ingress import TerminalEvents, settle_reservation
+    from agentiac.serving.capacity import Capacity, Request, Reservation
+    from agentiac.serving.policy import Policy
+    policy = Policy.parse(yaml.safe_load((CODE / 'examples/site/infra/serving.yml').read_text()))
 
     inputs = {
         'chat/completions': {'messages': [{'role': 'user', 'content': 'probe'}]},
@@ -235,17 +248,32 @@ def probe_protocols(port, alias, key):
         for protocol, fields in inputs.items():
             path = f'/v1/{protocol}'
             for fault in (False, True):
-                STATE.update(worker_paths=[], worker_terminal=[], truncate=fault)
+                request_id = 'rehearsal-' + protocol.replace('/', '-') + ('-truncated' if fault else '-normal')
+                worker_epoch = 'rehearsal-worker-epoch'
+                STATE.update(worker_paths=[], worker_terminal=[], truncate=fault, worker_receipt=None,
+                             request_id=request_id, worker_epoch=worker_epoch)
+                ledger = Capacity(policy)
+                ledger.submit(Request(request_id, 'example', 'rehearsal', 'probe', 'probe',
+                                      1, time.monotonic() + 60, 1, 1))
+                reservation = ledger.reserve({'example-endpoint': worker_epoch})
+                if not isinstance(reservation, Reservation):
+                    raise RuntimeError('fixture reservation was not granted')
                 response = httpx.post(f'http://127.0.0.1:{port}{path}',
                                       headers={'Authorization': f'Bearer {key}'}, timeout=25,
-                                      json={'model': alias, 'stream': True, **fields})
+                                      json={'model': alias, 'stream': True,
+                                            'extra_headers': {'X-Rehearsal-Request': request_id}, **fields})
                 events = TerminalEvents(path)
                 events.feed(response.content)
                 proven = (response.status_code == 200
                           and response.headers.get('content-type', '').startswith('text/event-stream')
                           and events.complete())
                 worker = STATE['worker_terminal']
-                ok = proven != fault and worker == [not fault]
+                status = httpx.get(f'http://127.0.0.1:{worker_port}/ondemand/status?request_id={request_id}',
+                                   headers={'Authorization': 'Bearer rehearsal-worker-status'}, timeout=5)
+                status.raise_for_status()
+                settled = settle_reservation(ledger, reservation, status.json())
+                ok = (worker == [not fault] and settled.state == ('uncertain' if fault else 'complete')
+                      and (fault or proven))
                 complete &= ok
                 labels = [line[7:].strip() for line in response.text.splitlines()
                           if line.startswith('event: ') and re.fullmatch(r'[a-z_.]+', line[7:].strip())]
@@ -272,7 +300,7 @@ def probe_protocols(port, alias, key):
                         data_events.append('data')
                 print(json.dumps({'events': labels, 'data_events': data_events, 'protocol': protocol, 'truncated': fault, 'status': response.status_code,
                                   'worker_paths': STATE['worker_paths'], 'worker_terminal': worker,
-                                  'terminal': proven, 'ok': ok}))
+                                  'terminal': proven, 'reservation': settled.state, 'ok': ok}))
     finally:
         STATE.update(protocol_probe=False, truncate=False)
     return complete
@@ -305,7 +333,7 @@ def main():
     try:
         if args.conformance:
             key = 'rehearsal-task' if args.task_key else 'rehearsal-code' if args.code_key else 'rehearsal-master'
-            return 0 if probe_protocols(args.proxy_port, alias, key) else 1
+            return 0 if probe_protocols(args.proxy_port, alias, key, args.worker_port) else 1
         for name, identity, stream, want_status, want_text in CASES:
             STATE['report_identity'] = identity != 'absent'
             STATE['identity'] = ({'error': 'manifest unreadable: Permission denied'} if identity == 'unreadable'

@@ -32,3 +32,38 @@ class TerminalTests(unittest.TestCase):
                      completed + b'data: {"type":"error"}\n\n', completed + b'event: error\n\n',
                      b'data: [DONE]\n\n'):
             self.assertFalse(self.complete('/v1/responses', data))
+
+
+class SettlementTests(unittest.TestCase):
+    def setUp(self):
+        import yaml
+        from agentiac.serving.capacity import Capacity, Request
+        from agentiac.serving.policy import Policy
+
+        fixture = GATEWAY.parents[1] / 'examples/site/infra/serving.yml'
+        self.ledger = Capacity(Policy.parse(yaml.safe_load(fixture.read_text())), clock=lambda: 1)
+        for name in ('request', 'next'):
+            self.assertEqual(self.ledger.submit(Request(name, 'example', name, 'run', 'session',
+                                                        10, 10, 1, 1)).state, 'queued')
+        self.generations = {'example-endpoint': 'epoch'}
+        self.reservation = self.ledger.reserve(self.generations)
+
+    def settle(self, request='request', generation='epoch', state='complete', current='epoch'):
+        status = {'managed': {'admission_epoch': current, 'receipt': {
+            'request_id': request, 'admission_epoch': generation, 'state': state}}}
+        return ingress.settle_reservation(self.ledger, self.reservation, status)
+
+    def test_unmatched_or_unproven_receipts_hold_the_slot(self):
+        for fields in ({'request': 'other'}, {'generation': 'stale'}, {'state': 'uncertain'},
+                       {'current': 'replacement'}, {'state': 'stopped'}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.settle(**fields).state, 'uncertain')
+                self.assertEqual(self.ledger.reserve(self.generations).state, 'waiting')
+        self.assertEqual(ingress.settle_reservation(self.ledger, self.reservation, None).state, 'uncertain')
+        self.assertEqual(self.settle().state, 'complete')
+        self.assertEqual(self.settle().state, 'complete')
+        self.assertEqual(self.ledger.reserve(self.generations).request_id, 'next')
+
+    def test_worker_stop_proof_requires_rotation(self):
+        self.assertEqual(self.settle(state='stopped').state, 'uncertain')
+        self.assertEqual(self.settle(state='stopped', current='new-epoch').state, 'stopped')
