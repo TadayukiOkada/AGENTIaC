@@ -6,7 +6,9 @@ the backend serves on an internal loopback port. A request that arrives while
 the backend is unloaded runs the optional admission check (host memory, GPU in
 use; a refusal is answered 503 with its reason), the start command, waits for
 the backend's /health and is then forwarded. When no byte has passed in either direction for idle_s
-seconds (0 = never) the stop command unloads it. A backend stopped from outside
+seconds (0 = never) the stop command unloads it, once no active request is
+within its `active_timeout_s` protection window (default 3600 seconds).
+A backend stopped from outside
 (release, RuntimeMaxSec, crash) is noticed and loaded again on the next request.
 
 Passive requests neither load the model nor keep it loaded: GET /health and the
@@ -29,6 +31,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 from pathlib import Path
 import time
 import urllib.request
@@ -38,6 +41,7 @@ try:
 except ModuleNotFoundError:
     from agentiac import load_receipt
 
+DEFAULT_ACTIVE_TIMEOUT_S = 3600
 LIMIT = 2**20
 METADATA = {'/v1/models', '/models', '/props', '/slots', '/metrics'}
 REASONS = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found', 503: 'Service Unavailable'}
@@ -79,6 +83,11 @@ class OnDemand:
         self.last_error = self.failed_at = None
         self.loads = self.unloads = 0
         self.connections = set()
+        self.active_timeout = config.get('active_timeout_s', DEFAULT_ACTIVE_TIMEOUT_S)
+        if (type(self.active_timeout) not in (int, float)
+                or not math.isfinite(self.active_timeout) or self.active_timeout <= 0):
+            raise ValueError('active_timeout_s must be a finite positive number')
+        self.active_requests = {}
         self.lock = None
 
     # Backend control; tests replace these three.
@@ -187,11 +196,18 @@ class OnDemand:
         self.touch()
         log('ready', seconds=round(time.monotonic() - started, 1))
 
+    def idle(self):
+        now = time.monotonic()
+        return (self.state == 'ready' and self.config['idle_s'] > 0
+                and now - self.last_activity >= self.config['idle_s']
+                and not any(now < deadline for deadline in self.active_requests.values()))
+
     async def unload(self, reason):
         async with self.lock:
-            if reason == 'idle' and (self.state != 'ready' or time.monotonic() - self.last_activity < self.config['idle_s']):
+            if reason == 'idle' and not self.idle():
                 return
             self.state = 'unloading'
+            self.active_requests.clear()
             for writer in list(self.connections):
                 writer.close()
             code, _ = await self.command(self.config['stop'], 180)
@@ -207,7 +223,7 @@ class OnDemand:
             if await self.unit_state() not in ('active', 'reloading'):
                 self.state = 'unloaded'
                 log('backend_gone')
-            elif self.config['idle_s'] and time.monotonic() - self.last_activity >= self.config['idle_s']:
+            elif self.idle():
                 await self.unload('idle')
 
     async def reply(self, writer, code, body):
@@ -262,6 +278,16 @@ class OnDemand:
             return await self.reply(writer, 401, {'error': 'unauthorized'})
         if not active and self.state != 'ready':
             return await self.reply(writer, 503, {'status': self.state, 'ondemand': True})
+        if not active:
+            return await self.forward(reader, writer, head, active)
+        request = object()
+        self.active_requests[request] = time.monotonic() + self.active_timeout
+        try:
+            await self.forward(reader, writer, head, active)
+        finally:
+            self.active_requests.pop(request, None)
+
+    async def forward(self, reader, writer, head, active):
         upstream = None
         for attempt in range(2):
             if active:
@@ -284,8 +310,8 @@ class OnDemand:
             return await self.reply(writer, 503, {'error': {'message': 'backend unavailable', 'type': 'ondemand_unavailable'}})
         upstream_reader, upstream_writer = upstream
         self.connections.update((writer, upstream_writer))
-        upstream_writer.write(close_after_response(head))
         try:
+            upstream_writer.write(close_after_response(head))
             await asyncio.gather(self.pipe(reader, upstream_writer, active), self.pipe(upstream_reader, writer, active))
         finally:
             for each in (writer, upstream_writer):
