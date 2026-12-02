@@ -147,7 +147,7 @@ class NativeRuntime:
         request_key(start_key)
         identity = self._identity(spec)
         payload = spec.payload
-        body_digest = (digest([payload.request.spec, payload.request.task, str(payload.request.folder.resolve()), payload.capture])
+        body_digest = (digest([payload.request.spec, payload.request.task, str(payload.request.folder.resolve()), payload.capture, payload.read_only])
                        if isinstance(payload, PiPayload) else None)
         label = uuid4().hex
         with self._db() as db:
@@ -219,6 +219,7 @@ class PiPayload:
     profile: object
     gateway_key: str = field(repr=False)
     capture: bool = False
+    read_only: bool = False
 
 
 class DockerBackend:
@@ -281,7 +282,8 @@ class DockerBackend:
         try:
             invocation, _, _ = cleanups.enter_context(agent_sandbox.prepare_managed(
                 'pi', payload.request, enabled=True, profile=payload.profile, gateway_key=payload.gateway_key,
-                root=self.site, native_layout=layout, launch_id=launch_id, resume=previous, capture=payload.capture))
+                root=self.site, native_layout=layout, launch_id=launch_id, resume=previous, capture=payload.capture,
+                read_only=payload.read_only))
             raw_id = self._docker(*invocation.argv[len(agent_sandbox.DOCKER):], env=invocation.env)
             container_id = hash_id(raw_id.decode().strip())
             if self.inspect(launch_id) != Observation('created', container_id):
@@ -339,6 +341,34 @@ class DockerBackend:
         if (observed.state, observed.container_id, observed.exit_code) != ('exited', receipt.container_id, 0):
             raise ValueError('candidate identity has changed')
         return self.root / receipt.launch_id / 'candidate.tar'
+
+    def research_result(self, receipt):
+        """Read an allowlisted result from a confirmed native exit. Raw events remain private."""
+        if receipt.result is None or receipt.result.exit_code != 0:
+            raise ValueError('research result requires a successful confirmed exit')
+        observed = self.inspect(receipt.launch_id)
+        if (observed.state, observed.container_id, observed.exit_code) != ('exited', receipt.container_id, 0):
+            raise ValueError('research result identity changed')
+        raw = self._docker('container', 'logs', receipt.container_id)
+        last = None
+        for line in raw.splitlines():
+            if len(line) > 65536:
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            message = event.get('message') if isinstance(event, dict) and event.get('type') == 'message_end' else None
+            if not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            content = message.get('content')
+            if not isinstance(content, list):
+                continue
+            last = ''.join(block['text'] for block in content if isinstance(block, dict)
+                           and block.get('type') == 'text' and isinstance(block.get('text'), str))
+        if not last or len(last.encode()) > 16384:
+            raise ValueError('research result is empty or exceeds its size limit')
+        return json.loads(last)
 
     def stop(self, container_id, deadline):
         import math

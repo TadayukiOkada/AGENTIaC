@@ -93,9 +93,12 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
     if destinations != RUNTIME_MOUNTS[adapter_id]:
         raise SandboxError('adapter omitted a pinned runtime mount')
 
+    read_only = (layout / 'inputs/native-read-only').is_file()
+    writable = (('/state', '32m', 'noexec'), ('/tmp', '128m', 'exec'))
+    if not read_only:
+        writable = (('/work', '128m', 'exec'), *writable)
     private = [('--tmpfs', f'{path}:rw,{flags},nosuid,nodev,size={size},uid={UID},gid={UID},mode=0700')
-               for path, size, flags in (('/work', '128m', 'exec'), ('/state', '32m', 'noexec'),
-                                         ('/tmp', '128m', 'exec'))]
+               for path, size, flags in writable]
     lifecycle = ['run', '--rm', '--log-driver=none']
     if launch_id is not None:
         lifecycle = ['create', '--label', 'io.agentiac.launch=' + launch_id, '--log-driver=local',
@@ -108,6 +111,8 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
                '--memory-swap', f'{limits.memory_mib}m', '--cpus', str(limits.cpus),
                '--pids-limit', str(limits.pids)]
     command += [part for pair in private for part in pair]
+    if read_only:
+        command += _bind(layout / 'inputs/work', '/work')
     command += env + runtime
     command += _bind(layout / 'inputs', '/input')
     command += _bind(layout / 'relay.sock', SOCKET)
@@ -249,7 +254,7 @@ def run_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Li
 
 @contextmanager
 def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Limits(), root=None,
-                    native_layout=None, launch_id=None, resume=None, capture=False):
+                    native_layout=None, launch_id=None, resume=None, capture=False, read_only=False):
     """Run a managed adapter using a private snapshot and a one-session relay.
 
     The caller is the controller. It supplies an immutable local image ID, a staged
@@ -267,6 +272,8 @@ def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limit
         raise SandboxError('managed run requires an alias, pinned image ID and bounded timeout')
     if not isinstance(profile, agent_relay.Profile) or not isinstance(limits, Limits):
         raise SandboxError('managed run requires approved relay and sandbox limits')
+    if read_only and (launch_id is None or capture or resume is not None):
+        raise SandboxError('read-only workers require fresh native sessions')
     root = paths.root() if root is None else Path(root)
     graph = declared.load(root)
     if not _local_alias(graph, alias):
@@ -296,6 +303,8 @@ def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limit
         (layout / 'inputs/bootstrap.py').chmod(0o644)
         _verify_image(layout, image)
         _snapshot(Path(request.folder) / 'workspace', layout / 'inputs/work')
+        if read_only:
+            (layout / 'inputs/native-read-only').touch()
         declared_socket = layout / 'relay.sock'
         socket_manager = (tempfile.TemporaryDirectory(prefix='agentiac-relay-', dir='/tmp')
                           if len(os.fsencode(declared_socket)) >= 104 else nullcontext(None))
@@ -311,7 +320,7 @@ def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limit
                     else:
                         invocation = adapter.managed_invocation(request, layout, session, limits,
                                                                 launch_id=launch_id, resume=resume)
-                        if capture:
+                        if capture or read_only:
                             (layout / 'inputs/native-prompt').write_text(request.task['issue'])
                     yield invocation, layout, session
             finally:
@@ -346,10 +355,14 @@ async def _bridge(reader, writer):
 async def _inside(timeout, argv):
     # The outer controller stages trusted config and a real-file-only snapshot.
     # The mounts stay read-only and each run gets private writable tmpfs copies.
-    for name, destination in (('work', '/work'), ('state', '/state')):
+    read_only = Path('/input/native-read-only').is_file()
+    copies = (('state', '/state'),) if read_only else (('work', '/work'), ('state', '/state'))
+    for name, destination in copies:
         source = Path('/input') / name
         if source.is_dir():
             shutil.copytree(source, destination, dirs_exist_ok=True)
+    if read_only:
+        argv[argv.index('--tools') + 1] = 'read'
     native = argv[-1] == '/input/native-prompt' and Path('/input/native-prompt').is_file()
     if native:
         argv.pop()

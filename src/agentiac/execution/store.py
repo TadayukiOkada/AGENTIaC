@@ -13,6 +13,24 @@ from .contracts import (Attempt, Conflict, Event, EventPage, IntegrationIntent, 
                         RunState, RuntimeHandle, SchemaError, Session, SessionState, VERSION, WriterLease, bounded_int, digest, document, graph_document,
                         hash_id, request_key, text_id)
 
+from .graph import TERMINAL, covered
+from .messages import Message, VerifiedEvidence
+
+INVESTIGATION_DDL = (
+    """CREATE TABLE IF NOT EXISTS investigation_plans (
+        run_id TEXT NOT NULL, graph_rev INTEGER NOT NULL, spec TEXT NOT NULL,
+        PRIMARY KEY(run_id, graph_rev), FOREIGN KEY(run_id, graph_rev) REFERENCES graph_revisions(run_id, revision))""",
+    """CREATE TABLE IF NOT EXISTS investigation_artifacts (
+        run_id TEXT NOT NULL REFERENCES runs, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+        visibility TEXT NOT NULL CHECK(visibility='run'), PRIMARY KEY(run_id,sha256))""",
+    """CREATE TABLE IF NOT EXISTS investigation_messages (
+        message_id TEXT PRIMARY KEY REFERENCES messages, run_id TEXT NOT NULL REFERENCES runs,
+        graph_rev INTEGER NOT NULL, task_id TEXT NOT NULL, depth INTEGER NOT NULL, envelope TEXT NOT NULL,
+        evidence TEXT, FOREIGN KEY(run_id,graph_rev,task_id) REFERENCES tasks(run_id,graph_rev,task_id))""",
+    """CREATE INDEX IF NOT EXISTS investigation_sender
+        ON investigation_messages(run_id,graph_rev,task_id)""",
+)
+
 DDL = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY, spec TEXT NOT NULL, actor_id TEXT NOT NULL,
@@ -316,6 +334,193 @@ class ExecutionStore:
                            ((run_id, graph_rev, task['id'], parent) for task in graph for parent in task['depends_on']))
             self._event(db, run_id, owner, 'graph.accepted', reason=reason, artifact=checksum)
             return checksum
+
+    @staticmethod
+    def _investigation_tables(db):
+        # Additive v1 storage. An A16 reader can keep reading all preexisting rows.
+        for statement in INVESTIGATION_DDL:
+            db.execute(statement)
+
+    def investigation_plan(self, run_id, graph_rev):
+        with self._connection() as db:
+            if db is None or not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='investigation_plans'").fetchone():
+                return None
+            row = db.execute('SELECT spec FROM investigation_plans WHERE run_id=? AND graph_rev=?',
+                             (run_id, graph_rev)).fetchone()
+            return None if row is None else json.loads(row['spec'])
+
+    def accept_investigation(self, run_id, graph_rev, plan, *, owner, epoch, reason):
+        from .graph import ROLES, validate_graph
+
+        with self._connection(write=True) as db:
+            run = self._owned(db, run_id, owner, epoch)
+            if run['state'] != 'active':
+                raise Conflict('investigation requires an active run')
+            if graph_rev > 1 + plan.limits.max_replans:
+                raise Conflict('investigation replan budget exhausted')
+            plan = validate_graph(plan.tasks, self._dto(run).spec, plan.limits, dict(plan.scopes), roles=ROLES)
+            previous = db.execute('SELECT COALESCE(MAX(revision),0) FROM graph_revisions WHERE run_id=?',
+                                  (run_id,)).fetchone()[0]
+            if graph_rev != previous + 1:
+                raise Conflict('investigation revision is stale')
+            if db.execute("SELECT 1 FROM attempts WHERE run_id=? AND state!='terminated'", (run_id,)).fetchone():
+                raise Conflict('prior investigation has unsettled attempts')
+            self._investigation_tables(db)
+            descriptor = asdict(plan)
+            definitions = {task.id: asdict(task) for task in plan.tasks}
+            retained = {}
+            if previous:
+                old_plan = db.execute('SELECT spec FROM investigation_plans WHERE run_id=? AND graph_rev=?',
+                                      (run_id, previous)).fetchone()
+                if old_plan is None:
+                    raise Conflict('cannot replace a serial graph with an investigation')
+                old = json.loads(old_plan[0])
+                if old['limits'] != json.loads(document(asdict(plan.limits))):
+                    raise Conflict('cannot change the investigation budget during replan')
+                prior_scopes = dict(old['scopes'])
+                approved_scope = tuple(path for scope in prior_scopes.values() for path in scope)
+                if any(not covered(path, approved_scope) for task in plan.tasks for path in plan.scope(task.id)):
+                    raise Conflict('replan exceeds prior read scope')
+                previous_event = db.execute(
+                    "SELECT MAX(seq) FROM events WHERE run_id=? AND kind='graph.accepted'", (run_id,)).fetchone()[0]
+                rows = db.execute('SELECT * FROM tasks WHERE run_id=? AND graph_rev=?',
+                                  (run_id, previous)).fetchall()
+                for row in rows:
+                    task = row['task_id']
+                    started = db.execute(
+                        'SELECT 1 FROM attempts WHERE run_id=? AND graph_rev<=? AND task_id=?',
+                        (run_id, previous, task)).fetchone()
+                    if not started and row['state'] != 'succeeded':
+                        continue
+                    if (task not in definitions or document(definitions[task]) != document(json.loads(row['spec']))
+                            or tuple(prior_scopes[task]) != plan.scope(task) or row['state'] not in TERMINAL):
+                        raise Conflict('replan may only replace untouched tasks')
+                    artifact = db.execute(
+                        "SELECT artifact_ref FROM events WHERE run_id=? AND task_id=? AND seq>? "
+                        "AND kind='task.state' AND state_to='succeeded' ORDER BY seq DESC LIMIT 1",
+                        (run_id, task, previous_event)).fetchone()
+                    retained[task] = (row['state'], artifact[0] if artifact else None)
+            checksum = digest(descriptor)
+            db.execute('INSERT INTO graph_revisions VALUES (?,?,?,?)', (run_id, graph_rev, checksum, reason))
+            db.execute('INSERT INTO investigation_plans VALUES (?,?,?)', (run_id, graph_rev, document(descriptor)))
+            self._event(db, run_id, owner, 'graph.accepted', reason=reason, artifact=checksum)
+            for task in plan.tasks:
+                state, artifact = retained.get(task.id, ('blocked' if task.depends_on else 'ready', None))
+                db.execute('INSERT INTO tasks(run_id,graph_rev,task_id,spec,state) VALUES (?,?,?,?,?)',
+                           (run_id, graph_rev, task.id, document(definitions[task.id]), state))
+                if task.id in retained:
+                    self._event(db, run_id, owner, 'task.state', task_id=task.id, after=state, artifact=artifact,
+                                reason='carried_forward')
+            for task in plan.tasks:
+                db.executemany('INSERT INTO dependencies VALUES (?,?,?,?)',
+                               ((run_id, graph_rev, task.id, parent) for parent in task.depends_on))
+            return checksum
+
+    def publish_message(self, message, *, owner, epoch, evidence=None):
+        with self._connection(write=True) as db:
+            self._investigation_tables(db)
+            return self._publish_message(db, message, owner=owner, epoch=epoch, evidence=evidence)
+
+    def publish_evidence(self, entries, *, owner, epoch):
+        with self._connection(write=True) as db:
+            self._investigation_tables(db)
+            for message, evidence in entries:
+                self._publish_message(db, message, owner=owner, epoch=epoch, evidence=evidence)
+
+    def _publish_message(self, db, message, *, owner, epoch, evidence):
+        if not isinstance(message, Message):
+            raise ValueError('expected a typed message')
+        if (message.kind == 'evidence') != isinstance(evidence, VerifiedEvidence):
+            raise ValueError('evidence messages require verified metadata')
+        body = document(asdict(message))
+        report = document(asdict(evidence.evidence)) if evidence is not None else None
+        checksum = digest([body, report, evidence.size if evidence is not None else None])
+        run = self._owned(db, message.run_id, owner, epoch)
+        existing = db.execute('SELECT run_id,payload_digest FROM messages WHERE message_id=?',
+                              (message.message_id,)).fetchone()
+        if existing is not None:
+            if tuple(existing) != (message.run_id, checksum):
+                raise Conflict('message ID was used with another body')
+            return checksum
+        graph = db.execute(
+            'SELECT spec FROM investigation_plans WHERE run_id=? AND graph_rev=?',
+            (message.run_id, message.graph_rev)).fetchone()
+        latest = db.execute('SELECT MAX(revision) FROM graph_revisions WHERE run_id=?',
+                            (message.run_id,)).fetchone()[0]
+        if graph is None or latest != message.graph_rev or run['state'] != 'active':
+            raise Conflict('message revision is not active')
+        source = db.execute(
+            'SELECT state,owner_epoch FROM attempts WHERE (run_id,graph_rev,task_id,attempt_no)=(?,?,?,?)',
+            (message.run_id, message.graph_rev, message.from_task, message.from_attempt)).fetchone()
+        if source is None or source['owner_epoch'] != epoch or source['state'] not in ('starting', 'live', 'unknown'):
+            raise Conflict('message sender is not an active attempt')
+        target = db.execute('SELECT 1 FROM tasks WHERE (run_id,graph_rev,task_id)=(?,?,?)',
+                            (message.run_id, message.graph_rev, message.to_task)).fetchone()
+        edge = db.execute('SELECT 1 FROM dependencies WHERE (run_id,graph_rev,task_id,predecessor)=(?,?,?,?)',
+                          (message.run_id, message.graph_rev, message.to_task, message.from_task)).fetchone()
+        reverse = db.execute('SELECT 1 FROM dependencies WHERE (run_id,graph_rev,task_id,predecessor)=(?,?,?,?)',
+                             (message.run_id, message.graph_rev, message.from_task, message.to_task)).fetchone()
+        if target is None or (message.to_task != message.from_task and edge is None and reverse is None):
+            raise Conflict('message recipient is outside the permitted graph edges')
+        limits = json.loads(graph[0])['limits']
+        count = db.execute('SELECT COUNT(*) FROM investigation_messages WHERE (run_id,task_id)=(?,?)',
+                           (message.run_id, message.from_task)).fetchone()[0]
+        if count >= limits['max_messages_per_task']:
+            raise Conflict('message budget exhausted')
+        depth = 1
+        if message.reply_to is not None:
+            parent = db.execute('SELECT envelope,depth FROM investigation_messages WHERE run_id=? AND message_id=?',
+                                (message.run_id, message.reply_to)).fetchone()
+            if parent is None:
+                raise Conflict('unknown reply parent')
+            parent_body = json.loads(parent['envelope'])
+            if (parent_body['to_task'], parent_body['from_task']) != (message.from_task, message.to_task):
+                raise Conflict('reply is outside the original message edge')
+            depth += parent['depth']
+        if depth > limits['max_depth']:
+            raise Conflict('message depth exhausted')
+        if evidence is not None:
+            item = evidence.evidence
+            spec = self._dto(run).spec
+
+            scope = dict(json.loads(graph[0])['scopes'])[message.from_task]
+            if ((item.repo_id, item.base_commit, item.artifact_sha256) !=
+                    (spec.repo_id, spec.base_commit, message.artifact_ref) or item.verifier != message.from_task
+                    or not covered(item.path, scope)):
+                raise Conflict('evidence does not match the approved artifact or task scope')
+            bounded_int(evidence.size, 0, 8 * 1024 * 1024)
+            db.execute('INSERT OR IGNORE INTO investigation_artifacts VALUES (?,?,?,?)',
+                       (message.run_id, item.artifact_sha256, evidence.size, 'run'))
+        elif not db.execute('SELECT 1 FROM investigation_artifacts WHERE run_id=? AND sha256=?',
+                            (message.run_id, message.artifact_ref)).fetchone():
+            raise Conflict('artifact is not visible to this run')
+        db.execute('INSERT INTO messages VALUES (?,?,?)', (message.message_id, message.run_id, checksum))
+        db.execute('INSERT INTO investigation_messages VALUES (?,?,?,?,?,?,?)',
+                   (message.message_id, message.run_id, message.graph_rev, message.from_task, depth, body, report))
+        self._event(db, message.run_id, owner, 'message.accepted', task_id=message.from_task,
+                    attempt=message.from_attempt, artifact=message.artifact_ref, reason=message.kind)
+        return checksum
+
+    def record_contradiction(self, run_id, graph_rev, claim_id, *, owner, epoch):
+        text_id(claim_id)
+        with self._connection(write=True) as db:
+            run = self._owned(db, run_id, owner, epoch)
+            if run['state'] != 'active':
+                raise Conflict('investigation is not active')
+            artifact = digest([graph_rev, claim_id])
+            if not db.execute("SELECT 1 FROM events WHERE run_id=? AND kind='verify.result' AND artifact_ref=?",
+                              (run_id, artifact)).fetchone():
+                self._event(db, run_id, owner, 'verify.result', reason='evidence_contradicted', artifact=artifact)
+
+    def investigation_messages(self, run_id):
+        with self._connection() as db:
+            if db is None or not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='investigation_messages'").fetchone():
+                return ()
+            return tuple((json.loads(row[0]), json.loads(row[1]) if row[1] else None)
+                         for row in db.execute("SELECT envelope,evidence FROM investigation_messages "
+                                               "WHERE run_id=? ORDER BY rowid", (run_id,)))
 
     def cas_transition(self, run_id, expected_revision, state, *, owner, epoch, reason=None, artifact=None,
                        integration=None):

@@ -2,6 +2,7 @@
 from dataclasses import asdict
 import pwd
 import selectors
+import fcntl
 import hashlib
 import json
 import os
@@ -13,7 +14,9 @@ import time
 
 from agentiac import adapters, agent_relay, agent_sandbox, declared, repo_policy, secrets
 from .contracts import RunSpecV1, TaskSpecV1, digest, hash_id, request_key, text_id
-from .coordinator import Coordinator, ROLES, StageResult
+from .coordinator import Coordinator, InvestigationCoordinator, ROLES, StageResult
+from .graph import GraphLimits, covered, path_id, restore_plan, validate_graph
+from .messages import Evidence, VerifiedEvidence, verify_evidence
 from .runtime import DockerBackend, LaunchSpec, NativeRuntime, PiPayload
 from .store import ExecutionStore
 
@@ -47,7 +50,7 @@ def _save(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def _archive(data, destination=None):
+def _archive(data, destination=None, *, scope=None):
     """Validate candidate paths and hash regular files, materializing into a private directory."""
     import io
 
@@ -62,7 +65,7 @@ def _archive(data, destination=None):
                     or not (entry.isfile() or entry.isdir()) or len(seen) >= 20000):
                 raise ValueError('archive contains an unsupported path')
             seen.add(path)
-            if entry.isdir():
+            if entry.isdir() or scope is not None and not covered(path.as_posix(), scope):
                 continue
             amount += entry.size
             if amount > agent_sandbox.WORK_BYTES:
@@ -81,8 +84,9 @@ def _archive(data, destination=None):
 
 def _profile(data):
     profile = json.loads(data)
-    if not isinstance(profile, dict) or set(profile) != {'id', 'alias', 'image', 'pin', 'model', 'scope', 'verify'}:
-        raise ValueError('expected a serial workflow profile')
+    base = {'id', 'alias', 'image', 'pin', 'model', 'scope'}
+    if not isinstance(profile, dict) or set(profile) not in (base | {'verify'}, base | {'investigation'}):
+        raise ValueError('expected a serial or investigation workflow profile')
     text_id(profile['id'])
     hash_id(profile['pin'])
     if (not isinstance(profile['alias'], str) or not agent_sandbox.ALIAS.fullmatch(profile['alias'])
@@ -91,12 +95,55 @@ def _profile(data):
         raise ValueError('workflow requires a fixed local alias, model and pinned image')
     if not isinstance(profile['scope'], list) or not profile['scope'] or RESULT in profile['scope']:
         raise ValueError('workflow requires explicit write scope')
+    if 'investigation' in profile:
+        for path in profile['scope']:
+            path_id(path)
+        return profile
     TaskSpecV1('executor', (), 'executor', (), (), 'serial', tuple(profile['scope']), 1)
     verify = profile['verify']
     if (not isinstance(verify, list) or not verify or len(verify) > 32 or
             any(not isinstance(arg, str) or not arg or len(arg) > 512 or '\0' in arg for arg in verify)):
         raise ValueError('workflow requires an offline verifier argument list')
     return profile
+
+
+def _investigation(profile, spec):
+    raw = profile['investigation']
+    if not isinstance(raw, dict) or set(raw) != {'limits', 'tasks'} or not isinstance(raw['limits'], dict):
+        raise ValueError('expected investigation limits and tasks')
+    if set(raw['limits']) - set(GraphLimits.__dataclass_fields__):
+        raise ValueError('unknown investigation budget')
+    limits = dict(raw['limits'])
+    roles = limits.get('role_live', {})
+    if not isinstance(roles, dict):
+        raise ValueError('role limits must be a mapping')
+    limits['role_live'] = tuple(roles.items())
+    tasks, scopes = [], {}
+    if not isinstance(raw['tasks'], list) or len(raw['tasks']) > 32:
+        raise ValueError('invalid investigation task list')
+    for item in raw['tasks']:
+        if (not isinstance(item, dict) or set(item) != {'id', 'depends_on', 'scope', 'timeout_s'}
+                or not isinstance(item['depends_on'], list) or not isinstance(item['scope'], list)
+                or any(not isinstance(value, str) for value in (*item['depends_on'], *item['scope']))):
+            raise ValueError('invalid investigation task declaration')
+        task = TaskSpecV1(item['id'], tuple(item['depends_on']), 'researcher', (), ('evidence',),
+                          'inspect', (), item['timeout_s'])
+        tasks.append(task)
+        scopes[task.id] = tuple(item['scope'])
+    return validate_graph(tasks, spec, GraphLimits(**limits), scopes, parent_scope=profile['scope'])
+
+
+def _managed_ingress_live(site):
+    marker = site / 'artifacts/gateway/admission.managed'
+    try:
+        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
 
 
 class ExecutionService:
@@ -118,14 +165,14 @@ class ExecutionService:
         policy = repo_policy.read(self.site)
         return not repo_policy.problems(policy) and policy['enabled'] is True
 
-    def _policy(self, repo):
+    def _policy(self, repo, mode):
         policy = repo_policy.read(self.site)
         problems = repo_policy.problems(policy)
         if problems or policy['enabled'] is not True:
             raise ValueError(problems[0] if problems else 'managed execution is disabled')
         for entry in policy['repos']:
             if entry['id'] == repo and self.actor in entry['allowed_principals']:
-                if entry['tool_profile'] == 'workspace_write':
+                if mode == 'read_only' or entry['tool_profile'] == 'workspace_write':
                     return entry, digest(entry)
         raise ValueError('repository is not approved for this actor and workflow')
 
@@ -137,11 +184,12 @@ class ExecutionService:
         return run
 
     def submit(self, *, repo, profile, goal, request_id, deadline):
-        entry, policy = self._policy(repo)
+        approved = _profile(_read(profile))
+        mode = 'read_only' if 'investigation' in approved else 'workspace_write'
+        entry, policy = self._policy(repo, mode)
         request_key(request_id)
         checkout = repo_policy.registered_checkout(entry)
         base = repo_policy.git(checkout.top, 'rev-parse', 'HEAD^{commit}').strip()
-        approved = _profile(_read(profile))
         if not agent_sandbox._local_alias(declared.load(self.site), approved['alias']):
             raise ValueError('workflow alias is not declared local')
         goal_text = _read(goal, 16384).decode()
@@ -150,7 +198,9 @@ class ExecutionService:
         goal_ref = digest(goal_text)
         configuration = {'profile': approved, 'goal': goal_text, 'checkout': checkout.binding}
         profile_digest = digest(configuration)
-        spec = RunSpecV1(repo, base, approved['id'], goal_ref, 'workspace_write', deadline)
+        spec = RunSpecV1(repo, base, approved['id'], goal_ref, mode, deadline)
+        if mode == 'read_only':
+            self._check_parallel(_investigation(approved, spec))
         self._prepare_state()
         _save(self.root / 'config' / profile_digest, json.dumps(configuration).encode())
         run = self.store.submit(spec, actor=self.actor, request_id=request_id, profile_digest=profile_digest,
@@ -172,7 +222,7 @@ class ExecutionService:
         run = self._owned_run(run_id)
         if run.state in ('succeeded', 'failed', 'cancelled'):
             return run
-        entry, policy = self._policy(run.spec.repo_id)
+        entry, policy = self._policy(run.spec.repo_id, run.spec.mode)
         config = json.loads(_read(self.root / 'config' / run.profile_digest, 131072))
         checkout = repo_policy.registered_checkout(entry)
         if (digest(config) != run.profile_digest or policy != run.policy_rev or
@@ -180,9 +230,22 @@ class ExecutionService:
             raise ValueError('workflow configuration or repository policy changed')
         self._prepare_state()
         driver = LocalStages(self, run, config, checkout.top)
-        coordinator = Coordinator(self.store, self.root / 'coordinator.lock', driver.run_stage, driver.reconcile,
-                                  runtime_pin=config['profile']['pin'], scope=config['profile']['scope'])
+        lock = self.root / 'coordinator.lock'
+        if run.spec.mode == 'read_only':
+            plan = _investigation(config['profile'], run.spec)
+            if run.state != 'cancelling':
+                self._check_parallel(plan)
+            coordinator = InvestigationCoordinator(
+                self.store, lock, driver.research, driver.reconcile_research,
+                plan=plan, runtime_pin=config['profile']['pin'], replan=driver.follow_up)
+        else:
+            coordinator = Coordinator(self.store, lock, driver.run_stage, driver.reconcile,
+                                      runtime_pin=config['profile']['pin'], scope=config['profile']['scope'])
         return coordinator.run(run_id, resume=resume)
+
+    def _check_parallel(self, plan):
+        if plan.limits.max_live > 1 and not _managed_ingress_live(self.site):
+            raise ValueError('parallel investigation requires the managed gateway; use max_live=1')
 
     def serve(self):
         if not self.site_execution_enabled():
@@ -208,8 +271,10 @@ class LocalStages:
 
     def _base(self):
         # Archive the approved commit, never the mutable user worktree.
-        command = ['git', '-C', str(self.repo), 'archive', '--format=tar', self.run.spec.base_commit]
-        budget = agent_sandbox.WORK_BYTES
+        return self._git_output(('archive', '--format=tar', self.run.spec.base_commit), agent_sandbox.WORK_BYTES)
+
+    def _git_output(self, arguments, budget):
+        command = ['git', '-C', str(self.repo), *arguments]
         end = time.monotonic() + 30
         data = bytearray()
         env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
@@ -365,6 +430,126 @@ class LocalStages:
             time.sleep(0.2)
             receipt = self.service.runtime.inspect(key)
         return receipt
+
+    def _research_scope(self, attempt):
+        raw = self.service.store.investigation_plan(self.run.run_id, attempt.graph_rev)
+        return restore_plan(raw, self.run.spec).scope(attempt.task_id)
+
+    def _research_result(self, attempt, receipt):
+        if receipt is None or receipt.result is None:
+            return StageResult(None)
+        if receipt.exit_code != 0 or self._cancelling():
+            return self._record(attempt.start_key, StageResult(False))
+        try:
+            scope = self._research_scope(attempt)
+            response = self.service.backend.research_result(receipt)
+            if not isinstance(response, dict) or set(response) != {'evidence'}:
+                raise ValueError('expected an evidence-only result')
+            items = response['evidence']
+            if not isinstance(items, list) or len(items) > 16:
+                raise ValueError('invalid evidence result list')
+            verified = []
+            for item in items:
+                if (not isinstance(item, dict) or set(item) !=
+                        {'claim_id', 'path', 'line_from', 'line_to', 'artifact_sha256', 'result'}):
+                    raise ValueError('invalid evidence fields')
+                claim = Evidence(kind='source', repo_id=self.run.spec.repo_id, base_commit=self.run.spec.base_commit,
+                                 verifier=attempt.task_id, **item)
+                blob = b''
+
+                def read_blob(path):
+                    nonlocal blob
+                    oid = f'{self.run.spec.base_commit}:{path}'
+                    blob = self._git_output(('cat-file', 'blob', oid), 8 * 1024 * 1024)
+                    return blob
+
+                result = verify_evidence(claim, self.run.spec, scope, read_blob)
+                _save(self._artifact(claim.artifact_sha256), blob)
+                verified.append(result)
+            return self._record(attempt.start_key, StageResult(True, evidence=tuple(verified)))
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
+            return self._record(attempt.start_key, StageResult(False))
+
+    def research(self, task, attempt, deadline):
+        try:
+            scope = self._research_scope(attempt)
+            settings = self.profile
+            with tempfile.TemporaryDirectory(dir=self.service.root) as folder:
+                root = Path(folder)
+                work = root / 'workspace'
+                work.mkdir()
+                files = _archive(self._base(), work, scope=scope)
+                inventory = {path: info[0] for path, info in files.items()}
+                source_index = json.dumps(inventory, sort_keys=True)
+                if len(source_index.encode()) > 65536:
+                    raise ValueError('research source index exceeds its limit')
+                focus = self.goal
+                if task.id.startswith('followup-'):
+                    claims = [report['claim_id'] for _, report in self.service.store.investigation_messages(self.run.run_id)
+                              if report and task.id == 'followup-' + digest(report['claim_id'])[:20]]
+                    if claims:
+                        focus += f' Independently recheck the conflicting evidence for claim {claims[0]}.'
+                instruction = (f'Investigate this goal as task {task.id}: {focus}. '
+                               'Only inspect the mounted snapshot. Return a single JSON object with key '
+                               'evidence. Its array contains claim_id, path, line_from, line_to, '
+                               'artifact_sha256, and result (supports, refutes, or inconclusive). '
+                               'Use the exact file hash below and null for an unspecified line range. '
+                               'Do not assert a claim without evidence. Here are the allowed files and hashes: '
+                               + source_index)
+                limit = min(3590, int(deadline - time.time()))
+                if limit < 1:
+                    return self._record(attempt.start_key, StageResult(False))
+                key = attempt.start_key
+                request = adapters.RunRequest(key, {'alias': settings['alias'], 'model': settings['model'],
+                    'image': settings['image'], 'timeout_s': limit}, {'issue': instruction}, root, '')
+                credential = secrets.read_key(self.service.site / 'secrets/gateway.env')
+                spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
+                                  self.run.profile_digest,
+                                  PiPayload(request, agent_relay.Profile(1024), credential, read_only=True))
+                receipt = self._watch(key, self.service.runtime.start(spec, key), deadline)
+                return self._research_result(attempt, receipt)
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
+            return StageResult(None)
+
+    def reconcile_research(self, key):
+        path = self._file(key)
+        if path.is_file():
+            raw = json.loads(_read(path))
+            raw['evidence'] = tuple(VerifiedEvidence(Evidence(**item['evidence']), item['size'])
+                                    for item in raw.get('evidence', ()))
+            return StageResult(**raw)
+        revision = self.service.store.graph_revision(self.run.run_id)
+        plan = restore_plan(self.service.store.investigation_plan(self.run.run_id, revision), self.run.spec)
+        for task in plan.tasks:
+            pair = self.service.store.latest_attempt(self.run.run_id, revision, task.id)
+            if pair is not None and pair[0].start_key == key:
+                receipt = self._watch(key, self.service.runtime.inspect(key), self.run.deadline_at)
+                return self._research_result(pair[0], receipt)
+        return None
+
+    def follow_up(self, plan, revision, contradictions, messages):
+        if not contradictions or len(plan.tasks) >= plan.limits.max_tasks:
+            return None
+        # A follow-up receives only a file its source workers were all allowed to read.
+        claim = contradictions[0]
+        reports = [(envelope, report) for envelope, report in messages if report and report['claim_id'] == claim]
+        identifier = 'followup-' + digest(claim)[:20]
+        if any(task.id == identifier for task in plan.tasks):
+            return None
+        sources = tuple(dict.fromkeys(envelope['from_task'] for envelope, _ in reports))
+        path = next((report['path'] for _, report in reports if
+                     all(covered(report['path'], plan.scope(source)) for source in sources)), None)
+        if path is None:
+            return None
+        scopes = dict(plan.scopes)
+        scopes[identifier] = (path,)
+        task = TaskSpecV1(identifier, sources, 'researcher', (), ('evidence',), 'inspect', (),
+                          min(self.run.spec.deadline_s, 60))
+        try:
+            return validate_graph((*plan.tasks, task), self.run.spec, plan.limits, scopes,
+                                  parent_scope=self.profile['scope'])
+        except ValueError:
+            return None
 
     def _verify(self, key, work, candidate, deadline):
         remaining = deadline - time.time()
