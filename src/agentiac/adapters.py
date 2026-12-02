@@ -18,7 +18,7 @@ Two rules the tests hold:
   adapter reads a credential from the process environment.
 """
 import collections
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 from ipaddress import ip_address
 import hashlib
@@ -295,7 +295,7 @@ class BaseAdapter:
         return Invocation(argv=tuple(command + [image] + list(argv)), env={key_env: key},
                           timeout_s=timeout_s, allowed_paths=self.allowed_paths(), base_url=base_url, name=name)
 
-    def managed_invocation(self, request, layout, session, limits):
+    def managed_invocation(self, request, layout, session, limits, *, launch_id=None, resume=None):
         """Prepare the same adapter protocol for the managed relay and isolated container."""
         from agentiac import agent_sandbox
 
@@ -330,8 +330,30 @@ class BaseAdapter:
         legacy = self.invocation(RunRequest(session.session_id, spec, request.task, layout, session.token))
         credential_env = 'ANTHROPIC_API_KEY' if self.id == 'claude-code' else TASK_KEY
         name = 'agentiac-managed-' + session.session_id
+        if launch_id is not None:
+            if self.id != 'pi':
+                raise AdapterError('native lifecycle is only available for pi')
+            name = 'agentiac-native-' + launch_id
+            issue = request.task['issue']
+            prompt = self.PROMPT.format(issue=issue).encode()
+            if len(prompt) > 1024 * 1024:
+                raise AdapterError('native request exceeds the prompt budget')
+            prompt_path = layout / 'inputs/native-prompt'
+            prompt_path.write_bytes(prompt)
+            prompt_path.chmod(0o644)
+            argv = list(legacy.argv[:-1])
+            argv.remove('--no-session')
+            argv.extend(('--session', '/state/native.jsonl', '/input/native-prompt'))
+            legacy = replace(legacy, argv=tuple(argv))
+            if resume is not None:
+                resume_path = state / 'native.jsonl'
+                resume_path.write_bytes(resume)
+                resume_path.chmod(0o644)
+            output = layout / 'session.jsonl'
+            output.touch(mode=0o600, exist_ok=False)
+            output.chmod(0o622)  # The parent directory is private. Container UID needs write access.
         argv = agent_sandbox.container_command(legacy, self.id, name, layout, spec['image'],
-                                               spec['timeout_s'], limits, credential_env)
+                                               spec['timeout_s'], limits, credential_env, launch_id=launch_id)
         return Invocation(argv, {credential_env: session.token}, spec['timeout_s'], tuple(sorted(session.paths)),
                           spec['base_url'], name)
 

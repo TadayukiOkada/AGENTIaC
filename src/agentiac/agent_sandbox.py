@@ -1,6 +1,6 @@
 """Build and run opt-in, networkless managed adapter invocations."""
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 import json
 import os
@@ -60,7 +60,7 @@ def _bind(source, destination):
     return ['--mount', f'type=bind,src={path},dst={destination},readonly{recursive}']
 
 
-def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits, credential_env):
+def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits, credential_env, *, launch_id=None):
     """Use adapter arguments and a fixed Docker contract for all managed launches."""
     from agentiac.adapters import _agent_argv
 
@@ -94,10 +94,14 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
     private = [('--tmpfs', f'{path}:rw,{flags},nosuid,nodev,size={size},uid={UID},gid={UID},mode=0700')
                for path, size, flags in (('/work', '128m', 'exec'), ('/state', '32m', 'noexec'),
                                          ('/tmp', '128m', 'exec'))]
-    command = [*DOCKER, '--config', str(layout / 'docker'), 'run', '--rm', '--pull=never',
+    lifecycle = ['run', '--rm', '--log-driver=none']
+    if launch_id is not None:
+        lifecycle = ['create', '--label', 'io.agentiac.launch=' + launch_id, '--log-driver=local',
+                     '--log-opt=max-size=1m', '--log-opt=max-file=1', '--log-opt=compress=false']
+    command = [*DOCKER, '--config', str(layout / 'docker'), *lifecycle, '--pull=never',
                '--name', name, '--network=none', '--ipc=none', '--cgroupns=private', '--read-only',
                '--label', 'io.agent-infra.owner=agent-infra', '--label', 'io.agentiac.managed=true',
-               '--cap-drop=ALL', '--security-opt=no-new-privileges', '--log-driver=none', '--no-healthcheck',
+               '--cap-drop=ALL', '--security-opt=no-new-privileges', '--no-healthcheck',
                '--user', f'{UID}:{UID}', '--memory', f'{limits.memory_mib}m',
                '--memory-swap', f'{limits.memory_mib}m', '--cpus', str(limits.cpus),
                '--pids-limit', str(limits.pids)]
@@ -105,6 +109,11 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
     command += env + runtime
     command += _bind(layout / 'inputs', '/input')
     command += _bind(layout / 'relay.sock', SOCKET)
+    if launch_id is not None:
+        destination = (layout / 'session.jsonl').resolve(strict=True)
+        if any(character in str(destination) for character in (',', '\n', '\r')):
+            raise SandboxError('unsupported session output mount path')
+        command += ['--mount', f'type=bind,src={destination},dst=/session-output.jsonl']
     command += ['-w', '/work', '--entrypoint', '/usr/bin/python3', image,
                 '-I', '-B', '/input/bootstrap.py', str(timeout_s), executable, *_agent_argv(legacy.argv, image)]
     return tuple(command)
@@ -229,6 +238,14 @@ def _local_alias(graph, alias):
 
 
 def run_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Limits(), root=None):
+    with prepare_managed(adapter_id, request, enabled=enabled, profile=profile, gateway_key=gateway_key,
+                         limits=limits, root=root) as (invocation, layout, session):
+        return _bounded_run(invocation, layout, session, limits.output_bytes)
+
+
+@contextmanager
+def prepare_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Limits(), root=None,
+                    native_layout=None, launch_id=None, resume=None):
     """Run a managed adapter using a private snapshot and a one-session relay.
 
     The caller is the controller. It supplies an immutable local image ID, a staged
@@ -260,7 +277,9 @@ def run_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Li
     identifier = uuid.uuid4().hex
     session = agent_relay.Session(identifier, alias, adapter.allowed_paths(root), timeout + 5, profile,
                                   declared.gateway_url(root=root), gateway_key)
-    with tempfile.TemporaryDirectory(prefix='agentiac-managed-') as temporary:
+    manager = (tempfile.TemporaryDirectory(prefix='agentiac-managed-') if native_layout is None
+               else nullcontext(native_layout))
+    with manager as temporary:
         layout = Path(temporary)
         (layout / 'docker').mkdir(mode=0o700)
         (layout / 'inputs').mkdir(mode=0o755)
@@ -270,8 +289,12 @@ def run_managed(adapter_id, request, *, enabled, profile, gateway_key, limits=Li
         _verify_image(layout, image)
         _snapshot(Path(request.folder) / 'workspace', layout / 'inputs/work')
         with agent_relay.serve(layout / 'relay.sock', session):
-            invocation = adapter.managed_invocation(request, layout, session, limits)
-            return _bounded_run(invocation, layout, session, limits.output_bytes)
+            if launch_id is None:
+                invocation = adapter.managed_invocation(request, layout, session, limits)
+            else:
+                invocation = adapter.managed_invocation(request, layout, session, limits,
+                                                        launch_id=launch_id, resume=resume)
+            yield invocation, layout, session
 
 
 async def _copy_stream(reader, writer):
@@ -305,11 +328,26 @@ async def _inside(timeout, argv):
         source = Path('/input') / name
         if source.is_dir():
             shutil.copytree(source, destination, dirs_exist_ok=True)
+    native = argv[-1] == '/input/native-prompt' and Path('/input/native-prompt').is_file()
+    if native:
+        argv.pop()
+        import resource
+
+        # Keep the single writable host file within the private session budget.
+        resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))
+        prompt = Path('/input/native-prompt').open('rb')
     server = await asyncio.start_server(_bridge, '127.0.0.1', PORT, limit=65536)
     async with server:
-        process = await asyncio.create_subprocess_exec(*argv, stdin=subprocess.DEVNULL)
+        try:
+            process = await asyncio.create_subprocess_exec(*argv, stdin=prompt if native else subprocess.DEVNULL)
+        finally:
+            if native:
+                prompt.close()
         try:
             status = await asyncio.wait_for(process.wait(), timeout=timeout)
+            session = Path('/state/native.jsonl')
+            if native and status == 0 and session.is_file() and session.stat().st_size <= 8 * 1024 * 1024:
+                shutil.copyfile(session, '/session-output.jsonl')
             return status if status >= 0 else 128 - status
         except TimeoutError:
             process.kill()
