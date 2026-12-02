@@ -46,7 +46,7 @@ from agentiac import paths  # noqa: E402
 ROOT = paths.root()
 sys.path.insert(0, str(CODE / 'scripts'))
 from agentiac.errors import explain  # noqa: E402
-from agentiac import backend_names, claims, declared, identities, mutation, retire, upgrade  # noqa: E402
+from agentiac import backend_names, claims, declared, identities, mutation, recovery, retire, upgrade  # noqa: E402
 import route  # noqa: E402
 from agentiac.errors import command as cli_name  # noqa: E402
 
@@ -795,6 +795,16 @@ def weight_guard(name, host, backend):
 
 
 def claim(name, host, switch, idle_minutes, warm_now, backend=None, context=None, engine_options=None, by='claim', *, owner=None):
+    with recovery.managed_drain(ROOT) as epochs:
+        if epochs is not None:
+            if switch:
+                raise SystemExit('managed route changes require ops plan route')
+            if recovery.worker_epochs(ROOT) != epochs:
+                raise SystemExit('managed worker epochs changed during drain')
+        return _claim(name, host, switch, idle_minutes, warm_now, backend, context, engine_options, by, owner=owner)
+
+
+def _claim(name, host, switch, idle_minutes, warm_now, backend, context, engine_options, by, *, owner):
     if backend is not None and not serves_strata(host) and manifest_service(name, backend) is None and not serves_tensorfold(name, host, backend):
         raise SystemExit(undeclared_backend(name, host, backend))
     if serves_tensorfold(name, host, backend):
@@ -855,6 +865,13 @@ def release(name, host, *, owner=None):
     if owner is None:
         with mutation.hold_or_exit(ROOT, f'release {name}') as owned:
             return release(name, host, owner=owned)
+    with recovery.managed_drain(ROOT) as epochs:
+        if epochs is not None and recovery.worker_epochs(ROOT) != epochs:
+            raise SystemExit('managed worker epochs changed during drain')
+        return _release_owned(name, host, owner)
+
+
+def _release_owned(name, host, owner):
     mutation.require(ROOT, owner)
     if route.current() in targets_on(name):
         default = json.loads(route.ROUTES.read_text())['default']

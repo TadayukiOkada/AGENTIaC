@@ -222,3 +222,87 @@ class NestedRouteOwnershipTests(Checkout):
         result = json.loads((self.root / route.mutation.JOURNAL).read_text().splitlines()[-1])
         self.assertEqual(result['outcome'], 'uncertain')
         self.assertTrue((self.root / route.mutation.INTENT).exists())
+
+
+class ManagedRouteTests(Checkout):
+    def setUp(self):
+        import contextlib
+        from agentiac import recovery
+        from agentiac.operations.plan_store import PlanStore
+
+        super().setUp()
+        routes = json.loads(route.ROUTES.read_text())
+        routes['targets']['b']['node'] = 'worker'
+        route.ROUTES.write_text(json.dumps(routes))
+        self.epochs = {'worker': 'epoch'}
+
+        def rendered(target):
+            return {'route.json': json.dumps({'target': target}), 'config.yaml': target,
+                    'routes.json': json.dumps({'local-coder': ['http://127.0.0.1:1', 'a', {'backend_id': target}]}),
+                    'nodes.json': '{}'}
+
+        for context in (mock.patch.object(route, 'rendered', side_effect=rendered),
+                        mock.patch.object(recovery, 'managed_drain', side_effect=lambda root: contextlib.nullcontext(self.epochs)),
+                        mock.patch.object(recovery, 'worker_epochs', return_value=self.epochs),
+                        mock.patch.object(route, 'gateway_models', return_value=['local-coder']),
+                        mock.patch.object(route, 'thin_target', return_value=None)):
+            context.start()
+            self.addCleanup(context.stop)
+        route.write('a')
+        route.record('gateway')
+        self.store = PlanStore(self.root, clock=lambda: 100)
+        self.plan = route.prepare_managed('b')
+        self.store.prepare_route(self.plan)
+
+    def approve(self):
+        self.store.approve(self.plan.digest, actor='test', expires_at=130)
+
+    def apply(self):
+        return self.store.apply(self.plan.digest, route_executor=route.apply_managed)
+
+    def test_route_phases_and_idempotency(self):
+        with mock.patch.object(route, 'restart') as restart:
+            with self.assertRaisesRegex(ValueError, 'explicit approval'):
+                self.apply()
+            restart.assert_not_called()
+            self.approve()
+            first = self.apply()
+            self.assertEqual(self.apply(), first)
+            restart.assert_called_once()
+        self.assertEqual(first['state'], 'verified')
+        self.assertEqual({step['phase']: step['state'] for step in first['steps']},
+                         {'drain': 'verified', 'switch': 'verified', 'verify': 'verified', 'compensate': 'pending'})
+        self.assertEqual(route.current(), 'b')
+
+    def test_failed_restart_compensates_and_keeps_original_receipt(self):
+        self.approve()
+        with mock.patch.object(route, 'restart', side_effect=[RuntimeError('unhealthy'), None]) as restart:
+            outcome = self.apply()
+            self.assertEqual(outcome['state'], 'compensated')
+            self.assertEqual(self.apply(), outcome)
+            self.assertEqual(restart.call_count, 2)
+        self.assertEqual(route.current(), 'a')
+        self.assertFalse((self.root / route.mutation.INTENT).exists())
+
+    def test_foreign_artifact_prevents_rollback_and_retains_intent(self):
+        self.approve()
+
+        def fail():
+            (route.OUT / 'config.yaml').write_text('foreign')
+            raise RuntimeError('unhealthy')
+
+        with mock.patch.object(route, 'restart', side_effect=fail) as restart:
+            outcome = self.apply()
+            restart.assert_called_once()
+        self.assertEqual(outcome['state'], 'needs-attention')
+        self.assertEqual((route.OUT / 'config.yaml').read_text(), 'foreign')
+        self.assertTrue((self.root / route.mutation.INTENT).exists())
+
+    def test_changed_epoch_prevents_switch(self):
+        from agentiac import recovery
+        self.approve()
+        with mock.patch.object(recovery, 'worker_epochs', return_value={'worker': 'replacement'}), \
+                mock.patch.object(route, 'restart') as restart:
+            self.assertEqual(self.apply()['state'], 'stale')
+            restart.assert_not_called()
+        self.assertEqual(route.current(), 'a')

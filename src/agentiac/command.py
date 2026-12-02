@@ -370,21 +370,34 @@ def run_operation_plan(args):
     from sqlite3 import Error as DatabaseError
 
     if args.action == 'apply' and os.environ.get('AGENTIAC_OPERATION_PLAN') != '1':
-        raise SystemExit('fixture apply is disabled; set AGENTIAC_OPERATION_PLAN=1')
+        raise SystemExit('operation apply is disabled; set AGENTIAC_OPERATION_PLAN=1')
     store = PlanStore(mutation.state_root(ROOT))
     try:
         if args.action == 'plan' and args.plan_action == 'snapshot':
             result = {'schema_version': SCHEMA, 'snapshot': str(store.snapshot())}
+        elif args.action == 'plan' and args.plan_action == 'route':
+            route = operation_route()
+            result = store.prepare_route(route.prepare_managed(args.target))
         elif args.action == 'plan':
             result = store.prepare(args.marker)
         elif args.action == 'approve':
             result = store.approve(args.digest, actor=mutation.actor(), expires_at=args.expires_at)
         else:
-            result = store.apply(args.digest)
+            result = store.apply(args.digest, route_executor=apply_route_operation)
     except (ValueError, OSError, DatabaseError) as error:
         raise SystemExit(str(error)) from None
     print(json.dumps(result, sort_keys=True, indent=2))
-    return 1 if result.get('state') in ('retryable', 'needs-attention', 'stale') else 0
+    return 1 if result.get('state') in ('retryable', 'needs-attention', 'stale', 'compensated') else 0
+
+
+def operation_route():
+    sys.path.insert(0, str(CODE / 'scripts'))
+    import route
+    return route
+
+
+def apply_route_operation(plan, phase, unexpired):
+    return operation_route().apply_managed(plan, phase, unexpired)
 
 
 def run_deploy(args):
@@ -392,7 +405,13 @@ def run_deploy(args):
     plan = ops(args)
     operation = 'ops deploy' if args.only is None else f'ops deploy {args.only}'
     try:
-        return mutation.supervise(ROOT, operation, plan, command_environment())
+        from agentiac.recovery import managed_drain, worker_epochs
+        with managed_drain(ROOT) as epochs:
+            if epochs is not None and worker_epochs(ROOT) != epochs:
+                raise SystemExit('managed worker epochs changed during drain')
+            return mutation.supervise(ROOT, operation, plan, command_environment())
+    except TimeoutError as error:
+        raise SystemExit(str(error)) from None
     except mutation.Unresolved as error:
         raise SystemExit(str(error)) from None
     except mutation.Busy as error:
@@ -1224,6 +1243,8 @@ def build_parser(former=True):
     operation = q.add_subparsers(dest='plan_action', required=True)
     q = operation.add_parser('filesystem-fixture', help='plan the creation of local fixture markers')
     q.add_argument('marker', nargs='+', metavar='MARKER')
+    q = operation.add_parser('route', help='prepare a managed route switch and record its baseline')
+    q.add_argument('target')
     operation.add_parser('snapshot', help='create a consistent local SQLite backup of the plan ledger')
     q = o.add_parser('approve', help='approve an exact fixture plan digest')
     q.add_argument('digest')

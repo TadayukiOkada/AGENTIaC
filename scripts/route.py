@@ -166,11 +166,11 @@ def rendered(target):
             'nodes.json': json.dumps(node_tables(base, inventory_hosts()), indent=2, sort_keys=True) + '\n'}
 
 
-def signature(kind):
+def signature(kind, *, target=None):
     """Identity of what KIND (gateway or chatgpt) would load now; holds no secret."""
     digest = hashlib.sha256()
     if kind == 'gateway':
-        files = rendered(current())
+        files = rendered(current() if target is None else target)
         digest.update((files['config.yaml'] + files['routes.json'] + files['nodes.json']).encode())
         for path in _SERVING_DECLARATIONS:
             declaration = ROOT / path
@@ -277,9 +277,110 @@ def switch_to(target):
                               'from': previous, 'to': target}) + '\n')
 
 
+def render_digest(files):
+    from agentiac.operations.plan import canonical
+    return hashlib.sha256(canonical(files).encode()).hexdigest()
+
+
+def on_disk_render(names):
+    return {name: (OUT / name).read_text() for name in names}
+
+
+def prepare_managed(target):
+    from agentiac.operations.plan import RoutePlan
+
+    routes = json.loads(ROUTES.read_text())
+    target = route_aliases.resolve_target(routes, target)
+    previous = current()
+    if previous == target:
+        raise ValueError('route already points at the requested target')
+    old = rendered(previous)
+    if old != on_disk_render(old) or pending('gateway'):
+        raise ValueError('running gateway does not match the rendered baseline')
+    return RoutePlan(previous, target, render_digest(old), render_digest(rendered(target)),
+                     signature('gateway'), routes['targets'][target]['node'])
+
+
+def apply_managed(plan, phase, unexpired):
+    from agentiac import recovery
+
+    def verify(target, epochs):
+        alias = json.loads(ROUTES.read_text())['alias']
+        expected = json.loads(rendered(target)['routes.json'])[alias]
+        return (current() == target and alias in gateway_models()
+                and len(expected) == 3 and recovery.worker_epochs(ROOT, expected=expected) == epochs)
+
+    stage = 'drain'
+    try:
+        phase('drain', 'intent')
+        with mutation.hold(ROOT, f'route plan {plan.digest}') as owner, recovery.managed_drain(ROOT) as epochs:
+            if epochs is None:
+                return 'stale', 'managed gateway is not enabled'
+            live = prepare_managed(plan.target)
+            if live != plan or not verify(plan.previous, epochs):
+                return 'stale', 'route baseline, health or worker epochs changed'
+            if not unexpired():
+                return 'retryable', 'approval expired before switching'
+            alias = json.loads(ROUTES.read_text())['alias']
+            destination = json.loads(rendered(plan.target)['routes.json'])[alias]
+            if len(destination) != 3 or recovery.worker_epochs(ROOT, expected=destination) != epochs:
+                return 'stale', 'target worker identity could not be verified'
+            block = thin_target(plan.target)
+            if block:
+                return 'stale', str(block)
+            phase('drain', 'verified')
+            phase('switch', 'intent')
+            stage = 'switch'
+            owner.begin()
+            try:
+                write(plan.target)
+                recovery.prepare_gateway_handoff(ROOT, owner, epochs)
+                restart()
+                phase('switch', 'verified')
+                phase('verify', 'intent')
+                if (not verify(plan.target, epochs)
+                        or render_digest(on_disk_render(rendered(plan.target))) != plan.new_render):
+                    raise ValueError('new route, health or worker epoch could not be verified')
+                record('gateway')
+                phase('verify', 'verified')
+                owner.settled()
+                return 'verified', None
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failed:
+                owner.failed()
+                # A changed signature or unfamiliar artifact may belong to another owner.
+                mutation.require(ROOT, owner)
+                phase('compensate', 'intent')
+                try:
+                    if (deployed_path('gateway').read_text().strip() != plan.deployed
+                            or render_digest(on_disk_render(rendered(plan.target))) != plan.new_render
+                            or render_digest(rendered(plan.previous)) != plan.old_render
+                            or signature('gateway', target=plan.previous) != plan.deployed
+                            or recovery.worker_epochs(ROOT) != epochs):
+                        return 'needs-attention', 'rollback ownership or artifacts could not be verified'
+                    write(plan.previous)
+                    recovery.prepare_gateway_handoff(ROOT, owner, epochs)
+                    restart()
+                    if not verify(plan.previous, epochs):
+                        raise ValueError('restored gateway did not verify')
+                    record('gateway')
+                    phase('compensate', 'verified')
+                    owner.settled()
+                    return 'compensated', type(failed).__name__
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    return 'needs-attention', 'rollback could not be verified'
+            finally:
+                (OUT / 'admission-handoff.json').unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, mutation.Busy) as failed:
+        return ('retryable' if stage == 'drain' else 'needs-attention'), type(failed).__name__
+
+
 def set_owned(target, owner):
     """Apply a route through the capability of the enclosing serving mutation."""
+    from agentiac.recovery import managed_enabled
+
     mutation.require(ROOT, owner)
+    if managed_enabled(ROOT):
+        raise SystemExit('managed route changes require ops plan route')
     target = route_aliases.resolve_target(json.loads(ROUTES.read_text()), target)
     block = thin_target(target)
     if block:

@@ -129,3 +129,47 @@ class FixtureExecutor:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+
+
+ROUTE_PHASES = ('drain', 'switch', 'verify', 'compensate')
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    previous: str
+    target: str
+    old_render: str
+    new_render: str
+    deployed: str
+    endpoint: str
+
+    def __post_init__(self):
+        if (any(not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', value)
+                for value in (self.previous, self.target, self.endpoint))
+                or any(not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{64}', value)
+                       for value in (self.old_render, self.new_render, self.deployed))):
+            raise ValueError('invalid route plan precondition')
+
+    @property
+    def steps(self):
+        return ROUTE_PHASES
+
+    def document(self):
+        return {'schema_version': SCHEMA, 'scope': 'route', 'previous': self.previous,
+                'target': self.target, 'old_render': self.old_render, 'new_render': self.new_render,
+                'deployed': self.deployed, 'endpoint': self.endpoint}
+
+    @property
+    def digest(self):
+        return hashlib.sha256(canonical(self.document()).encode('ascii')).hexdigest()
+
+    @classmethod
+    def parse(cls, doc):
+        try:
+            plan = cls(*(doc[field] for field in ('previous', 'target', 'old_render', 'new_render',
+                                                 'deployed', 'endpoint')))
+            if canonical(doc) == canonical(plan.document()):
+                return plan
+        except (KeyError, TypeError, ValueError):
+            pass
+        raise ValueError('invalid route operation plan')
