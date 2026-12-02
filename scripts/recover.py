@@ -174,11 +174,11 @@ def decide(hosts, root, at=None):
     return out
 
 
-def act(hosts):
+def act(hosts, owner=None):
     """`agentiac reclaim` itself — borrow.reclaim reads the route and claims that host with its own backend."""
     started = time.monotonic()
     try:
-        borrow.reclaim(hosts)
+        borrow.reclaim(hosts, owner=owner)
     except (SystemExit, OSError, ValueError, subprocess.SubprocessError) as error:
         return False, str(error).strip()[:400] or type(error).__name__, time.monotonic() - started
     return True, '', time.monotonic() - started
@@ -207,8 +207,10 @@ def run(root, check_only=False, at=None):
         return recovery.save(root, record), 0
 
     try:
-        with mutation.hold(root, 'recover reclaim'):
-            ok, detail, seconds = act(hosts)
+        with mutation.hold(root, 'recover reclaim') as owner:
+            ok, detail, seconds = act(hosts, owner)
+            if not ok:
+                owner.failed()
     except mutation.Busy as busy:
         record['decision'] = 'stand_down'
         record['gate'], record['reason'] = 'lock', str(busy)
@@ -264,6 +266,8 @@ def main(argv=None):
     parser.add_argument('--check', action='store_true', help='run: report the decision, act nothing and write nothing')
     parser.add_argument('--json', action='store_true', help='one JSON document instead of the lines')
     args = parser.parse_args(argv)
+    if args.action == 'run' and not args.check:
+        mutation.discard_test_environment()
 
     if args.action == 'status':
         record = recovery.load(ROOT)

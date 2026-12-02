@@ -349,16 +349,37 @@ def missing_program(program):
                    f'install {program}, then run this command again')
 
 
-def run(argv, extra_env=None):
-    """Replace this process (terminal, signals and exit status go straight to the command)."""
-    os.chdir(ROOT)
-    env = dict(os.environ, ANSIBLE_CONFIG=str(CODE / 'infra/ansible.cfg'))
-    env.update(extra_env or {})
+def command_environment():
+    env = mutation.clean_environment(os.environ)
+    env['ANSIBLE_CONFIG'] = str(CODE / 'infra/ansible.cfg')
     env['PYTHONPATH'] = os.pathsep.join(filter(None, [str(CODE / 'src'), env.get('PYTHONPATH')]))
+    return env
+
+
+def run(argv):
+    """Replace this process for ordinary pass-through commands."""
+    os.chdir(ROOT)
     try:
-        os.execvpe(argv[0], argv, env)
+        os.execvpe(argv[0], argv, command_environment())
     except FileNotFoundError:
         raise SystemExit(missing_program(argv[0]))
+
+
+def run_deploy(args):
+    """Keep a monitoring process alive throughout a mutating deploy."""
+    plan = ops(args)
+    operation = 'ops deploy' if args.only is None else f'ops deploy {args.only}'
+    try:
+        return mutation.supervise(ROOT, operation, plan, command_environment())
+    except mutation.Unresolved as error:
+        raise SystemExit(str(error)) from None
+    except mutation.Busy as error:
+        raise SystemExit(explain(str(error), ['another agentiac command is changing the system'],
+                                 'cat artifacts/locks/mutation.lock', 'wait for it to finish, then deploy again')) from None
+    except FileNotFoundError as error:
+        if error.args == (plan[0],):
+            raise SystemExit(missing_program(plan[0])) from None
+        raise
 
 
 # Native commands
@@ -1177,6 +1198,10 @@ def build_parser(former=True):
     q.add_argument('--check', action='store_true', help='show what would change; change nothing')
     q.add_argument('--only', choices=('tunnels', 'gateway', 'chatgpt', 'watch'), help='deploy one part')
     q.add_argument('--allow-dirty', action='store_true', help='deploy with uncommitted changes in this checkout')
+    q = o.add_parser('reconcile-mutation', help='clear an unresolved serving intent after checking local and remote work')
+    q.add_argument('intent_id', help='intent ID reported by the blocked operation')
+    q.add_argument('--confirmed', action='store_true', required=True,
+                   help='confirm affected services and remote work have been reconciled')
     q = o.add_parser('prepare', help="prepare a pinned backend: Spark's TensorFold, a Strata --backend ID, or a "
                                      "--backend ID whose manifest declares its container `build`")
     q.add_argument('host', choices=hosts)
@@ -1436,18 +1461,16 @@ def main(argv=None):
         return args.func(args)
     if args.command in NATIVE:
         return NATIVE[args.command](args)
-    extra = None
     if args.command == 'ops' and args.action == 'deploy' and not args.check:
-        # ansible replaces this process, so the lock is handed to it and lasts for the whole deploy (F05, D2.1)
+        return run_deploy(args)
+    if args.command == 'ops' and args.action == 'reconcile-mutation':
         try:
-            extra = mutation.hold_for_exec(ROOT, 'ops deploy')
-        except mutation.Busy as busy:
-            raise SystemExit(explain(str(busy), ['another agentiac command is changing the system'],
-                                     'cat artifacts/locks/mutation.lock', 'wait for it to finish, then deploy again'))
-    if extra:
-        run(PASS_THROUGH[args.command](args), extra)
-    else:
-        run(PASS_THROUGH[args.command](args))
+            mutation.reconcile(ROOT, args.intent_id)
+        except (mutation.Busy, ValueError) as error:
+            raise SystemExit(str(error)) from None
+        print(f'Reconciled serving intent {args.intent_id}')
+        return 0
+    run(PASS_THROUGH[args.command](args))
 
 
 if __name__ == '__main__':
