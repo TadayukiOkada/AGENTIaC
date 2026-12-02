@@ -295,6 +295,46 @@ class BaseAdapter:
         return Invocation(argv=tuple(command + [image] + list(argv)), env={key_env: key},
                           timeout_s=timeout_s, allowed_paths=self.allowed_paths(), base_url=base_url, name=name)
 
+    def managed_invocation(self, request, layout, session, limits):
+        """Prepare the same adapter protocol for the managed relay and isolated container."""
+        from agentiac import agent_sandbox
+
+        alias = request.spec['alias']
+        model = request.spec.get('model')
+        if not isinstance(model, dict) or model.get('id') != alias:
+            raise AdapterError('managed invocation requires the selected model declaration')
+        window = model.get('contextWindow')
+        if type(window) is not int or window <= 0:
+            raise AdapterError('managed invocation requires a declared context window')
+        declared_max = model.get('maxTokens', session.profile.max_output_tokens)
+        if type(declared_max) is not int or not 0 < declared_max <= window:
+            raise AdapterError('managed adapter requires bounded model output')
+        selected = {**model, 'maxTokens': min(declared_max, session.profile.max_output_tokens),
+                    'name': model.get('name', alias)}
+        base = agent_sandbox.BASE_URL
+        spec = {'alias': alias, 'model': selected, 'image': request.spec['image'],
+                'timeout_s': request.spec['timeout_s'], 'base_url': base,
+                'thinking': request.spec.get('thinking', 'off')}
+        if self.id == 'pi':
+            spec['provider'] = {'baseUrl': base + '/v1', 'api': 'openai-completions',
+                                'apiKey': '${LITELLM_TASK_KEY}'}
+        elif self.id == 'codex':
+            spec['base_url'] = base + '/v1'
+        state = layout / 'inputs/state'
+        self.prepare(spec, state)
+        if state.is_dir():
+            state.chmod(0o755)
+            for config in state.iterdir():
+                config.chmod(0o644)
+
+        legacy = self.invocation(RunRequest(session.session_id, spec, request.task, layout, session.token))
+        credential_env = 'ANTHROPIC_API_KEY' if self.id == 'claude-code' else TASK_KEY
+        name = 'agentiac-managed-' + session.session_id
+        argv = agent_sandbox.container_command(legacy, self.id, name, layout, spec['image'],
+                                               spec['timeout_s'], limits, credential_env)
+        return Invocation(argv, {credential_env: session.token}, spec['timeout_s'], tuple(sorted(session.paths)),
+                          spec['base_url'], name)
+
     # ---- capability probe (T12.4) ------------------------------------------------------------
     def probe_invocation(self, feature, request):
         """A minimal run that would demonstrate one feature, or None when this Agent cannot be probed."""

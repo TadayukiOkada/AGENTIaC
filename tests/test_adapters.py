@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -518,6 +519,40 @@ class GatewayOnlyTests(unittest.TestCase):
         for url in ('http://127.0.0.1.evil.test', 'http://[::2]', 'http://10.1.2.3', 'not a url'):
             self.assertFalse(adapters.loopback(url), url)
         self.assertTrue(adapters.loopback('http://127.0.0.1:14000'))
+
+
+class ManagedInvocationTests(unittest.TestCase):
+    def test_pi_reuses_adapter_arguments_with_a_private_relay_config(self):
+        from agentiac import agent_relay, agent_sandbox
+
+        with tempfile.TemporaryDirectory() as directory:
+            layout = Path(directory)
+            for name in ('docker', 'inputs', 'pi'):
+                (layout / name).mkdir()
+            for name in ('node', 'relay.sock'):
+                (layout / name).touch()
+            request = adapters.RunRequest(CASE, {
+                'image': IMAGE, 'alias': 'fixture', 'timeout_s': 10,
+                'model': {'id': 'fixture', 'name': 'fixture', 'contextWindow': 32768, 'maxTokens': 100},
+                'provider': {'baseUrl': 'https://ignored.example.invalid', 'apiKey': 'host-key'},
+                'base_url': 'https://ignored.example.invalid',
+            }, TASK, layout, 'original-key')
+            session = SimpleNamespace(session_id='fixture-session', paths={'/v1/chat/completions'},
+                                      token='fixture-token', profile=agent_relay.Profile(20))
+            pi = adapters.adapter('pi')
+            with patch.object(adapters, 'node_binary', return_value=layout / 'node'), \
+                    patch.object(adapters, 'PI_TREE', layout / 'pi'):
+                invocation = pi.managed_invocation(request, layout, session, agent_sandbox.Limits())
+            self.assertIn('--network=none', invocation.argv)
+            self.assertNotIn('--network=host', invocation.argv)
+            self.assertEqual(invocation.env, {'LITELLM_TASK_KEY': 'fixture-token'})
+            state = json.loads((layout / 'inputs/state/models.json').read_text())
+            provider = state['providers']['local-infra']
+            self.assertEqual(provider['baseUrl'], agent_sandbox.BASE_URL + '/v1')
+            self.assertEqual(provider['apiKey'], '${LITELLM_TASK_KEY}')
+            self.assertEqual(provider['models'][0]['maxTokens'], 20)
+            self.assertNotIn('original-key', str(invocation.argv) + str(state))
+
 
 
 class AllowedPathTests(unittest.TestCase):
