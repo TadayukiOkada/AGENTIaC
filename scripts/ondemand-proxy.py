@@ -25,6 +25,12 @@ the head is forwarded with `Connection: close`, so the backend closes after its 
 request on the same connection is never forwarded uninspected. Bodies are forwarded as bytes
 and never logged. Standard
 library only (worker python3 >= 3.10).
+
+Managed mode requires a deploy epoch and a distinct key file. The worker
+publishes a process admission epoch through authenticated status. Request
+tickets sign the epoch, ID, expiry, path and SHA-256 of the exact body.
+The v1 worker proves completion only for a fully framed JSON response.
+Streaming and ambiguous endings retain capacity until a verified stop.
 """
 import argparse
 import asyncio
@@ -32,6 +38,8 @@ import hashlib
 import hmac
 import json
 import math
+import re
+import secrets
 from pathlib import Path
 import time
 import urllib.request
@@ -44,7 +52,100 @@ except ModuleNotFoundError:
 DEFAULT_ACTIVE_TIMEOUT_S = 3600
 LIMIT = 2**20
 METADATA = {'/v1/models', '/models', '/props', '/slots', '/metrics'}
-REASONS = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found', 503: 'Service Unavailable'}
+REASONS = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found',
+           409: 'Conflict', 429: 'Too Many Requests', 502: 'Bad Gateway', 503: 'Service Unavailable'}
+MANAGED_PATHS = {b'/v1/chat/completions', b'/v1/completions', b'/v1/messages', b'/v1/responses'}
+MANAGED_ID = re.compile(rb'[A-Za-z0-9_-]{1,128}')
+HEX256 = re.compile(rb'[a-f0-9]{64}')
+MAX_TICKET_TTL_S = 300
+MAX_RECEIPTS = 4096
+
+
+def field_map(lines):
+    fields = {}
+    for line in lines:
+        key, sep, value = line.partition(b':')
+        key = key.lower()
+        if not sep or not re.fullmatch(rb'[a-z0-9!#$%&*+.^_`|~-]+', key) or key in fields:
+            raise ValueError('invalid or duplicate HTTP header')
+        if any(byte < 32 and byte != 9 or byte == 127 for byte in value):
+            raise ValueError('invalid HTTP header value')
+        fields[key] = value.strip()
+    return fields
+
+
+def managed_signature(key, deploy, epoch, request_id, expires, path, digest):
+    payload = b'\n'.join((b'agentiac-front-v1', deploy, epoch, request_id, expires, b'POST', path, digest))
+    return hmac.new(key, payload, hashlib.sha256).hexdigest().encode()
+
+
+class ManagedRequests:
+    def __init__(self, config, backend_key):
+        epoch = config.get('managed_epoch')
+        cap = config.get('max_inflight', 1)
+        if (not isinstance(epoch, str) or not epoch.isascii() or not MANAGED_ID.fullmatch(epoch.encode())
+                or type(cap) is not int or not 1 <= cap <= 32):
+            raise ValueError('managed front requires a valid deploy epoch and max_inflight in 1–32')
+        key = Path(config['managed_key_file']).read_text().strip()
+        if not re.fullmatch(r'[!-~]{32,256}', key) or key == backend_key:
+            raise ValueError('managed front requires a distinct key of at least 32 characters')
+        self.key, self.deploy, self.cap = key.encode(), epoch.encode(), cap
+        self.records = {}
+        self.closed = True
+        self.rotate()
+
+    def rotate(self):
+        self.epoch = secrets.token_hex(24).encode()
+        for record in self.records.values():
+            if record['state'] == 'uncertain':
+                record['state'] = 'stopped'
+
+    def prune(self, now):
+        for request_id, record in list(self.records.items()):
+            if record['state'] in ('complete', 'not-forwarded', 'stopped') and record['expires_at'] <= now:
+                del self.records[request_id]
+
+    def status(self, request_id=None):
+        self.prune(time.time())
+        counts = {state: sum(record['state'] == state for record in self.records.values())
+                  for state in ('active', 'uncertain', 'complete', 'not-forwarded', 'stopped')}
+        return {'deploy_epoch': self.deploy.decode(), 'admission_epoch': self.epoch.decode(),
+                'closed': self.closed, 'max_inflight': self.cap, 'requests': counts,
+                'receipt': self.records.get(request_id)}
+
+    def signed(self, fields, path):
+        deploy, epoch, request_id, expires, digest, signature = (
+            fields.get(b'x-agentiac-' + name, b'')
+            for name in (b'deploy-epoch', b'admission-epoch', b'request-id', b'expires', b'body-sha256', b'signature'))
+        if (deploy != self.deploy or epoch != self.epoch or not MANAGED_ID.fullmatch(request_id)
+                or not re.fullmatch(rb'[0-9]{1,12}', expires) or not HEX256.fullmatch(digest)
+                or not HEX256.fullmatch(signature)):
+            return None
+        expiry = int(expires)
+        now = time.time()
+        if not now < expiry <= now + MAX_TICKET_TTL_S:
+            return None
+        want = managed_signature(self.key, deploy, epoch, request_id, expires, path, digest)
+        if hmac.compare_digest(want, signature):
+            return request_id, expiry, epoch, digest
+        return None
+
+    def reserve(self, request_id, expires, epoch):
+        now = time.time()
+        self.prune(now)
+        if epoch != self.epoch or now >= expires:
+            return 401
+        if self.closed:
+            return 503
+        if request_id in self.records:
+            return 409
+        if (sum(r['state'] in ('active', 'uncertain') for r in self.records.values()) >= self.cap
+                or len(self.records) >= MAX_RECEIPTS):
+            return 429
+        self.records[request_id] = {'request_id': request_id.decode(), 'admission_epoch': epoch.decode(),
+                                    'state': 'active', 'expires_at': expires}
+        return None
+
 
 
 def log(event, **fields):
@@ -89,6 +190,7 @@ class OnDemand:
             raise ValueError('active_timeout_s must be a finite positive number')
         self.active_requests = {}
         self.lock = None
+        self.managed = ManagedRequests(config, self.key) if 'managed_epoch' in config else None
 
     # Backend control; tests replace these three.
     async def command(self, argv, timeout):
@@ -162,6 +264,8 @@ class OnDemand:
         if self.state == 'ready':
             return
         async with self.lock:
+            if self.managed and self.managed.closed:
+                raise LoadError('managed endpoint closed')
             if self.state == 'ready':
                 return
             if self.failed_at is not None and time.monotonic() - self.failed_at < self.config.get('retry_after_failure_s', 60):
@@ -189,7 +293,9 @@ class OnDemand:
         except LoadError as error:
             self.state, self.last_error, self.failed_at = 'unloaded', str(error), time.monotonic()
             log('load_failed', error=str(error), seconds=round(time.monotonic() - started, 1))
-            await self.command(self.config['stop'], 180)  # leave nothing half-started
+            stopped, _ = await self.command(self.config['stop'], 180)  # leave nothing half-started
+            if self.managed and (stopped or await self.unit_state() != 'inactive'):
+                self.managed.closed = True
             raise
         self.state, self.last_error, self.failed_at = 'ready', None, None
         self.loads += 1
@@ -200,20 +306,33 @@ class OnDemand:
         now = time.monotonic()
         return (self.state == 'ready' and self.config['idle_s'] > 0
                 and now - self.last_activity >= self.config['idle_s']
-                and not any(now < deadline for deadline in self.active_requests.values()))
+                and not any(now < deadline for deadline in self.active_requests.values())
+                and not (self.managed and any(r['state'] in ('active', 'uncertain')
+                                            for r in self.managed.records.values())))
 
     async def unload(self, reason):
         async with self.lock:
             if reason == 'idle' and not self.idle():
                 return
+            if self.managed:
+                if any(r['state'] == 'active' for r in self.managed.records.values()):
+                    return False
+                self.managed.closed = True
             self.state = 'unloading'
             self.active_requests.clear()
             for writer in list(self.connections):
                 writer.close()
             code, _ = await self.command(self.config['stop'], 180)
+            if self.managed:
+                if code or await self.unit_state() != 'inactive':
+                    self.state = 'unloaded'
+                    return False
+                self.managed.rotate()
+                self.managed.closed = False
             self.state = 'unloaded'
             self.unloads += 1
             log('unloaded', reason=reason, stop_returncode=code)
+            return True
 
     async def monitor(self):
         while True:
@@ -222,6 +341,8 @@ class OnDemand:
                 continue
             if await self.unit_state() not in ('active', 'reloading'):
                 self.state = 'unloaded'
+                if self.managed:
+                    self.managed.closed = True
                 log('backend_gone')
             elif self.idle():
                 await self.unload('idle')
@@ -257,11 +378,21 @@ class OnDemand:
             return
         path = target.split('?', 1)[0]
         if path.startswith('/ondemand/'):
+            if self.managed and method == 'GET' and path == '/ondemand/status':
+                auth = self.header(head, b'authorization') or b''
+                if hmac.compare_digest(auth, b'Bearer ' + self.managed.key):
+                    lookup = target.partition('?')[2]
+                    request_id = lookup.removeprefix('request_id=').encode('latin-1')
+                    if lookup and (not lookup.startswith('request_id=') or not MANAGED_ID.fullmatch(request_id)):
+                        return await self.reply(writer, 400, {'error': 'invalid request ID'})
+                    return await self.reply(writer, 200, {**self.status(), 'managed': self.managed.status(request_id)})
             if not self.authorized(head):
                 return await self.reply(writer, 401, {'error': 'unauthorized'})
             if (method, path) == ('GET', '/ondemand/status'):
                 return await self.reply(writer, 200, self.status())
             if (method, path) == ('POST', '/ondemand/warm'):
+                if self.managed:
+                    return await self.reply(writer, 409, {'error': 'managed loads require a signed request'})
                 self.touch()
                 try:
                     await self.ensure_ready()
@@ -269,11 +400,17 @@ class OnDemand:
                     return await self.reply(writer, 503, self.status())
                 return await self.reply(writer, 200, self.status())
             if (method, path) == ('POST', '/ondemand/unload'):
-                await self.unload('request')
-                return await self.reply(writer, 200, self.status())
+                stopped = await self.unload('request')
+                return await self.reply(writer, 200 if stopped else 409, self.status())
             return await self.reply(writer, 404, {'error': 'unknown on-demand endpoint'})
         active = not (path == '/health' or method == 'GET' and path in METADATA
                       and self.header(head, b'x-ondemand-load') != b'1')
+        if self.managed:
+            if active:
+                return await self.handle_managed(head, reader, writer)
+            if method != 'GET':
+                return await self.reply(writer, 400, {'error': 'unsupported method'})
+            return await self.managed_probe(head, writer)
         if active and not self.authorized(head):
             return await self.reply(writer, 401, {'error': 'unauthorized'})
         if not active and self.state != 'ready':
@@ -286,6 +423,133 @@ class OnDemand:
             await self.forward(reader, writer, head, active)
         finally:
             self.active_requests.pop(request, None)
+
+    async def managed_probe(self, head, writer):
+        path = head.split(b' ', 2)[1]
+        if path not in {b'/health', *(item.encode() for item in METADATA)}:
+            return await self.reply(writer, 400, {'error': 'unsupported probe'})
+        if self.state != 'ready' or self.managed.closed:
+            return await self.reply(writer, 503, {'status': self.state, 'ondemand': True})
+        upstream = None
+        try:
+            reader, upstream = await asyncio.open_connection('127.0.0.1', self.config['backend_port'], limit=LIMIT)
+            upstream.write(b'GET ' + path + b' HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+                           b'Authorization: Bearer ' + self.key.encode() + b'\r\n\r\n')
+            await self.pipe(reader, writer, False)
+        except OSError:
+            pass
+        finally:
+            if upstream is not None:
+                upstream.close()
+            writer.close()
+
+    async def handle_managed(self, head, reader, writer):
+        try:
+            start, *headers = head[:-4].split(b'\r\n')
+            method, path, version = start.split(b' ')
+            if method != b'POST' or path not in MANAGED_PATHS or version != b'HTTP/1.1':
+                raise ValueError('unsupported managed request')
+            fields = field_map(headers)
+            length = fields.get(b'content-length', b'')
+            if (b'transfer-encoding' in fields or b'expect' in fields or b'upgrade' in fields
+                    or not re.fullmatch(rb'[0-9]{1,8}', length) or int(length) > LIMIT):
+                raise ValueError('managed requests require a bounded content-length')
+        except ValueError as error:
+            return await self.reply(writer, 400, {'error': str(error)})
+        managed = self.managed
+        ticket = managed.signed(fields, path)
+        if ticket is None:
+            return await self.reply(writer, 401, {'error': 'invalid managed ticket'})
+        request_id, expires, epoch, digest = ticket
+        try:
+            body = await asyncio.wait_for(reader.readexactly(int(length)), min(15, max(0, expires - time.time())))
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+            return await self.reply(writer, 400, {'error': 'incomplete managed body'})
+        if not hmac.compare_digest(hashlib.sha256(body).hexdigest().encode(), digest):
+            return await self.reply(writer, 401, {'error': 'invalid managed body digest'})
+        async with self.lock:
+            refused = managed.reserve(request_id, expires, epoch)
+        if refused:
+            return await self.reply(writer, refused, {'error': 'managed request refused'})
+
+        state = 'not-forwarded'
+        upstream = None
+        try:
+            self.touch()
+            await self.ensure_ready()
+            async with self.lock:
+                if managed.closed:
+                    raise LoadError('managed endpoint closed')
+                upstream_reader, upstream = await asyncio.wait_for(
+                    asyncio.open_connection('127.0.0.1', self.config['backend_port'], limit=LIMIT), 10)
+                self.connections.update((writer, upstream))
+                state = 'uncertain'
+                upstream.write(b'POST ' + path + b' HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+                               b'Content-Type: application/json\r\nAuthorization: Bearer ' + self.key.encode()
+                               + b'\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
+            await asyncio.wait_for(upstream.drain(), 15)
+            if await asyncio.wait_for(self.managed_response(upstream_reader, writer), self.active_timeout):
+                state = 'complete'
+        except (LoadError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                OSError, ValueError):
+            if state == 'not-forwarded':
+                await self.reply(writer, 503, {'error': 'managed backend unavailable'})
+        finally:
+            managed.records[request_id]['state'] = state
+            for connection in (writer, upstream):
+                if connection is not None:
+                    self.connections.discard(connection)
+                    connection.close()
+
+    async def managed_response(self, reader, writer):
+        """Release a slot only on positively framed non-streaming HTTP completion."""
+        raw = await reader.readuntil(b'\r\n\r\n')
+        status, *headers = raw[:-4].split(b'\r\n')
+        if not re.fullmatch(rb'HTTP/1\.[01] [2-5][0-9]{2}(?: [^\r\n]*)?', status):
+            raise ValueError('unsupported upstream response')
+        fields = field_map(headers)
+        length = fields.get(b'content-length')
+        encoding = fields.get(b'transfer-encoding')
+        if encoding is not None and (length is not None or encoding.lower() != b'chunked'):
+            raise ValueError('invalid upstream message framing')
+        if length is not None and not re.fullmatch(rb'[0-9]{1,16}', length):
+            raise ValueError('invalid upstream content-length')
+        writer.write(close_after_response(raw))
+        await writer.drain()
+
+        async def forward_bytes(count):
+            while count:
+                data = await reader.readexactly(min(count, 65536))
+                writer.write(data)
+                await writer.drain()
+                self.touch()
+                count -= len(data)
+
+        if encoding is not None:
+            while True:
+                line = await reader.readuntil(b'\r\n')
+                if not re.fullmatch(rb'[a-fA-F0-9]{1,16}\r\n', line):
+                    raise ValueError('invalid upstream chunk length')
+                size = int(line, 16)
+                writer.write(line)
+                if size == 0:
+                    if await reader.readexactly(2) != b'\r\n':
+                        raise ValueError('unsupported upstream trailers')
+                    writer.write(b'\r\n')
+                    await writer.drain()
+                    break
+                await forward_bytes(size)
+                if await reader.readexactly(2) != b'\r\n':
+                    raise ValueError('invalid upstream chunk terminator')
+                writer.write(b'\r\n')
+                await writer.drain()
+        elif length is not None:
+            await forward_bytes(int(length))
+        else:
+            await self.pipe(reader, writer, True)
+            return False  # EOF alone cannot prove that the response ended successfully.
+        mime = fields.get(b'content-type', b'').split(b';', 1)[0].strip().lower()
+        return mime == b'application/json'
 
     async def forward(self, reader, writer, head, active):
         upstream = None
@@ -333,7 +597,10 @@ class OnDemand:
     async def start(self, host='127.0.0.1'):
         """Adopt an already loaded backend, start listening and the idle monitor; return the server."""
         self.lock = asyncio.Lock()
-        if await self.unit_state() == 'active' and await self.backend_ready():
+        state = await self.unit_state()
+        if self.managed:
+            self.managed.closed = state != 'inactive'
+        elif state == 'active' and await self.backend_ready():
             self.state = 'ready'
             log('adopted')
         server = await asyncio.start_server(self.handle, host, self.config['listen_port'], limit=LIMIT)

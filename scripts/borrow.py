@@ -616,6 +616,9 @@ def running_front_directory(host):
 def enable_ondemand(name, host, idle_minutes, backend=None, context=None, engine_options=None):
     """Start (or reconfigure) the on-demand front; an always-on backend of ours is stopped first."""
     root, config = ondemand_config(name, host, idle_minutes, backend, context, engine_options)
+    if 'managed_epoch' in host:
+        config.update(managed_epoch=host['managed_epoch'], max_inflight=host.get('max_inflight', 1),
+                      managed_key_file=host['managed_key_file'])
     if on_host(host, ['systemctl', 'is-active', '--quiet', PROXY]).returncode:
         on_host(host, ['sudo', '-n', 'systemctl', 'stop', config['unit']])  # it holds the API port
     prepare_backend(name, host, config, backend)
