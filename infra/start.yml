@@ -65,6 +65,12 @@
         dest: '{{ project_root }}/scripts/serve-profile.py'
         mode: '0750'
       register: launcher
+    - name: Copy worker load receipt module
+      ansible.builtin.copy:
+        src: ../src/agentiac/load_receipt.py
+        dest: '{{ project_root }}/scripts/load_receipt.py'
+        mode: '0640'
+      register: receipt_module
     - name: Write node configuration
       ansible.builtin.import_tasks: tasks/write-node-config.yml
     - name: Write active profile atomically
@@ -108,7 +114,7 @@
         name: '{{ resource_prefix }}-inference'
         daemon_reload: '{{ unit.changed }}'
         enabled: false
-        state: "{{ 'restarted' if active_profile.changed or node_config.changed | default(false) or unit.changed or worker_key.changed or launcher.changed else 'started' }}"
+        state: "{{ 'restarted' if active_profile.changed or node_config.changed | default(false) or unit.changed or worker_key.changed or launcher.changed or receipt_module.changed else 'started' }}"
       when: not (ondemand | default(false) | bool)
     # On demand (scripts/borrow.py claim): the on-demand front starts the unit on the
     # first request; a changed configuration only stops a loaded old one.
@@ -118,5 +124,5 @@
         name: '{{ resource_prefix }}-inference'
         daemon_reload: '{{ unit.changed }}'
         enabled: false
-        state: "{{ 'stopped' if active_profile.changed or node_config.changed | default(false) or unit.changed or worker_key.changed or launcher.changed else omit }}"
+        state: "{{ 'stopped' if active_profile.changed or node_config.changed | default(false) or unit.changed or worker_key.changed or launcher.changed or receipt_module.changed else omit }}"
       when: ondemand | default(false) | bool

@@ -33,6 +33,11 @@ from pathlib import Path
 import time
 import urllib.request
 
+try:
+    import load_receipt
+except ModuleNotFoundError:
+    from agentiac import load_receipt
+
 LIMIT = 2**20
 METADATA = {'/v1/models', '/models', '/props', '/slots', '/metrics'}
 REASONS = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found', 503: 'Service Unavailable'}
@@ -112,6 +117,11 @@ class OnDemand:
         report = {'state': self.state, 'idle_limit_s': idle, 'idle_for_s': round(idle_for),
                   'unload_in_s': max(0, round(idle - idle_for)) if idle and self.state == 'ready' else None,
                   'loads': self.loads, 'unloads': self.unloads, 'last_error': self.last_error}
+        path = self.config.get('receipt_file')
+        receipt = (load_receipt.read_live(path, self.config['unit'], self.config['backend_port'])
+                   if self.state == 'ready' and path else None)
+        report['load_receipt'] = receipt
+        report['load_receipt_status'] = 'observed' if receipt is not None else 'unknown'
         identity = self.identity()
         if identity is not None:
             report['identity'] = identity

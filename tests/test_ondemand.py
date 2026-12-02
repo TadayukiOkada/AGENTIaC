@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -280,6 +281,38 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
         identity = (await self.status())['identity']
         self.assertEqual(identity['backend_id'], 'strata-qwen38-gyro-m')
         self.assertNotEqual(identity['manifest_hash'], hashlib.sha256(json.dumps(self.MANIFEST).encode() + b'\n').hexdigest())
+
+    async def test_cold_status_does_not_validate_or_load_a_receipt(self):
+        self.ondemand.config['receipt_file'] = str(self.root / 'load-receipt.json')
+        with patch.object(proxy.load_receipt, 'read_live') as live:
+            report = await self.status()
+        self.assertEqual((report['load_receipt_status'], report['load_receipt']), ('unknown', None))
+        self.assertEqual(self.ondemand.calls, [])
+        live.assert_not_called()
+
+    async def test_restarted_front_reports_only_a_live_receipt_and_keeps_legacy_identity_separate(self):
+        self.ondemand.config['receipt_file'] = str(self.root / 'load-receipt.json')
+        await self.ondemand.ensure_ready()
+        self.addAsyncCleanup(self.ondemand.command, ['stop'], 1)
+        restarted = FakeBackend(self.ondemand.config)
+        restarted.server = self.ondemand.server
+        server = await restarted.start()
+        self.addCleanup(server.close)
+        self.addCleanup(restarted.monitor_task.cancel)
+        self.port = server.sockets[0].getsockname()[1]
+        receipt = {'generation': 'observed-fixture', 'context_per_request': 65536}
+        with patch.object(proxy.load_receipt, 'read_live', side_effect=[receipt, receipt, None]) as live:
+            first = await self.status()
+            self.manifest.write_text(json.dumps(self.MANIFEST | {'context': 2048}))
+            changed = await self.status()
+            stale = await self.status()
+        self.assertEqual(first['state'], 'ready')
+        self.assertEqual(first['load_receipt_status'], 'observed')
+        self.assertEqual(changed['load_receipt'], first['load_receipt'])
+        self.assertNotEqual(changed['identity']['manifest_hash'], first['identity']['manifest_hash'])
+        self.assertEqual(stale['load_receipt_status'], 'unknown')
+        live.assert_called_with(self.ondemand.config['receipt_file'], 'fake', self.ondemand.config['backend_port'])
+        self.assertEqual(restarted.calls, [])
 
     async def test_a_manifest_that_cannot_be_read_is_reported_as_an_error_never_as_nothing(self):
         self.manifest.unlink()

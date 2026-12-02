@@ -50,6 +50,7 @@ test_iac
 test_identities
 test_identity
 test_ladder
+test_load_receipt
 test_layout
 test_local_coder
 test_loop_guard

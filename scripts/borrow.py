@@ -115,7 +115,7 @@ def other_serving_units(host, unit, name=None):
 
 # What a claim writes into a declared service's root: a secret file may not take one of these names.
 SERVICE_FILES = {'api.key', 'service.json', 'launch-args.json', 'backend-manifest.json', 'worker.py', 'status.json',
-                 'status.json.tmp', 'memory.jsonl', 'trial-watch.py', 'watch', 'manifest.json', 'ondemand'}
+                 'status.json.tmp', 'load_receipt.py', 'load-receipt.json', 'memory.jsonl', 'trial-watch.py', 'watch', 'manifest.json', 'ondemand'}
 
 
 def service_spec(manifest, name):
@@ -417,7 +417,9 @@ def ondemand_config(name, host, idle_minutes, backend=None, context=None, engine
                       'start_timeout_s': service['start_timeout_s'] or 1300,
                       # shown by the front's status, and what the gateway's identity comparison expects (IP-02, T4.1)
                       'backend': backend, 'context': context,
-                      'manifest_file': f'{root}/backend-manifest.json'}
+                      'manifest_file': f'{root}/backend-manifest.json',
+                      **({'receipt_file': f'{root}/load-receipt.json'}
+                         if service['worker'] == 'container-service-worker.py' else {})}
     if serves_strata(host):
         root, unit = strata_root(host, backend), f'{PREFIX}-strata-inference'
         start = [f'{root}/.venv/bin/python', f'{root}/start-worker.py', '--node', name, '--root', root,
@@ -440,6 +442,7 @@ def ondemand_config(name, host, idle_minutes, backend=None, context=None, engine
               'idle_s': int(idle_minutes * 60), 'start_timeout_s': 1300}
     if not serves_strata(host):  # the Strata start script runs its own admission
         config['check'] = ['/usr/bin/python3', f'{root}/scripts/serve-profile.py', '--check', root]
+        config['receipt_file'] = f'{root}/load-receipt.json'
     elif backend is not None:
         # shown by the front's status, and what the gateway's identity comparison expects (IP-02, T4.1)
         config['backend'], config['context'] = backend, context
@@ -541,10 +544,14 @@ def prepare_backend(name, host, config, backend=None):
         # the port, the directory -- is written beside it instead of being compiled into the unit text.
         if not failed:
             failed = put(host, worker_src, f'{root}/worker.py')
-        facts = json.dumps({'unit': service['unit'], 'port': service['port'], 'root': root,
-                            'container': service['container'], 'status_path': service['status_path'],
-                            'start_timeout_s': service['start_timeout_s'],
-                            'secret_files': service['secret_files']}, indent=2) + '\n'
+        facts = {'unit': service['unit'], 'port': service['port'], 'root': root,
+                 'container': service['container'], 'status_path': service['status_path'],
+                 'start_timeout_s': service['start_timeout_s'], 'secret_files': service['secret_files']}
+        if service['worker'] == 'container-service-worker.py':
+            facts.update(project_root=host['project_root'], context=config.get('context'))
+            if not failed:
+                failed = put(host, CODE / 'src/agentiac/load_receipt.py', f'{root}/load_receipt.py')
+        facts = json.dumps(facts, indent=2) + '\n'
         if not failed:
             failed = on_host(host, [f'umask 077 && cat > {root}/service.json'], input=facts).returncode
         if failed:
@@ -614,9 +621,13 @@ def enable_ondemand(name, host, idle_minutes, backend=None, context=None, engine
     prepare_backend(name, host, config, backend)
     directory = f'{root}/{PROXY_DIRECTORY}'
     wanted = json.dumps(config, indent=2) + '\n'
-    current = on_host(host, [f'cat {directory}/config.json; sha256sum < {directory}/proxy.py'])
-    script_hash = hashlib.sha256((CODE / 'scripts/ondemand-proxy.py').read_bytes()).hexdigest()
-    unchanged = current.stdout == wanted + script_hash + '  -\n' and running_front_directory(host) == directory
+    receipt_module = CODE / 'src/agentiac/load_receipt.py'
+    copied = ['proxy.py', *(['load_receipt.py'] if config.get('receipt_file') else [])]
+    checks = '; '.join(f'sha256sum < {directory}/{file}' for file in copied)
+    current = on_host(host, [f'cat {directory}/config.json; {checks}'])
+    expected = [CODE / 'scripts/ondemand-proxy.py', *([receipt_module] if config.get('receipt_file') else [])]
+    hashes = ''.join(hashlib.sha256(file.read_bytes()).hexdigest() + '  -\n' for file in expected)
+    unchanged = current.stdout == wanted + hashes and running_front_directory(host) == directory
     if not unchanged:
         on_host(host, ['sudo', '-n', 'systemctl', 'stop', config['unit']])  # never adopt a model started with other settings
         for other in other_serving_units(host, config['unit'], name):  # the backend this front replaces may still hold the RAM and the internal port
@@ -634,7 +645,8 @@ def enable_ondemand(name, host, idle_minutes, backend=None, context=None, engine
     if unchanged and not on_host(host, ['systemctl', 'is-active', '--quiet', PROXY]).returncode:
         return
     written = on_host(host, [f'umask 077 && mkdir -p {directory} && cat > {directory}/config.json'], input=wanted)
-    if written.returncode or put(host, CODE / 'scripts/ondemand-proxy.py', f'{directory}/proxy.py'):
+    if (written.returncode or put(host, receipt_module, f'{directory}/load_receipt.py')
+            or put(host, CODE / 'scripts/ondemand-proxy.py', f'{directory}/proxy.py')):
         raise SystemExit(f'could not install the on-demand front on {name}')
     install_front(name, host, directory)
 

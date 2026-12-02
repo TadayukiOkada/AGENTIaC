@@ -6,6 +6,7 @@ from `<root>/service.json`, `<root>/launch-args.json` and `<root>/backend-manife
 HTTP server, so no engine, no container and no host is touched — and no launch happens unless the refusal tests prove
 it did not.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,9 @@ case "$1" in
   inspect)
     [ "$exists" = 1 ] || exit 1
     if [ "$running" = 1 ]; then state=true; else state=false; fi
-    if [ "$2" = --format ]; then echo "$state"; else
+    if [ "$2" = --format ]; then echo "$state";
+    elif [ "$running" = 1 ] && [ -n "$CONTAINER_OBSERVATION" ]; then cat "$CONTAINER_OBSERVATION";
+    else
       echo "[{\\"State\\":{\\"Running\\":$state},\\"Config\\":{\\"Labels\\":{\\"io.agent-infra.owner\\":\\"$CONTAINER_LABEL\\"}},\\"Image\\":\\"$image\\"}]"
     fi ;;
   top)
@@ -40,10 +43,14 @@ case "$1" in
   rm) exit 0 ;;
   stop) exit "${STOP_STATUS:-0}" ;;
   run) if [ -n "$SECRET_EXPECT" ]; then if [ -f "$SECRET_EXPECT" ]; then echo present; else echo absent; fi > "$SECRET_SEEN"; fi
-       : > "$STARTED"; exit "${RUN_STATUS:-0}" ;;
+       : > "$STARTED"; [ -n "$CONTAINER_OBSERVATION" ] && echo fixture-container;
+       exit "${RUN_STATUS:-0}" ;;
 esac
 '''
 NVIDIA = '''#!/bin/sh
+if [ "$1" = '--query-gpu=uuid,name,driver_version,memory.total' ]; then
+    echo 'GPU-fixture, Fixture GPU, 1.2.3, 4096'; exit 0
+fi
 if [ -f "$STARTED" ]; then echo "$GPU_PIDS_AFTER"; else echo "$GPU_PIDS"; fi
 '''
 
@@ -71,6 +78,7 @@ class WorkerFixture(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         (self.root / 'worker.py').write_text((ROOT / 'scripts/container-service-worker.py').read_text())
+        (self.root / 'load_receipt.py').write_text((ROOT / 'src/agentiac/load_receipt.py').read_text())
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             self.port = sock.getsockname()[1]
@@ -122,10 +130,10 @@ class WorkerFixture(unittest.TestCase):
         _, stderr = self.process.communicate(timeout=25)
         return self.process.returncode, stderr
 
-    def serve(self):
+    def serve(self, body=b'{"status":"ok"}'):
         Handler.paths = []
         Handler.authorizations = []
-        Handler.body = b'{"status":"ok"}'
+        Handler.body = body
         server = HTTPServer(('127.0.0.1', self.port), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -205,6 +213,47 @@ class ServingTests(WorkerFixture):
         code, _ = self.stop()
         self.assertEqual(code, 0)
         self.assertEqual(self.status()['phase'], 'stopped')
+
+    def test_worker_sets_receipt_only_when_launch_process_reaches_readiness(self):
+        command = [sys.executable, '-c', 'import time; time.sleep(30)', '/model/fixture.bin',
+                   '--max-context', '1024', '--port', str(self.port)]
+        engine = subprocess.Popen(command)
+        self.addCleanup(engine.wait, 10)
+        self.addCleanup(engine.kill)
+        weights = self.root / 'weights'
+        weights.mkdir()
+        (weights / 'fixture.bin').write_bytes(b'verified')
+        model = {'directory': 'weights', 'revision': 'pinned', 'files': [{'path': 'fixture.bin', 'size': 8,
+                                                                 'sha256': hashlib.sha256(b'verified').hexdigest()}]}
+        (weights / 'verified.json').write_text(json.dumps(model))
+        self.manifest.update(model=model, context=1024)
+        self.launch = ['docker', 'run', '-d', PIN, *command]
+        self.write(project_root=str(self.root), context=1024)
+        observation = self.root / 'container.json'
+        observation.write_text(json.dumps([{
+            'Id': 'fixture-container', 'Image': PIN, 'State': {'Running': True, 'Pid': engine.pid},
+            'Path': command[0], 'Args': command[1:], 'Config': {'Env': []},
+            'HostConfig': {'NetworkMode': 'host'},
+            'Mounts': [{'Type': 'bind', 'Source': str(weights), 'Destination': '/model', 'RW': False}],
+        }]))
+        # Hold readiness open long enough to verify the receipt isn't created during loading.
+        self.start(CONTAINER_OBSERVATION=str(observation), INVOCATION_ID='fixture-epoch')
+        self.wait_for_phase('loading')
+        self.serve(body=b'{"loaded":false}')
+        deadline = time.monotonic() + 10
+        while not Handler.paths:
+            self.assertLess(time.monotonic(), deadline, 'worker did not probe readiness')
+            time.sleep(0.05)
+        receipt_path = self.root / 'load-receipt.json'
+        self.assertFalse(receipt_path.exists())
+        Handler.body = b'{"loaded":true}'
+        status = self.wait_for_phase('ready')
+        self.assertEqual(status['load_receipt_status'], 'observed')
+        stored = json.loads(receipt_path.read_text())['receipt']
+        self.assertEqual(stored['context_per_request'], 1024)
+        self.assertEqual(stored['pid'], engine.pid)
+        self.assertEqual(receipt_path.stat().st_mode & 0o777, 0o600)
+        self.stop()
 
     def test_readiness_times_out_on_the_declared_wait_and_names_the_route_it_asked(self):
         self.write(start_timeout_s=4)

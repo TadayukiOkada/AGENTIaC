@@ -1,0 +1,177 @@
+"""Worker receipts bind the launched engine and verified bytes to one live process."""
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agentiac import identities, load_receipt
+
+CORE = Path(__file__).resolve().parents[1]
+IMAGE = 'sha256:' + 'c' * 64
+READY_PORT = 18886
+ENGINE_PORT = 8080
+ENDPOINT = 'fixture-inference'
+MODEL = 'fixture.gguf'
+PROCESS = 17
+
+spec = importlib.util.spec_from_file_location('receipt_profile_fixture', CORE / 'scripts/serve-profile.py')
+profile_launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(profile_launcher)
+
+
+class LaunchFixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.proc = self.root / 'proc'
+        boot = self.proc / 'sys/kernel/random/boot_id'
+        boot.parent.mkdir(parents=True)
+        boot.write_text('boot-fixture')
+        self.weights = self.root / 'weights'
+        self.weights.mkdir()
+        (self.weights / MODEL).write_bytes(b'pinned model bytes')
+        model = {'revision': 'model-revision', 'files': [{'path': MODEL, 'size': 18,
+                  'sha256': hashlib.sha256(b'pinned model bytes').hexdigest()}]}
+        (self.weights / 'verified.json').write_text(json.dumps(model))
+        self.manifest = self.root / 'manifest.json'
+        self.manifest.write_text(json.dumps({'model': model, 'context': 1024}, indent=2))
+        self.command = ['fixture-engine', '/model/' + MODEL, '--max-context', '1024', '--port', str(ENGINE_PORT)]
+        self.argv = ['docker', 'run', '-e', 'ENGINE_THREADS=2', IMAGE, *self.command]
+        self.settings = {'manifest_bytes': self.manifest.read_bytes(), 'model': model, 'weights': self.weights,
+                         'argv': self.argv, 'image': IMAGE, 'image_tag': None, 'endpoint': ENDPOINT,
+                         'port': READY_PORT, 'context': 1024, 'epoch': 'fixture-unit-epoch'}
+        self.inspect = {'Id': 'container-id', 'State': {'Running': True, 'Pid': PROCESS}, 'Image': IMAGE,
+                        'Path': self.command[0], 'Args': self.command[1:], 'Config': {'Env': ['ENGINE_THREADS=2']},
+                        'Mounts': [{'Type': 'bind', 'Source': str(self.weights), 'Destination': '/model', 'RW': False}],
+                        'HostConfig': {'NetworkMode': 'bridge'}, 'NetworkSettings': {
+                            'Ports': {f'{ENGINE_PORT}/tcp': [{'HostIp': '127.0.0.1', 'HostPort': str(READY_PORT)}]}}}
+        self.process(self.command)
+        self.receipt_path = self.root / load_receipt.NAME
+
+    def process(self, argv, start=424242):
+        folder = self.proc / str(PROCESS)
+        folder.mkdir(exist_ok=True)
+        (folder / 'stat').write_text(f'{PROCESS} (engine with ) marker) S ' + '0 ' * 18 + str(start))
+        (folder / 'cmdline').write_bytes(b'\0'.join(os.fsencode(word) for word in argv) + b'\0')
+        executable = folder / 'exe'
+        if not executable.exists():
+            executable.write_text('fixture binary')
+
+    def capture(self, **overrides):
+        return load_receipt.Launch(**{**self.settings, **overrides})
+
+    def observe(self, launch, initial=None, inspected=None):
+        inspected = self.inspect if inspected is None else inspected
+        return launch.observe(inspected, initial or launch.process_identity(self.inspect, proc=self.proc),
+                              proc=self.proc, hardware=lambda: 'a' * 64)
+
+    def live(self):
+        return load_receipt.read_live(self.receipt_path, ENDPOINT, READY_PORT, proc=self.proc)
+
+    def test_after_readiness_manifest_edits_do_not_rewrite_observed_identity(self):
+        launch = self.capture()
+        self.manifest.write_text('changed before readiness')
+        receipt = self.observe(launch)
+        load_receipt.publish(self.receipt_path, receipt)
+        self.manifest.write_text('changed again after readiness')
+        live = self.live()
+        self.assertEqual(live, receipt['receipt'])
+        self.assertEqual(live['manifest_sha256'], hashlib.sha256(self.settings['manifest_bytes']).hexdigest())
+        self.assertEqual(self.receipt_path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('ENGINE_THREADS=2', self.receipt_path.read_text())
+        self.assertNotIn(str(self.weights), json.dumps(live))
+        self.assertEqual(identities.observed_receipt({'state': 'ready', 'load_receipt': live,
+                                                     'load_receipt_status': 'observed'}), live)
+
+    def test_pid_reuse_after_readiness_makes_the_saved_receipt_unknown(self):
+        load_receipt.publish(self.receipt_path, self.observe(self.capture()))
+        self.process(self.command, start=424243)
+        self.assertIsNone(self.live())
+
+    def test_pid_reuse_during_readiness_prevents_publication(self):
+        launch = self.capture()
+        initial = launch.process_identity(self.inspect, proc=self.proc)
+        self.process(self.command, start=424243)
+        with self.assertRaisesRegex(ValueError, 'generation changed'):
+            self.observe(launch, initial)
+
+    def test_a_same_pid_exec_or_changed_options_disqualify_observation(self):
+        launch = self.capture()
+        initial = launch.process_identity(self.inspect, proc=self.proc)
+        self.process([*self.command, '--unknown'])
+        with self.assertRaisesRegex(ValueError, 'argv differs'):
+            self.observe(launch, initial)
+        self.process(self.command)
+        config = {**self.inspect, 'Config': {'Env': ['ENGINE_THREADS=4']}}
+        with self.assertRaisesRegex(ValueError, 'environment'):
+            self.observe(launch, initial, config)
+
+    def test_context_image_mount_and_port_must_match_the_launch(self):
+        with self.assertRaisesRegex(ValueError, 'context'):
+            self.capture(context=2048)
+        launch = self.capture()
+        for discrepancy in ({'Image': 'sha256:' + 'b' * 64}, {'Mounts': []},
+                            {'NetworkSettings': {'Ports': {}}}):
+            with self.subTest(discrepancy=discrepancy), self.assertRaises(ValueError):
+                self.observe(launch, inspected={**self.inspect, **discrepancy})
+        edited = list(self.argv)
+        edited[edited.index('1024')] = '2048'
+        other = self.capture(argv=edited, context=2048)
+        actual = [word if word != '1024' else '2048' for word in self.command]
+        self.process(actual)
+        second = {**self.inspect, 'Args': actual[1:]}
+        initial = other.process_identity(second, proc=self.proc)
+        self.assertEqual(self.observe(other, initial, second)['receipt']['context_per_request'], 2048)
+
+    def test_weight_changes_and_wrong_pin_markers_refuse_a_receipt(self):
+        launch = self.capture()
+        (self.weights / MODEL).write_bytes(b'changed model')
+        with self.assertRaisesRegex(ValueError, 'artifacts changed'):
+            self.observe(launch)
+        with self.assertRaises(ValueError):
+            self.capture()
+        (self.weights / 'verified.json').write_text(json.dumps({'revision': 'model-revision', 'files': 1}))
+        with self.assertRaises(TypeError):
+            self.capture()
+
+    def test_corrupt_boot_or_legacy_identity_does_not_count_as_observation(self):
+        receipt = self.observe(self.capture())
+        load_receipt.publish(self.receipt_path, receipt)
+        (self.proc / 'sys/kernel/random/boot_id').write_text('new-boot')
+        self.assertIsNone(self.live())
+        self.receipt_path.write_text('{')
+        self.assertIsNone(self.live())
+        self.assertIsNone(identities.observed_receipt({'state': 'ready', 'identity': {'manifest_hash': 'expected'}}))
+
+    def test_manual_external_profile_remains_unknown(self):
+        self.assertIsNone(profile_launcher.capture_launch(self.root, b'{}', {'local_model_path': '/external.gguf'},
+                                                           {}, IMAGE, self.argv, ENDPOINT))
+
+    def test_profile_publishes_after_observing_the_cidfile_container(self):
+        launch = self.capture()
+        result = self.observe(launch)
+        running = unittest.mock.Mock()
+        running.poll.return_value = None
+        running.wait.return_value = 0
+
+        @contextlib.contextmanager
+        def popen(argv):
+            Path(argv[argv.index('--cidfile') + 1]).write_text(self.inspect['Id'])
+            yield running
+
+        with patch.object(profile_launcher.subprocess, 'Popen', side_effect=popen), \
+                patch.object(profile_launcher, 'inspect_container', return_value=self.inspect), \
+                patch.object(profile_launcher, 'ready', return_value=True), \
+                patch.object(launch, 'process_identity', return_value=(self.inspect['Id'],)), \
+                patch.object(launch, 'observe', return_value=result) as observe:
+            self.assertEqual(profile_launcher.serve_observed(self.root, {'port': READY_PORT},
+                                                             ENDPOINT, self.argv, launch), 0)
+        observe.assert_called_once_with(self.inspect, (self.inspect['Id'],))
+        self.assertEqual(self.live(), result['receipt'])

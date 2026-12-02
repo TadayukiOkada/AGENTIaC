@@ -192,3 +192,14 @@ def hardware_fingerprint(facts):
     if not all(facts.get(name) not in (None, '') for name in HW_FP_FACTS):
         return UNKNOWN
     return sha256_16({name: facts[name] for name in HW_FP_FACTS})
+
+
+
+def observed_receipt(status):
+    """Return structurally valid worker evidence; legacy alias identity is insufficient."""
+    from agentiac import load_receipt
+    if (not isinstance(status, dict) or status.get('state') != 'ready'
+            or status.get('load_receipt_status') != 'observed'):
+        return None
+    receipt = status.get('load_receipt')
+    return receipt if load_receipt.valid(receipt) else None
