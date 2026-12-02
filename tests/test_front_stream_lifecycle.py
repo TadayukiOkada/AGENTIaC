@@ -60,12 +60,12 @@ class ManagedFrontTests(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
 
-    def ticket(self, request_id=b'one', body=b'{}', *, epoch=None, expires=None):
+    def ticket(self, request_id=b'one', body=b'{}', *, epoch=None, expires=None, path=PATH):
         managed = self.front.managed
         epoch = managed.epoch if epoch is None else epoch
         expires = str(expires or int(time.time() + 60)).encode()
         digest = hashlib.sha256(body).hexdigest().encode()
-        sign = proxy.managed_signature(KEY, managed.deploy, epoch, request_id, expires, PATH, digest)
+        sign = proxy.managed_signature(KEY, managed.deploy, epoch, request_id, expires, path, digest)
         return dict(zip((b'Deploy-Epoch', b'Admission-Epoch', b'Request-Id', b'Expires', b'Body-Sha256', b'Signature'),
                         (managed.deploy, epoch, request_id, expires, digest, sign)))
 
@@ -81,11 +81,11 @@ class ManagedFrontTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
             await writer.wait_closed()
 
-    async def send(self, request_id=b'one', body=b'{}', *, ticket=None, length=None, extra=b''):
-        ticket = self.ticket(request_id, body) if ticket is None else ticket
+    async def send(self, request_id=b'one', body=b'{}', *, ticket=None, length=None, extra=b'', path=PATH):
+        ticket = self.ticket(request_id, body, path=path) if ticket is None else ticket
         fields = b''.join(b'X-AgentIaC-' + k + b': ' + v + b'\r\n' for k, v in ticket.items())
         length = str(len(body) if length is None else length).encode()
-        return await self.exchange(b'POST ' + PATH + b' HTTP/1.1\r\nContent-Length: ' + length + b'\r\n'
+        return await self.exchange(b'POST ' + path + b' HTTP/1.1\r\nContent-Length: ' + length + b'\r\n'
                                    + fields + extra + b'\r\n' + body)
 
     async def control(self, method=b'GET', path=b'/ondemand/status', key=KEY):
@@ -186,3 +186,18 @@ class ManagedFrontTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b'one', self.front.managed.records)
         self.assertIsNone(self.front.managed.signed(
             {b'x-agentiac-' + k.lower(): v for k, v in self.ticket(expires=1).items()}, PATH))
+
+    async def test_signed_warm_loads_without_forwarding_inference(self):
+        path = b'/ondemand/managed-warm'
+        self.assertEqual((await self.send(body=b'', path=path, ticket={})).split()[1], b'401')
+        self.assertEqual((await self.send(body=b'', path=path)).split()[1], b'200')
+        self.assertEqual(self.front.loads, 1)
+        self.assertFalse(self.forwarded)
+        self.assertEqual(self.front.managed.records[b'one']['state'], 'not-forwarded')
+
+    async def test_terminal_chat_stream_releases_its_reservation(self):
+        self.response = (b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n'
+                         b'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        self.assertIn(b'[DONE]', await self.send())
+        self.assertEqual(self.front.managed.records[b'one']['state'], 'complete')
+        self.assertEqual((await self.send(b'two')).split()[1], b'200')

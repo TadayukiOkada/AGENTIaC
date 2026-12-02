@@ -38,8 +38,11 @@ OUT = ROOT / 'artifacts/gateway'
 # .venv-gateway: without it a new LiteLLM would be installed and never loaded.
 _CALLBACKS = ('gateway/gateway_callbacks.py', 'gateway/task_policy.py', 'gateway/identity_policy.py',
               'gateway/chatgpt_auth.py', 'gateway/cloud_session.py', 'src/agentiac/repo_policy.py',
-              'secrets/gateway.env', 'requirements-gateway.lock')
-SOURCES = {'gateway': _CALLBACKS, 'chatgpt': ('gateway/chatgpt.yaml', *_CALLBACKS)}
+              'secrets/gateway.env', 'requirements-gateway.lock', 'gateway/serving_ingress.py')
+_SERVING = ('scripts/ondemand-proxy.py', 'src/agentiac/load_receipt.py', 'src/agentiac/serving/__init__.py',
+            'src/agentiac/serving/capacity.py', 'src/agentiac/serving/policy.py')
+_SERVING_DECLARATIONS = ('infra/serving.yml', 'infra/serving-workers.yml')
+SOURCES = {'gateway': (*_CALLBACKS, *_SERVING), 'chatgpt': ('gateway/chatgpt.yaml', *_CALLBACKS)}
 
 
 def target_params(base, routes, target):
@@ -169,8 +172,21 @@ def signature(kind):
     if kind == 'gateway':
         files = rendered(current())
         digest.update((files['config.yaml'] + files['routes.json'] + files['nodes.json']).encode())
+        for path in _SERVING_DECLARATIONS:
+            declaration = ROOT / path
+            digest.update(path.encode())
+            if declaration.is_file():
+                digest.update(hashlib.sha256(declaration.read_bytes()).digest())
     for path in SOURCES[kind]:
-        digest.update(paths.locate(path, ROOT).read_bytes())
+        source = paths.locate(path, ROOT)
+        if path == 'gateway/serving_ingress.py' or path in _SERVING:
+            # A legacy checkout without the bridge can still describe its current deployment.
+            # Addition, removal, or modification of any new source invalidates the signature.
+            digest.update(path.encode())
+            if source.is_file():
+                digest.update(hashlib.sha256(source.read_bytes()).digest())
+        else:
+            digest.update(source.read_bytes())
     return digest.hexdigest()
 
 
