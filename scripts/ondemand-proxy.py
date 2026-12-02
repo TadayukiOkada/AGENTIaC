@@ -29,8 +29,8 @@ library only (worker python3 >= 3.10).
 Managed mode requires a deploy epoch and a distinct key file. The worker
 publishes a process admission epoch through authenticated status. Request
 tickets sign the epoch, ID, expiry, path and SHA-256 of the exact body.
-The v1 worker proves completion only for a fully framed JSON response.
-Streaming and ambiguous endings retain capacity until a verified stop.
+Fully framed JSON and explicit protocol terminal events can release slots.
+Ambiguous endings retain capacity until a verified stop.
 """
 import argparse
 import asyncio
@@ -54,6 +54,7 @@ LIMIT = 2**20
 METADATA = {'/v1/models', '/models', '/props', '/slots', '/metrics'}
 REASONS = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found',
            409: 'Conflict', 429: 'Too Many Requests', 502: 'Bad Gateway', 503: 'Service Unavailable'}
+MANAGED_WARM = b'/ondemand/managed-warm'
 MANAGED_PATHS = {b'/v1/chat/completions', b'/v1/completions', b'/v1/messages', b'/v1/responses'}
 MANAGED_ID = re.compile(rb'[A-Za-z0-9_-]{1,128}')
 HEX256 = re.compile(rb'[a-f0-9]{64}')
@@ -77,6 +78,72 @@ def field_map(lines):
 def managed_signature(key, deploy, epoch, request_id, expires, path, digest):
     payload = b'\n'.join((b'agentiac-front-v1', deploy, epoch, request_id, expires, b'POST', path, digest))
     return hmac.new(key, payload, hashlib.sha256).hexdigest().encode()
+
+
+class StreamTerminal:
+    """Prove terminal protocol events without retaining response content."""
+    def __init__(self, path):
+        self.path = path
+        self.pending = b''
+        self.data = None
+        self.valid = True
+        self.finished = False
+        self.final = False
+        self.done = False
+
+    def feed(self, data):
+        if not self.valid:
+            return
+        lines = (self.pending + data).split(b'\n')
+        self.pending = lines.pop()
+        for raw in lines:
+            line = raw.removesuffix(b'\r')
+            if len(line) > LIMIT:
+                self.valid = False
+                return
+            if line.startswith(b'event:') and line[6:].strip() in (
+                    b'error', b'response.failed', b'response.incomplete'):
+                self.valid = False
+                return
+            if line.startswith(b'data:'):
+                if self.data is not None or self.done:
+                    self.valid = False
+                    return
+                self.data = line[5:].removeprefix(b' ')
+            elif not line and self.data is not None:
+                try:
+                    self.event(self.data)
+                except (ValueError, TypeError, AttributeError):
+                    self.valid = False
+                    return
+                self.data = None
+        if len(self.pending) > LIMIT:
+            self.valid = False
+
+    def event(self, data):
+        if self.final:
+            self.done = self.path == b'/v1/responses' and data == b'[DONE]'
+            self.valid = self.done
+            return
+        if self.path in (b'/v1/chat/completions', b'/v1/completions') and data == b'[DONE]':
+            self.final = self.finished
+            self.done = self.finished
+            self.valid = self.finished
+            return
+        event = json.loads(data)
+        kind = event.get('type')
+        if event.get('error') or kind in ('error', 'response.failed', 'response.incomplete'):
+            self.valid = False
+        elif self.path == b'/v1/messages':
+            self.final = kind == 'message_stop'
+        elif self.path == b'/v1/responses':
+            self.final = kind == 'response.completed'
+        else:
+            choices = event.get('choices') or ()
+            self.finished |= any(choice.get('finish_reason') is not None for choice in choices)
+
+    def complete(self):
+        return self.valid and self.final and not self.pending and self.data is None
 
 
 class ManagedRequests:
@@ -377,6 +444,8 @@ class OnDemand:
             writer.close()
             return
         path = target.split('?', 1)[0]
+        if self.managed and method == 'POST' and target == MANAGED_WARM.decode():
+            return await self.handle_managed(head, reader, writer)
         if path.startswith('/ondemand/'):
             if self.managed and method == 'GET' and path == '/ondemand/status':
                 auth = self.header(head, b'authorization') or b''
@@ -447,7 +516,7 @@ class OnDemand:
         try:
             start, *headers = head[:-4].split(b'\r\n')
             method, path, version = start.split(b' ')
-            if method != b'POST' or path not in MANAGED_PATHS or version != b'HTTP/1.1':
+            if method != b'POST' or path not in (MANAGED_PATHS | {MANAGED_WARM}) or version != b'HTTP/1.1':
                 raise ValueError('unsupported managed request')
             fields = field_map(headers)
             length = fields.get(b'content-length', b'')
@@ -465,6 +534,8 @@ class OnDemand:
             body = await asyncio.wait_for(reader.readexactly(int(length)), min(15, max(0, expires - time.time())))
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
             return await self.reply(writer, 400, {'error': 'incomplete managed body'})
+        if path == MANAGED_WARM and body:
+            return await self.reply(writer, 400, {'error': 'managed warm requires an empty body'})
         if not hmac.compare_digest(hashlib.sha256(body).hexdigest().encode(), digest):
             return await self.reply(writer, 401, {'error': 'invalid managed body digest'})
         async with self.lock:
@@ -477,6 +548,8 @@ class OnDemand:
         try:
             self.touch()
             await self.ensure_ready()
+            if path == MANAGED_WARM:
+                return await self.reply(writer, 200, {**self.status(), 'managed': managed.status()})
             async with self.lock:
                 if managed.closed:
                     raise LoadError('managed endpoint closed')
@@ -488,7 +561,7 @@ class OnDemand:
                                b'Content-Type: application/json\r\nAuthorization: Bearer ' + self.key.encode()
                                + b'\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
             await asyncio.wait_for(upstream.drain(), 15)
-            if await asyncio.wait_for(self.managed_response(upstream_reader, writer), self.active_timeout):
+            if await asyncio.wait_for(self.managed_response(upstream_reader, writer, path), self.active_timeout):
                 state = 'complete'
         except (LoadError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
                 OSError, ValueError):
@@ -501,8 +574,8 @@ class OnDemand:
                     self.connections.discard(connection)
                     connection.close()
 
-    async def managed_response(self, reader, writer):
-        """Release a slot only on positively framed non-streaming HTTP completion."""
+    async def managed_response(self, reader, writer, path):
+        """Release only on explicit HTTP or protocol completion."""
         raw = await reader.readuntil(b'\r\n\r\n')
         status, *headers = raw[:-4].split(b'\r\n')
         if not re.fullmatch(rb'HTTP/1\.[01] [2-5][0-9]{2}(?: [^\r\n]*)?', status):
@@ -514,12 +587,18 @@ class OnDemand:
             raise ValueError('invalid upstream message framing')
         if length is not None and not re.fullmatch(rb'[0-9]{1,16}', length):
             raise ValueError('invalid upstream content-length')
+        mime = fields.get(b'content-type', b'').split(b';', 1)[0].strip().lower()
+        terminal = StreamTerminal(path) if mime == b'text/event-stream' else None
         writer.write(close_after_response(raw))
         await writer.drain()
 
         async def forward_bytes(count):
             while count:
-                data = await reader.readexactly(min(count, 65536))
+                data = await reader.read(min(count, 65536))
+                if not data:
+                    raise ValueError('truncated upstream response')
+                if terminal:
+                    terminal.feed(data)
                 writer.write(data)
                 await writer.drain()
                 self.touch()
@@ -546,10 +625,14 @@ class OnDemand:
         elif length is not None:
             await forward_bytes(int(length))
         else:
-            await self.pipe(reader, writer, True)
-            return False  # EOF alone cannot prove that the response ended successfully.
-        mime = fields.get(b'content-type', b'').split(b';', 1)[0].strip().lower()
-        return mime == b'application/json'
+            while data := await reader.read(65536):
+                if terminal:
+                    terminal.feed(data)
+                writer.write(data)
+                await writer.drain()
+                self.touch()
+            return terminal is not None and terminal.complete()
+        return terminal.complete() if terminal else mime == b'application/json'
 
     async def forward(self, reader, writer, head, active):
         upstream = None

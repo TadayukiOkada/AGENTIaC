@@ -41,6 +41,7 @@ test_example_site
 test_failures
 test_former_names
 test_front_stream_lifecycle
+test_gateway_admission
 test_gateway_aliases
 test_gateway_log
 test_gateway_ports

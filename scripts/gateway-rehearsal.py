@@ -66,6 +66,8 @@ class Worker(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers.get('content-length', 0))) or b'{}')
+        if STATE.get('protocol_probe'):
+            return self.protocol(request)
         if request.get('stream'):
             self.send_response(200)
             self.send_header('content-type', 'text/event-stream')
@@ -85,6 +87,45 @@ class Worker(BaseHTTPRequestHandler):
                     'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'hello there'},
                                  'finish_reason': 'stop'}],
                     'usage': {'prompt_tokens': 11, 'completion_tokens': 3, 'total_tokens': 14}})
+
+
+    def protocol(self, request):
+        STATE['worker_paths'].append(self.path)
+        self.send_response(200)
+        self.send_header('content-type', 'text/event-stream')
+        self.end_headers()
+        if self.path.endswith('/responses'):
+            response = {'id': 'resp_test', 'object': 'response', 'model': SERVED, 'created_at': 1,
+                        'status': 'completed', 'output': []}
+            events = [{'type': 'response.created', 'response': dict(response, status='in_progress')},
+                      {'type': 'response.completed', 'response': response}]
+        elif self.path.endswith('/messages'):
+            events = [{'type': 'message_start', 'message': {'id': 'msg_test', 'type': 'message', 'role': 'assistant',
+                       'content': [], 'model': SERVED, 'usage': {'input_tokens': 1, 'output_tokens': 0}}},
+                      {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None},
+                       'usage': {'output_tokens': 1}},
+                      {'type': 'message_stop'}]
+        elif self.path.endswith('/chat/completions'):
+            events = [{'id': '1', 'object': 'chat.completion.chunk', 'model': SERVED,
+                       'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
+                      for delta, finish in (({'content': 'probe'}, None), ({}, 'stop'))]
+            events.append('[DONE]')
+        else:
+            events = [{'id': '1', 'object': 'text_completion', 'model': SERVED,
+                       'choices': [{'index': 0, 'text': part, 'finish_reason': finish}]}
+                      for part, finish in (('probe', None), ('', 'stop'))]
+            events.append('[DONE]')
+        if STATE.get('truncate'):
+            events = events[:1]
+        decoder = STATE['decoder'](self.path)
+        for event in events:
+            formatted = event if isinstance(event, str) else json.dumps(event)
+            label = f"event: {event['type']}\n" if isinstance(event, dict) and 'type' in event else ''
+            piece = (label + f'data: {formatted}\n\n').encode()
+            self.wfile.write(piece)
+            self.wfile.flush()
+            decoder.feed(piece)
+        STATE['worker_terminal'].append(decoder.complete())
 
 
 CONFIG = """
@@ -120,7 +161,7 @@ def start_proxy(alias, base, key, declared, lines, port, workdir):
     # the proxy checks with the generated node tables, as the deployed gateway does since M3
     nodes = route.node_tables(yaml.safe_load((ROOT / 'gateway/config.yaml').read_text()), route.inventory_hosts())
     (workdir / 'nodes.json').write_text(json.dumps(nodes, indent=2, sort_keys=True) + '\n')
-    env = dict(os.environ, PYTHONPATH=str(CODE / 'gateway'), AGENTIAC_ROUTES=str(workdir / 'routes.json'),
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(CODE / "gateway"), str(CODE / "src"))), AGENTIAC_ROUTES=str(workdir / 'routes.json'),
                AGENTIAC_NODES=str(workdir / 'nodes.json'),
                LITELLM_MASTER_KEY='rehearsal-master', LITELLM_TASK_KEY='rehearsal-task', DO_NOT_TRACK='1', LITELLM_TELEMETRY='False',
                LITELLM_CODE_KEY='rehearsal-code', LITELLM_CODE_CLOUD_KEY='rehearsal-code-cloud',
@@ -176,11 +217,73 @@ CASES = (
 )
 
 
+def probe_protocols(port, alias, key):
+    """Capture paths and event types only. Keep prompts and responses out of the report."""
+    import httpx
+    sys.path.insert(0, str(CODE / 'gateway'))
+    from serving_ingress import TerminalEvents
+
+    inputs = {
+        'chat/completions': {'messages': [{'role': 'user', 'content': 'probe'}]},
+        'messages': {'messages': [{'role': 'user', 'content': 'probe'}], 'max_tokens': 16},
+        'responses': {'input': 'probe'},
+        'completions': {'prompt': 'probe', 'max_tokens': 16},
+    }
+    STATE.update(protocol_probe=True, report_identity=True, decoder=TerminalEvents)
+    complete = True
+    try:
+        for protocol, fields in inputs.items():
+            path = f'/v1/{protocol}'
+            for fault in (False, True):
+                STATE.update(worker_paths=[], worker_terminal=[], truncate=fault)
+                response = httpx.post(f'http://127.0.0.1:{port}{path}',
+                                      headers={'Authorization': f'Bearer {key}'}, timeout=25,
+                                      json={'model': alias, 'stream': True, **fields})
+                events = TerminalEvents(path)
+                events.feed(response.content)
+                proven = (response.status_code == 200
+                          and response.headers.get('content-type', '').startswith('text/event-stream')
+                          and events.complete())
+                worker = STATE['worker_terminal']
+                ok = proven != fault and worker == [not fault]
+                complete &= ok
+                labels = [line[7:].strip() for line in response.text.splitlines()
+                          if line.startswith('event: ') and re.fullmatch(r'[a-z_.]+', line[7:].strip())]
+                data_events = []
+                for line in response.text.splitlines():
+                    if not line.startswith('data: '):
+                        continue
+                    if line == 'data: [DONE]':
+                        data_events.append('done')
+                        continue
+                    try:
+                        item = json.loads(line[6:])
+                    except ValueError:
+                        data_events.append('invalid-json')
+                        continue
+                    kind = item.get('type')
+                    if isinstance(kind, str) and re.fullmatch(r'[a-z_.]+', kind):
+                        data_events.append(kind)
+                    elif item.get('error'):
+                        data_events.append('error')
+                    elif any(choice.get('finish_reason') is not None for choice in item.get('choices') or ()):
+                        data_events.append('finish-reason')
+                    else:
+                        data_events.append('data')
+                print(json.dumps({'events': labels, 'data_events': data_events, 'protocol': protocol, 'truncated': fault, 'status': response.status_code,
+                                  'worker_paths': STATE['worker_paths'], 'worker_terminal': worker,
+                                  'terminal': proven, 'ok': ok}))
+    finally:
+        STATE.update(protocol_probe=False, truncate=False)
+    return complete
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--alias', default='rehearsal-control')
     parser.add_argument('--task-key', action='store_true', help='exercise the restricted task credential and denials')
     parser.add_argument('--code-key', action='store_true', help="exercise the daily agent's code credentials and denials")
+    parser.add_argument('--conformance', action='store_true', help='probe four streaming protocols and early EOF')
     parser.add_argument('--worker-port', type=int, default=DEFAULT_WORKER_PORT)
     parser.add_argument('--proxy-port', type=int, default=DEFAULT_PROXY_PORT)
     args = parser.parse_args()
@@ -200,6 +303,9 @@ def main():
     lines, failures = [], []
     proc = start_proxy(alias, base, key, declared, lines, args.proxy_port, workdir)
     try:
+        if args.conformance:
+            key = 'rehearsal-task' if args.task_key else 'rehearsal-code' if args.code_key else 'rehearsal-master'
+            return 0 if probe_protocols(args.proxy_port, alias, key) else 1
         for name, identity, stream, want_status, want_text in CASES:
             STATE['report_identity'] = identity != 'absent'
             STATE['identity'] = ({'error': 'manifest unreadable: Permission denied'} if identity == 'unreadable'
@@ -246,12 +352,12 @@ def main():
             print(f'{"ok  " if ok else "FAIL"} code key refuses cloud alias ({status})')
             if not ok:
                 failures.append('code key cloud refusal')
-            # the throwaway config has no cloud model, so any status but 403 means the key policy let it through
+            # The shared cloud key is retired. Scoped grants are covered by the policy tests.
             status, _ = call(args.proxy_port, 'cloud-gpt-sol', 'rehearsal-code-cloud', False)
-            ok = status != 403
-            print(f'{"ok  " if ok else "FAIL"} code cloud key passes the key policy for the cloud alias ({status})')
+            ok = status == 403
+            print(f'{"ok  " if ok else "FAIL"} retired shared cloud credential is denied ({status})')
             if not ok:
-                failures.append('code cloud key cloud pass')
+                failures.append('retired shared cloud credential denial')
     finally:
         proc.terminate()
         try:
