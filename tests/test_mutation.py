@@ -1,4 +1,4 @@
-"""F05: one mutation lock; a second process is refused, a child of the holder is not, and every hold is journalled."""
+"""Serving-ownership and deployment crash recovery against isolated local processes."""
 import json
 import os
 from pathlib import Path
@@ -11,29 +11,42 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from agentiac import mutation  # noqa: E402
+from agentiac import mutation
 
-# A child process that tries to hold the lock and reports what happened; a flock taken twice in one process
-# would succeed, so contention is only real across processes.
 CHILD = '''
 import sys
+import time
 from agentiac import mutation
+
 root, operation, wait_s, hold_s = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
 try:
     with mutation.hold(root, operation, wait_s=wait_s):
-        import time; time.sleep(hold_s)
+        time.sleep(hold_s)
     print('held')
+except mutation.Unresolved as error:
+    print('unresolved', error.holder['operation'])
 except mutation.Busy as error:
     print('busy', error.holder.get('operation'))
 '''
 
-# `ops deploy` takes the lock and then replaces itself with ansible: the lock has to survive the exec.
-EXEC_HOLDER = '''
-import os, sys
+DEPLOY = '''
+import os
+import sys
 from agentiac import mutation
-extra = mutation.hold_for_exec(sys.argv[1], 'ops deploy')
-os.execvpe(sys.executable, [sys.executable, '-c', "print('held', flush=True); import time; time.sleep(1.5)"],
-           dict(os.environ, **extra))
+
+side_effect = """
+from pathlib import Path
+import sys
+import time
+
+root = Path.cwd()
+(root / 'ready').touch()
+deadline = time.monotonic() + 10
+while not (root / 'finish').exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+sys.exit(int(sys.argv[1]))
+"""
+sys.exit(mutation.supervise(sys.argv[1], 'ops deploy', [sys.executable, '-c', side_effect, sys.argv[2]], os.environ))
 '''
 
 
@@ -41,145 +54,158 @@ class MutationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = directory.name
-        self.addCleanup(os.environ.pop, mutation.HELD, None)
-        environment = mock.patch.dict(os.environ)  # these tests lock under their own root, and so do their children
-        self.addCleanup(environment.stop)
-        environment.start()
-        os.environ.pop(mutation.STATE_ROOT, None)
+        self.root = Path(directory.name)
 
-    def child_env(self, inherit_held=False):
-        env = {name: value for name, value in os.environ.items() if inherit_held or name != mutation.HELD}
-        env['PYTHONPATH'] = str(ROOT / 'src')
-        return env
+    @staticmethod
+    def environment(**extra):
+        return {**os.environ, 'PYTHONPATH': str(ROOT / 'src'), **extra}
 
-    def child(self, operation='child', wait_s=0.0, hold_s=0.0, inherit_held=False, wait=True):
-        argv = [sys.executable, '-c', CHILD, self.root, operation, str(wait_s), str(hold_s)]
-        if not wait:
-            return subprocess.Popen(argv, env=self.child_env(inherit_held), stdout=subprocess.PIPE, text=True)
-        return subprocess.run(argv, env=self.child_env(inherit_held), capture_output=True, text=True,
-                              timeout=30).stdout.strip()
+    def child(self, operation='child', wait_s=0, hold_s=0, *, wait=True, **extra):
+        argv = [sys.executable, '-c', CHILD, str(self.root), operation, str(wait_s), str(hold_s)]
+        if wait:
+            return subprocess.run(argv, env=self.environment(**extra), capture_output=True, text=True,
+                                  check=True, timeout=15).stdout.strip()
+        process = subprocess.Popen(argv, env=self.environment(**extra), stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop, process)
+        return process
+
+    @staticmethod
+    def stop(process):
+        if process.poll() is None:
+            process.kill()
+        process.communicate(timeout=10)
 
     def journal(self):
-        return [json.loads(line) for line in (Path(self.root) / mutation.JOURNAL).read_text().splitlines()]
+        return [json.loads(line) for line in (self.root / mutation.JOURNAL).read_text().splitlines()]
 
-    def test_a_second_process_is_refused_and_told_who_holds_the_lock(self):
-        with mutation.hold(self.root, 'claim worker-a'):
-            self.assertEqual(self.child(), 'busy claim worker-a')
-
-    def test_a_child_of_the_holder_does_not_take_the_lock_again(self):
-        with mutation.hold(self.root, 'claim worker-a'):
-            self.assertEqual(self.child(inherit_held=True), 'held')
-
-    def test_after_the_hold_the_environment_is_clean_and_the_lock_is_free(self):
-        with mutation.hold(self.root, 'first'):
-            self.assertTrue(os.environ.get(mutation.HELD))
-        self.assertNotIn(mutation.HELD, os.environ)
-        with mutation.hold(self.root, 'second'):
-            pass
-        self.assertEqual(self.child(), 'held')
-
-    def test_an_exception_propagates_is_journalled_as_failed_and_releases_the_lock(self):
-        with self.assertRaises(RuntimeError):
-            with mutation.hold(self.root, 'route set x'):
-                raise RuntimeError('boom')
-        self.assertEqual(self.journal()[-1]['event'], 'end')
-        self.assertIs(self.journal()[-1]['ok'], False)
-        self.assertNotIn(mutation.HELD, os.environ)
-        self.assertEqual(self.child(), 'held')
-
-    def test_the_journal_has_one_start_and_one_end_per_hold(self):
-        for operation in ('claim worker-b', 'release worker-b'):
-            with mutation.hold(self.root, operation):
-                pass
-        records = self.journal()
-        self.assertEqual([(r['operation'], r['event']) for r in records],
-                         [('claim worker-b', 'start'), ('claim worker-b', 'end'),
-                          ('release worker-b', 'start'), ('release worker-b', 'end')])
-        self.assertTrue(all(r['ok'] is True for r in records if r['event'] == 'end'))
-
-    def test_busy_carries_the_first_holders_operation(self):
-        holder = self.child('ops deploy', hold_s=1.5, wait=False)
-        self.addCleanup(holder.wait)
+    def eventually(self, predicate):
         deadline = time.monotonic() + 10
-        while not (Path(self.root) / mutation.LOCK).exists() or b'ops deploy' not in (Path(self.root) / mutation.LOCK).read_bytes():
-            self.assertLess(time.monotonic(), deadline, 'the child never took the lock')
-            time.sleep(0.05)
-        with self.assertRaises(mutation.Busy) as caught:
-            with mutation.hold(self.root, 'claim worker-a'):
-                pass
-        self.assertEqual(caught.exception.holder['operation'], 'ops deploy')
-        self.assertIn('ops deploy', str(caught.exception))
-
-    def test_the_actor_is_recorded_in_the_journal_and_the_lock_file(self):
-        self.assertEqual(mutation.actor({}), 'operator')
-        self.assertEqual(mutation.actor({'AGENTIAC_ACTOR': 'x'}), 'x')
-        with mutation.hold(self.root, 'claim worker-a', env={'AGENTIAC_ACTOR': 'x'}):
-            self.assertEqual(json.loads((Path(self.root) / mutation.LOCK).read_text())['actor'], 'x')
-        self.assertEqual(self.journal()[0]['actor'], 'x')
-
-    def test_a_waiting_hold_succeeds_when_the_holder_releases(self):
-        holder = self.child('reclaim', hold_s=0.3, wait=False)
-        self.addCleanup(holder.wait)
-        deadline = time.monotonic() + 10
-        while b'reclaim' not in ((Path(self.root) / mutation.LOCK).read_bytes()
-                                 if (Path(self.root) / mutation.LOCK).exists() else b''):
-            self.assertLess(time.monotonic(), deadline, 'the child never took the lock')
+        while not predicate():
+            self.assertLess(time.monotonic(), deadline, 'operation did not reach expected state')
             time.sleep(0.02)
-        with mutation.hold(self.root, 'recover', wait_s=3.0):
+
+    def start_deploy(self, code=0):
+        process = subprocess.Popen([sys.executable, '-c', DEPLOY, str(self.root), str(code)], env=self.environment())
+        self.addCleanup(self.stop, process)
+        self.eventually((self.root / 'ready').exists)
+        self.addCleanup((self.root / 'finish').touch)
+        return process
+
+    def test_forged_environment_cannot_avoid_lock_or_choose_another_state_root(self):
+        override = self.root / 'override'
+        with mutation.hold(self.root, 'claim worker-a'):
+            self.assertEqual(self.child(**{mutation.HELD: str(os.getpid()), mutation.STATE_ROOT: str(override)}),
+                             'busy claim worker-a')
+            self.assertFalse(override.exists())
+        self.assertEqual(self.child(**{mutation.HELD: 'forged'}), 'held')
+
+    def test_nested_ownership_is_root_and_lifetime_scoped(self):
+        with mutation.hold(self.root, 'claim worker-a') as owner:
+            mutation.require(self.root, owner)
+            with self.assertRaises(PermissionError):
+                mutation.require(self.root / 'other', owner)
+            with self.assertRaises(mutation.Busy):
+                with mutation.hold(self.root, 'route'):
+                    self.fail('a second open of the same lock must be excluded')
+        with self.assertRaises(PermissionError):
+            mutation.require(self.root, owner)
+
+    def test_wrong_inode_nonce_and_independent_open_are_refused(self):
+        with mutation.hold(self.root, 'claim worker-a') as owner, tempfile.TemporaryFile() as unrelated:
+            with self.assertRaises(PermissionError):
+                mutation._verify_descriptor(self.root, unrelated.fileno(), owner.pid, owner.nonce)
+            with self.assertRaises(PermissionError):
+                mutation._verify_descriptor(self.root, owner.fd, owner.pid, 'forged')
+            with (self.root / mutation.LOCK).open('r+') as separately_opened:
+                with self.assertRaises(BlockingIOError):
+                    mutation._verify_descriptor(self.root, separately_opened.fileno(), owner.pid, owner.nonce)
+
+    def test_validation_exception_is_terminal_and_releases_without_fencing(self):
+        with self.assertRaises(ValueError):
+            with mutation.hold(self.root, 'route set x'):
+                raise ValueError('validation failed')
+        end = self.journal()[-1]
+        self.assertEqual((end['event'], end['ok'], end['outcome'], end['residual']), ('end', False, 'failed', []))
+        self.assertEqual(self.child(), 'held')
+
+    def test_the_journal_keeps_existing_fields_and_one_start_and_end(self):
+        with mutation.hold(self.root, 'claim worker-b', env={'AGENTIAC_ACTOR': 'fixture'}) as owner:
+            self.assertEqual(json.loads((self.root / mutation.LOCK).read_text())['operation'], 'claim worker-b')
+            owner.begin()
+        start, end = self.journal()
+        self.assertEqual((start['event'], end['event']), ('start', 'end'))
+        self.assertEqual((start['actor'], end['actor']), ('fixture', 'fixture'))
+        self.assertEqual(start['id'], end['id'])
+        self.assertEqual((end['ok'], end['outcome'], end['residual']), (True, 'succeeded', []))
+        self.assertFalse((self.root / mutation.INTENT).exists())
+
+    def test_waiting_process_acquires_after_holder_releases(self):
+        holder = self.child('reclaim', hold_s=0.4, wait=False)
+        lock = self.root / mutation.LOCK
+        self.eventually(lambda: lock.exists() and b'reclaim' in lock.read_bytes())
+        with mutation.hold(self.root, 'recover', wait_s=3):
             pass
         self.assertEqual(holder.communicate(timeout=10)[0].strip(), 'held')
 
-    def test_hold_or_exit_names_the_holder_in_the_message(self):
-        holder = self.child('ops deploy', hold_s=1.5, wait=False)
-        self.addCleanup(holder.wait)
-        deadline = time.monotonic() + 10
-        while b'ops deploy' not in ((Path(self.root) / mutation.LOCK).read_bytes()
-                                    if (Path(self.root) / mutation.LOCK).exists() else b''):
-            self.assertLess(time.monotonic(), deadline, 'the child never took the lock')
-            time.sleep(0.05)
-        with self.assertRaises(SystemExit) as caught:
-            with mutation.hold_or_exit(self.root, 'claim worker-a'):
-                pass
-        self.assertIn('ops deploy', str(caught.exception.code))
-        self.assertIn('run this command again', str(caught.exception.code))
+    def test_busy_error_names_the_holder(self):
+        with mutation.hold(self.root, 'ops deploy'):
+            with self.assertRaisesRegex(SystemExit, 'ops deploy'):
+                with mutation.hold_or_exit(self.root, 'claim worker-a'):
+                    self.fail('lock must exclude another operation')
 
-    def test_a_lock_taken_for_exec_lasts_until_the_execed_program_exits(self):
-        holder = subprocess.Popen([sys.executable, '-c', EXEC_HOLDER, self.root], env=self.child_env(),
-                                  stdout=subprocess.PIPE, text=True)
-        self.addCleanup(holder.wait)
-        self.assertEqual(holder.stdout.readline().strip(), 'held')  # printed by the program it exec'd into
-        with self.assertRaises(mutation.Busy) as caught:
-            with mutation.hold(self.root, 'x'):
-                pass
-        self.assertEqual(caught.exception.holder['operation'], 'ops deploy')
+    def test_deploy_holds_until_child_exits_and_records_terminal_success(self):
+        process = self.start_deploy()
         self.assertEqual(self.child(), 'busy ops deploy')
-        holder.wait(timeout=10)
-        holder.stdout.close()
-        with mutation.hold(self.root, 'x'):  # the kernel released the lock when the program exited
+        self.assertTrue((self.root / mutation.INTENT).is_file())
+        (self.root / 'finish').touch()
+        self.assertEqual(process.wait(timeout=10), 0)
+        end = self.journal()[-1]
+        self.assertEqual((end['operation'], end['event'], end['outcome']), ('ops deploy', 'end', 'succeeded'))
+        self.assertEqual(self.child(), 'held')
+
+    def test_nonzero_exit_is_journalled_and_keeps_uncertain_remote_work_fenced(self):
+        process = self.start_deploy(code=9)
+        (self.root / 'finish').touch()
+        self.assertEqual(process.wait(timeout=10), 9)
+        end = self.journal()[-1]
+        self.assertEqual((end['ok'], end['returncode'], end['outcome']), (False, 9, 'uncertain'))
+        self.assertEqual(end['residual'][0]['state'], 'unconfirmed')
+        self.assertEqual(self.child(), 'unresolved ops deploy')
+
+    def test_killed_monitor_cannot_release_live_child_or_clear_unconfirmed_intent(self):
+        process = self.start_deploy()
+        process.kill()
+        self.assertLess(process.wait(timeout=10), 0)
+        self.assertEqual(self.child(), 'busy ops deploy')
+        intent = json.loads((self.root / mutation.INTENT).read_text())
+        with self.assertRaises(mutation.Busy):
+            mutation.reconcile(self.root, intent['id'])
+        (self.root / 'finish').touch()
+        self.eventually(lambda: self.child() == 'unresolved ops deploy')
+        self.assertEqual([row['event'] for row in self.journal()], ['start'])
+        with self.assertRaises(ValueError):
+            mutation.reconcile(self.root, 'wrong-intent')
+        mutation.reconcile(self.root, intent['id'])
+        self.assertEqual(self.journal()[-1]['reconciled_intent'], intent['id'])
+        self.assertEqual(self.child(), 'held')
+
+    def test_missing_program_has_no_remote_work_or_residual(self):
+        with self.assertRaises(FileNotFoundError):
+            mutation.supervise(self.root, 'ops deploy', [str(self.root / 'missing')], self.environment())
+        self.assertEqual(self.journal()[-1]['outcome'], 'failed')
+        self.assertEqual(self.child(), 'held')
+
+    def test_corrupt_intent_is_never_interpreted_as_no_work(self):
+        with mutation.hold(self.root, 'setup'):
             pass
-        deploy = [record['event'] for record in self.journal() if record['operation'] == 'ops deploy']
-        self.assertEqual(deploy, ['start'])
+        (self.root / mutation.INTENT).write_text('{')
+        with self.assertRaises(mutation.Unresolved):
+            with mutation.hold(self.root, 'recover'):
+                self.fail('a corrupt intent must fence mutations')
 
-    def test_a_process_started_by_a_holder_takes_no_lock_for_exec(self):
-        with mutation.hold(self.root, 'claim worker-a'):
-            self.assertEqual(mutation.hold_for_exec(self.root, 'ops deploy'), {})
-        self.assertEqual([r['operation'] for r in self.journal()], ['claim worker-a', 'claim worker-a'])
-
-    def test_the_state_root_is_the_given_root_unless_the_variable_names_another(self):
+    def test_legacy_claim_record_test_seam_retains_its_mapping(self):
         self.assertEqual(mutation.state_root('/x', {}), Path('/x'))
-        self.assertEqual(mutation.state_root('/x', {mutation.STATE_ROOT: ''}), Path('/x'))
         self.assertEqual(mutation.state_root('/x', {mutation.STATE_ROOT: '/y'}), Path('/y'))
-
-    def test_a_redirected_hold_locks_and_journals_under_the_override_only(self):
-        with tempfile.TemporaryDirectory() as elsewhere:
-            os.environ[mutation.STATE_ROOT] = elsewhere
-            with mutation.hold(self.root, 'claim worker-a'):
-                self.assertEqual(json.loads((Path(elsewhere) / mutation.LOCK).read_text())['operation'], 'claim worker-a')
-                self.assertEqual(self.child(), 'busy claim worker-a')  # the child inherits the variable: same lock
-            records = [json.loads(line) for line in (Path(elsewhere) / mutation.JOURNAL).read_text().splitlines()]
-            self.assertEqual([r['event'] for r in records], ['start', 'end'])
-            self.assertEqual(os.listdir(self.root), [])
 
 
 if __name__ == '__main__':

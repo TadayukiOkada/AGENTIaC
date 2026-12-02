@@ -779,7 +779,7 @@ def weight_guard(name, host, backend):
                          f'{cli_name()} ops prepare {name} --backend {backend}')
 
 
-def claim(name, host, switch, idle_minutes, warm_now, backend=None, context=None, engine_options=None, by='claim'):
+def claim(name, host, switch, idle_minutes, warm_now, backend=None, context=None, engine_options=None, by='claim', *, owner=None):
     if backend is not None and not serves_strata(host) and manifest_service(name, backend) is None and not serves_tensorfold(name, host, backend):
         raise SystemExit(undeclared_backend(name, host, backend))
     if serves_tensorfold(name, host, backend):
@@ -806,7 +806,10 @@ def claim(name, host, switch, idle_minutes, warm_now, backend=None, context=None
         # - and which shapes are not checked yet - is the guard's own answer, not a condition written here.
         weight_guard(name, host, backend)
     if switch:
-        claimed_target(name, backend, context)  # refuse before anything starts
+        mutation.require(ROOT, owner)
+        selected = claimed_target(name, backend, context)  # refuse before anything starts
+    if owner is not None:
+        owner.begin()
     enable_ondemand(name, host, idle_minutes, backend, context, engine_options=engine_options)
     start_tunnel(name, host)
     # a claim that installed a front is a claim even when the first load fails, so the record precedes the warm (D2.2)
@@ -819,10 +822,10 @@ def claim(name, host, switch, idle_minutes, warm_now, backend=None, context=None
     if warm_now:
         warm(name, host)
     if switch:
-        subprocess.run([sys.executable, str(CODE / 'scripts/route.py'), 'set', claimed_target(name, backend, context)], check=True)
+        route.set_owned(selected, owner)
 
 
-def reclaim(inventory):
+def reclaim(inventory, *, owner=None):
     """Serve the current local-coder target again; its route entry says what it serves."""
     spec = json.loads(route.ROUTES.read_text())['targets'][route.current()]
     host = inventory[spec['node']]
@@ -830,15 +833,20 @@ def reclaim(inventory):
         raise SystemExit(f"{spec['node']} is not an on-demand host; use {cli_name()} ops start")
     backend = spec.get('backend')  # what the target declares is what the claim must serve (IP-02, T4.1)
     claim(spec['node'], host, False, host['idle_unload_minutes'], True, backend, spec['context_window'] if backend else None,
-          by='reclaim')
+          by='reclaim', owner=owner)
 
 
-def release(name, host):
+def release(name, host, *, owner=None):
+    if owner is None:
+        with mutation.hold_or_exit(ROOT, f'release {name}') as owned:
+            return release(name, host, owner=owned)
+    mutation.require(ROOT, owner)
     if route.current() in targets_on(name):
         default = json.loads(route.ROUTES.read_text())['default']
         if default in targets_on(name):
             raise SystemExit('the default local-coder target is on this host; change gateway/local-coder.json first')
-        subprocess.run([sys.executable, str(CODE / 'scripts/route.py'), 'set', default], check=True)
+        route.set_owned(default, owner)
+    owner.begin()
     script = RELEASE % (CONTROL_SCOPE if host.get('ansible_connection') == 'local' else WORKER_SCOPE)
     remote = on_host(host, ['bash', '-s'], input=script, timeout=300)
     if remote.returncode:
@@ -878,9 +886,11 @@ def main():
             code, status = ondemand_call(name, inventory[name], 'GET', 'status', timeout=10)
             print(json.dumps({'host': name, **(status if code == 200 else {'state': 'not on demand', 'http': code})}))
         return
+    if args.action in ('claim', 'reclaim', 'release'):
+        mutation.discard_test_environment()
     if args.action == 'reclaim':
-        with mutation.hold_or_exit(ROOT, 'reclaim'):
-            reclaim(inventory)
+        with mutation.hold_or_exit(ROOT, 'reclaim') as owner:
+            reclaim(inventory, owner=owner)
         return
     if args.action == 'warm' and not args.node:
         args.node = json.loads(route.ROUTES.read_text())['targets'][route.current()]['node']
@@ -892,9 +902,9 @@ def main():
             parser.error('--context needs --backend')
         if args.engine_option and not args.backend:
             parser.error('--engine-option needs --backend: an engine option is checked against that manifest')
-        with mutation.hold_or_exit(ROOT, f'claim {args.node}'):
+        with mutation.hold_or_exit(ROOT, f'claim {args.node}') as owner:
             claim(args.node, host, args.route, host['idle_unload_minutes'] if args.idle is None else args.idle,
-                  not args.no_warm, args.backend, args.context, args.engine_option)
+                  not args.no_warm, args.backend, args.context, args.engine_option, owner=owner)
     elif args.action == 'warm':
         warm(args.node, host)
     elif args.action == 'unload':
@@ -903,8 +913,8 @@ def main():
         if code != 200:
             raise SystemExit(1)
     else:
-        with mutation.hold_or_exit(ROOT, f'release {args.node}'):
-            release(args.node, host)
+        with mutation.hold_or_exit(ROOT, f'release {args.node}') as owner:
+            release(args.node, host, owner=owner)
 
 
 if __name__ == '__main__':

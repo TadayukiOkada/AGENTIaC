@@ -235,6 +235,10 @@ def thin_target(target):
     return retire.thin_ledger(declared.load(ROOT).retention, spec['node'], spec.get('backend'))
 
 
+class RouteUnchanged(SystemExit):
+    """The previous route was restored and the gateway answered again."""
+
+
 def switch_to(target):
     """Point local-coder at TARGET; a gateway that does not come back gets the previous route again."""
     target = route_aliases.resolve_target(json.loads(ROUTES.read_text()), target)
@@ -250,11 +254,29 @@ def switch_to(target):
             restart()
         except (OSError, RuntimeError, subprocess.CalledProcessError) as second:
             raise SystemExit(f'gateway is down: route restored to {previous} but it did not restart ({second})')
-        raise SystemExit(f'route unchanged: still {previous}')
+        raise RouteUnchanged(f'route unchanged: still {previous}')
     record('gateway')
     with (OUT / 'route-log.jsonl').open('a') as log:
         log.write(json.dumps({'time': datetime.datetime.now(datetime.timezone.utc).isoformat(),
                               'from': previous, 'to': target}) + '\n')
+
+
+def set_owned(target, owner):
+    """Apply a route through the capability of the enclosing serving mutation."""
+    mutation.require(ROOT, owner)
+    target = route_aliases.resolve_target(json.loads(ROUTES.read_text()), target)
+    block = thin_target(target)
+    if block:
+        raise SystemExit(f'route unchanged: {block}')
+    nested = owner.armed
+    owner.begin()
+    try:
+        switch_to(target)
+    except RouteUnchanged:
+        if not nested:
+            owner.settled()
+        raise
+    print(json.dumps({'local-coder': target}))
 
 
 def main():
@@ -284,12 +306,8 @@ def main():
         record_deploy()
     else:
         args.target = route_aliases.resolve_target(json.loads(ROUTES.read_text()), args.target)
-        with mutation.hold_or_exit(ROOT, f'route {args.target}'):
-            block = thin_target(args.target)
-            if block:
-                raise SystemExit(f'route unchanged: {block}')
-            switch_to(args.target)
-        print(json.dumps({'local-coder': args.target}))
+        with mutation.hold_or_exit(ROOT, f'route {args.target}') as owner:
+            set_owned(args.target, owner)
 
 
 if __name__ == '__main__':

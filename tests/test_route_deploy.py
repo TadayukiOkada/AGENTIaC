@@ -132,7 +132,8 @@ class SetLockTests(unittest.TestCase):
         with mock.patch.object(sys, 'argv', ['route.py', 'set', target]), \
              mock.patch.object(route, 'thin_target', return_value=None), \
              mock.patch.object(route, 'switch_to') as switch_to, \
-             mock.patch.object(route.mutation, 'hold_or_exit', hold), mock.patch('builtins.print'):
+             mock.patch.object(route.mutation, 'hold_or_exit', hold), \
+             mock.patch.object(route.mutation, 'require'), mock.patch('builtins.print'):
             try:
                 route.main()
             except SystemExit as refusal:
@@ -169,3 +170,40 @@ class SourceListTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NestedRouteOwnershipTests(Checkout):
+    def test_nested_route_reuses_outer_owner_without_creating_a_second_journal_entry(self):
+        with mock.patch.object(route, 'thin_target', return_value=None), \
+                mock.patch.object(route, 'switch_to') as switch, mock.patch('builtins.print'):
+            with route.mutation.hold(self.root, 'claim fixture') as owner:
+                route.set_owned('b', owner)
+                self.assertTrue((self.root / route.mutation.INTENT).exists())
+            switch.assert_called_once_with('b')
+            with self.assertRaises(PermissionError):
+                route.set_owned('b', owner)
+        rows = [json.loads(line) for line in (self.root / route.mutation.JOURNAL).read_text().splitlines()]
+        self.assertEqual([(row['operation'], row['event']) for row in rows],
+                         [('claim fixture', 'start'), ('claim fixture', 'end')])
+        self.assertFalse((self.root / route.mutation.INTENT).exists())
+
+    def test_confirmed_standalone_rollback_records_a_failure_without_fencing(self):
+        with mock.patch.object(route, 'thin_target', return_value=None), \
+                mock.patch.object(route, 'switch_to', side_effect=route.RouteUnchanged('restored')):
+            with self.assertRaises(route.RouteUnchanged):
+                with route.mutation.hold(self.root, 'route b') as owner:
+                    route.set_owned('b', owner)
+        result = json.loads((self.root / route.mutation.JOURNAL).read_text().splitlines()[-1])
+        self.assertEqual((result['outcome'], result['residual']), ('failed', []))
+        self.assertFalse((self.root / route.mutation.INTENT).exists())
+
+    def test_route_rollback_does_not_clear_unconfirmed_outer_claim(self):
+        with mock.patch.object(route, 'thin_target', return_value=None), \
+                mock.patch.object(route, 'switch_to', side_effect=route.RouteUnchanged('restored')):
+            with self.assertRaises(route.RouteUnchanged):
+                with route.mutation.hold(self.root, 'claim fixture') as owner:
+                    owner.begin()
+                    route.set_owned('b', owner)
+        result = json.loads((self.root / route.mutation.JOURNAL).read_text().splitlines()[-1])
+        self.assertEqual(result['outcome'], 'uncertain')
+        self.assertTrue((self.root / route.mutation.INTENT).exists())

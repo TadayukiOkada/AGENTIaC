@@ -30,10 +30,10 @@ STRATA_BACKEND = next(spec['backend'] for spec in TARGETS.values() if spec['node
 def planned(*argv):
     """The argv the command would exec, without running it (and without taking the lock `ops deploy` takes)."""
     with patch.object(command, 'run', side_effect=lambda plan: plan) as run, \
-            patch.object(command.mutation, 'hold_for_exec', return_value={}), \
+            patch.object(command.mutation, 'supervise', return_value=0) as supervise, \
             patch.object(command, 'check_core_pin'):
         command.main(list(argv))
-    return run.call_args.args[0]
+    return supervise.call_args.args[2] if supervise.called else run.call_args.args[0]
 
 
 def tail(plan):
@@ -186,47 +186,57 @@ class PassThroughTests(unittest.TestCase):
 
 
 class DeployLockTests(unittest.TestCase):
-    """`ops deploy` holds the mutation lock for the whole ansible run; `--check` changes nothing and takes none (T2.6)."""
+    """Mutating deploys are supervised, while check mode remains a plain pass-through."""
 
-    def deploy(self, *options, held=None, busy=None):
-        held = {command.mutation.HELD: '1'} if held is None else held
+    def deploy(self, *options, returncode=0):
         with patch.object(command, 'run') as run, \
-                patch.object(command.mutation, 'hold_for_exec', return_value=held, side_effect=busy) as hold, \
+                patch.object(command.mutation, 'supervise', return_value=returncode) as supervise, \
                 patch.object(command, 'check_core_pin'):
-            command.main(['ops', 'deploy', *options])
-        return run, hold
+            result = command.main(['ops', 'deploy', *options])
+        return run, supervise, result
 
-    def test_a_deploy_takes_the_lock_and_hands_it_to_ansible(self):
-        run, hold = self.deploy()
-        hold.assert_called_once_with(command.ROOT, 'ops deploy')
-        plan, extra = run.call_args.args
+    def test_a_deploy_passes_the_playbook_to_the_supervisor_and_returns_its_status(self):
+        run, supervise, result = self.deploy(returncode=7)
+        run.assert_not_called()
+        root, operation, plan, environment = supervise.call_args.args
+        self.assertEqual((root, operation, result), (command.ROOT, 'ops deploy', 7))
         self.assertEqual(plan[3:], [str(command.CODE / 'infra/control.yml')])
-        self.assertEqual(extra, {command.mutation.HELD: '1'})
 
-    def test_a_check_takes_no_lock(self):
-        run, hold = self.deploy('--check')
-        hold.assert_not_called()
+    def test_a_check_uses_the_read_only_pass_through_and_takes_no_lock(self):
+        run, supervise, _ = self.deploy('--check')
+        supervise.assert_not_called()
         self.assertEqual(run.call_args.args[0][3:], [str(command.CODE / 'infra/control.yml'), '--check', '--diff'])
 
-    def test_a_deploy_started_by_a_holder_adds_nothing(self):
-        run, hold = self.deploy(held={})
-        self.assertEqual(len(run.call_args.args), 1)
+    def test_a_partial_deploy_records_the_selected_part(self):
+        _, supervise, _ = self.deploy('--only', 'gateway')
+        self.assertEqual(supervise.call_args.args[1], 'ops deploy gateway')
 
     def test_a_busy_lock_refuses_the_deploy_and_names_the_holder(self):
         busy = command.mutation.Busy({'operation': 'claim worker-a', 'pid': 7})
-        with patch.object(command, 'run') as run, patch.object(command.mutation, 'hold_for_exec', side_effect=busy), \
-                self.assertRaises(SystemExit) as refused:
+        with patch.object(command, 'run') as run, \
+                patch.object(command.mutation, 'supervise', side_effect=busy), \
+                patch.object(command, 'check_core_pin'), self.assertRaises(SystemExit) as refused:
             command.main(['ops', 'deploy'])
         run.assert_not_called()
         self.assertIn('claim worker-a', str(refused.exception.code))
         self.assertIn('deploy again', str(refused.exception.code))
 
-    def test_run_adds_the_handed_over_environment(self):
-        with patch.object(command.os, 'chdir'), patch.object(command.os, 'execvpe') as execvpe:
-            command.run(['true'], {command.mutation.HELD: '1'})
+    def test_run_strips_obsolete_authority_and_state_override_from_children(self):
+        with patch.object(command.os, 'chdir'), patch.object(command.os, 'execvpe') as execvpe, \
+                patch.dict(command.os.environ, {command.mutation.HELD: '1', command.mutation.STATE_ROOT: '/fixture'}):
             command.run(['true'])
-        self.assertEqual(execvpe.call_args_list[0].args[2][command.mutation.HELD], '1')
-        self.assertNotIn(command.mutation.HELD, execvpe.call_args_list[1].args[2])
+        env = execvpe.call_args.args[2]
+        self.assertNotIn(command.mutation.HELD, env)
+        self.assertNotIn(command.mutation.STATE_ROOT, env)
+
+    def test_reconciliation_requires_explicit_confirmation(self):
+        with patch.object(command.mutation, 'reconcile') as reconcile, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                command.main(['ops', 'reconcile-mutation', 'fixture-intent'])
+            reconcile.assert_not_called()
+            self.assertEqual(command.main(['ops', 'reconcile-mutation', 'fixture-intent', '--confirmed']), 0)
+            reconcile.assert_called_once_with(command.ROOT, 'fixture-intent')
 
 
 class CorePinDeployTests(unittest.TestCase):
@@ -289,12 +299,13 @@ class CorePinDeployTests(unittest.TestCase):
         parser, nodes = command.build_parser(), command.inventory()
         with patch.object(command, 'ROOT', self.site), patch.object(command, 'build_parser', return_value=parser), \
                 patch.object(command, 'inventory', return_value=nodes), \
-                patch.object(command, 'run') as run, patch.object(command.mutation, 'hold_for_exec', return_value={}):
+                patch.object(command, 'run') as run, patch.object(command.mutation, 'supervise', return_value=0) as supervise:
             with self.assertRaisesRegex(SystemExit, 'core/ has uncommitted changes'):
                 command.main(['ops', 'deploy'])
             run.assert_not_called()
             command.main(['ops', 'deploy', '--allow-dirty'])
-            self.assertEqual(run.call_count, 1)
+            run.assert_not_called()
+            self.assertEqual(supervise.call_count, 1)
         command.record_deploy(self.site)
         self.assertTrue(json.loads((self.site / 'artifacts/deployed.json').read_text())['dirty'])
 
@@ -304,12 +315,13 @@ class CorePinDeployTests(unittest.TestCase):
         parser, nodes = command.build_parser(), command.inventory()
         with patch.object(command, 'ROOT', self.site), patch.object(command, 'build_parser', return_value=parser), \
                 patch.object(command, 'inventory', return_value=nodes), \
-                patch.object(command, 'run') as run, patch.object(command.mutation, 'hold_for_exec', return_value={}):
+                patch.object(command, 'run') as run, patch.object(command.mutation, 'supervise', return_value=0) as supervise:
             with self.assertRaisesRegex(SystemExit, f'core/ is at {second[:8]}, not the pinned {first[:8]}'):
                 command.main(['ops', 'deploy'])
             run.assert_not_called()
             command.main(['ops', 'deploy', '--allow-dirty'])
-            self.assertEqual(run.call_count, 1)
+            run.assert_not_called()
+            self.assertEqual(supervise.call_count, 1)
 
 
 class StatusTests(unittest.TestCase):
