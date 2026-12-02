@@ -26,12 +26,14 @@ release moves local-coder away from the host first, then stops the on-demand
         are never touched.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -892,6 +894,80 @@ def _release_owned(name, host, owner):
     print(json.dumps({'released': name, 'left': left, 'gpu_apps_not_ours_to_stop': report['gpu_apps']}))
     if left:
         raise SystemExit(1)
+
+
+def calibration_host(name, permit):
+    """Resolve an explicitly dedicated, previously claimed worker."""
+    host = hosts().get(name)
+    claim = claims.read(ROOT, name) if host and host.get('borrowed') else None
+    if (not host or host.get('calibration_dedicated') is not True or not host.get('borrowed') or not claim
+            or host.get('ansible_connection') == 'local' or serves_strata(host) or serves_tensorfold(name, host, None)
+            or permit.endpoint != name or not claim.get('claimed_at')
+            or claim.get('backend') != host.get('default_profile')):
+        raise ValueError('calibration requires an explicitly dedicated llama.cpp worker and a matching claim')
+    routes = json.loads(route.ROUTES.read_text())
+    if any(spec.get('node') == name for spec in routes['targets'].values()):
+        raise ValueError('dedicated calibration worker is still declared as a normal route target')
+    port = host.get('calibration_port')
+    if type(port) is not int or not 1024 <= port <= 65535 or port in (
+            host.get('backend_port'), host.get('ondemand_backend_port')):
+        raise ValueError('calibration requires a separate loopback port')
+    return host, claim
+
+
+@contextlib.contextmanager
+def calibration_session(name, permit, credential, concurrency, local_port, claim_revision):
+    """Hold the remote one-shot process open through the SSH input channel."""
+    from agentiac.serving.drivers import sha256
+
+    with mutation.hold(ROOT, f'calibrate {name}') as owner:
+        host, claim = calibration_host(name, permit)
+        if claim['claimed_at'] != claim_revision:
+            raise ValueError('worker claim changed after calibration was selected')
+        engine = sha256(host.get('calibration_engine_sha256'))
+        root = host['project_root']
+        script = f'{root}/scripts/serve-profile.py'
+        probe = on_host(host, ['sha256sum', '--', shlex.quote(script)], timeout=10)
+        expected = hashlib.sha256((CODE / 'scripts/serve-profile.py').read_bytes()).hexdigest()
+        if probe.returncode or not probe.stdout.startswith(expected + ' '):
+            raise ValueError('the worker launcher does not match this checkout')
+        unit = f'{PREFIX}-inference'
+        for serving in (unit, PROXY):
+            status = on_host(host, ['systemctl', 'show', '-p', 'ActiveState', '--value', serving], timeout=10)
+            if status.returncode or status.stdout.strip() != 'inactive':
+                raise ValueError('dedicated worker still has a normal serving process')
+        if (time.time() >= permit.expires_at or permit.credential_digest != hashlib.sha256(credential.encode()).hexdigest()
+                or type(concurrency) is not int or not 1 <= concurrency <= permit.max_concurrency):
+            raise ValueError('calibration launch is outside the permit')
+        payload = {**permit.__dict__, 'credential': credential, 'concurrency': concurrency,
+                   'port': host['calibration_port'], 'engine_digest': engine}
+        command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
+                   '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=2',
+                   '-L', f"127.0.0.1:{local_port}:127.0.0.1:{host['calibration_port']}", login(host),
+                   shlex.join(['/usr/bin/python3', script, '--calibrate', root])]
+        owner.begin()
+        owner.failed()
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, text=True) as session:
+            try:
+                session.stdin.write(json.dumps(payload) + '\n')
+                session.stdin.flush()
+                yield session
+            finally:
+                session.stdin.close()
+                try:
+                    session.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    session.terminate()
+                    try:
+                        session.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        session.kill()
+                        session.wait()
+                if session.returncode == 0:
+                    owner.settled()
+                else:
+                    raise RuntimeError('remote calibration cleanup could not be confirmed')
 
 
 def main():

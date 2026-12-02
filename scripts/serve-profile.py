@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Launch only verified project model in resource-limited, read-only Docker runtime."""
 import argparse
+import hashlib
+import hmac
+import math
+import re
+import threading
 import grp
 import json
 import os
@@ -22,7 +27,7 @@ def gpu_used_mib():
     return sum(int(line) for line in output.split())
 
 
-def command(root, p, node, image, cors_origin=None, container=None):
+def command(root, p, node, image, cors_origin=None, container=None, *, calibration=None):
     b = p['backend']
     arch = node['cuda_arch']
     backend = root / 'backends' / ('llama-' + b['revision']) / ('runtime-sm' + arch)
@@ -39,6 +44,8 @@ def command(root, p, node, image, cors_origin=None, container=None):
     configured=int(node['memory_limit'].removesuffix('G'))*1024**3
     budget=min(configured,int(mem['MemAvailable']-0.20*mem['MemTotal']))
     if budget<=0:raise RuntimeError('no inference budget after host headroom reserve')
+    if calibration is not None and mem['MemAvailable'] < calibration['memory_floor_bytes']:
+        raise RuntimeError('calibration memory floor is unavailable')
     if available < node['min_available_gib'] * 1024**2:
         raise RuntimeError('insufficient available host memory; existing workloads preserved')
     if os.getloadavg()[0] > node['max_load']:
@@ -49,6 +56,8 @@ def command(root, p, node, image, cors_origin=None, container=None):
             raise RuntimeError(f'GPU in use by another workload ({used} MiB); existing workloads preserved')
     # Resolve a pinned local image ID before launch; never pull a moving tag at startup.
     inspected = json.loads(subprocess.check_output(['docker', 'image', 'inspect', image]))[0]
+    slots = b['slots'] if calibration is None else calibration['concurrency']
+    key_path = root / 'api.key' if calibration is None else calibration['key_path']
     argv = ['docker', 'run', '--rm', *(['--name', container] if container else []),
             '--label', 'io.agent-infra.owner=agent-infra', '--label', 'io.agent-infra.profile=' + p['id'],
             '-e', 'NVIDIA_VISIBLE_DEVICES=all', '-e', 'NVIDIA_DRIVER_CAPABILITIES=compute,utility',
@@ -57,7 +66,7 @@ def command(root, p, node, image, cors_origin=None, container=None):
             '--memory', str(budget), '--memory-swap', str(budget),
             '--cpus', str(node['cpus']), '--pids-limit', '512', '--shm-size', '256m',
             '-p', f"127.0.0.1:{node['port']}:8080",
-            '-v', f'{root / "api.key"}:/run/secrets/api.key:ro',
+            '-v', f'{key_path}:/run/secrets/api.key:ro',
             '-v', f'{backend}:/backend:ro', '-v', f'{weights}:/models:ro',
             '-v', f"{node['cuda_lib']}:/cuda-runtime:ro",
             '-e', 'LD_LIBRARY_PATH=/backend:/cuda-runtime']
@@ -74,7 +83,7 @@ def command(root, p, node, image, cors_origin=None, container=None):
              '--alias', p['id'], '--api-key-file', '/run/secrets/api.key',
              *(['--cors-origins', cors_origin] if cors_origin else []),
              '--host', '0.0.0.0', '--port', '8080', '-ngl', '999',
-             '-c', str(b['context'] * b['slots']), '--parallel', str(b['slots']),
+             '-c', str(b['context'] * slots), '--parallel', str(slots),
              '--kv-unified', '--kv-unified-per-slot', str(b['context']),
              '-b', str(b['batch']), '-ub', str(b['ubatch']), '-fa', 'on',
              '--cache-ram', str(b['cache_ram_mib']), '--ctx-checkpoints', '4',
@@ -140,21 +149,103 @@ def serve_observed(root, node, container, argv, proof):
             return code if code >= 0 else 128 - code
 
 
+def calibration_request(payload, raw, node, now):
+    """Validate an authenticated controller's one-shot launch envelope."""
+    if not isinstance(payload, dict):
+        raise ValueError('invalid calibration envelope')
+    key = payload.get('credential')
+    digest = payload.get('credential_digest')
+    expires = payload.get('expires_at')
+    issued = payload.get('issued_at')
+    cap = payload.get('max_concurrency')
+    slots = payload.get('concurrency')
+    port = payload.get('port')
+    floor = payload.get('memory_floor_bytes')
+    if (not isinstance(key, str) or not re.fullmatch(r'[!-~]{32,256}', key)
+            or not isinstance(digest, str) or not hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), digest)
+            or payload.get('profile_digest') != hashlib.sha256(raw).hexdigest()
+            or type(issued) not in (int, float) or type(expires) not in (int, float)
+            or not math.isfinite(issued) or not math.isfinite(expires)
+            or not issued <= now < expires <= issued + 900
+            or type(cap) is not int or cap not in (2, 4) or type(slots) is not int or not 1 <= slots <= cap
+            or type(port) is not int or not 1024 <= port <= 65535 or port == node['port']
+            or type(floor) is not int or floor <= 0):
+        raise ValueError('calibration launch is outside the approved envelope')
+    return payload
+
+
+def serve_calibration(root, raw, profile, node):
+    import fcntl
+    import uuid
+
+    payload = calibration_request(json.loads(sys.stdin.readline(16384)), raw, node, time.time())
+    if hmac.compare_digest(payload['credential'], (root / 'api.key').read_text().strip()):
+        raise ValueError('calibration requires a key distinct from normal serving')
+    backend = profile['backend']
+    engine = root / 'backends' / ('llama-' + backend['revision']) / ('runtime-sm' + node['cuda_arch']) / 'llama-server'
+    if load_receipt.file_digest(engine) != payload.get('engine_digest'):
+        raise ValueError('calibration engine differs from the pinned artifact')
+    if backend.get('extra_args') or profile.get('local_model_path'):
+        raise ValueError('calibration requires a verified profile without engine flag overrides')
+    lock_path = root / '.calibration.lock'
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'rb') as lock, tempfile.TemporaryDirectory(prefix='.calibration-', dir=root) as directory:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        key_path = Path(directory) / 'api.key'
+        key_path.write_text(payload['credential'])
+        key_path.chmod(0o600)
+        container = 'agentiac-calibration-' + uuid.uuid4().hex
+        isolated = dict(node, port=payload['port'])
+        argv, image = command(root, profile, isolated, node['image'], container=container,
+                              calibration={**payload, 'key_path': key_path})
+        remaining = payload['expires_at'] - time.time()
+        if remaining <= 0:
+            raise ValueError('calibration expired before starting')
+        # The in-container timer survives termination of this SSH-side supervisor.
+        index = argv.index(image)
+        argv[index:index + 2] = ['--entrypoint', '/usr/bin/timeout', image, '--kill-after=1s',
+                                 f'{remaining:.6f}s', '/backend/llama-server']
+        departed = threading.Event()
+
+        def wait_for_controller():
+            os.read(sys.stdin.fileno(), 1)
+            departed.set()
+
+        threading.Thread(target=wait_for_controller, daemon=True).start()
+        try:
+            with subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                while not departed.wait(0.1) and process.poll() is None and time.time() < payload['expires_at']:
+                    pass
+                if process.poll() is None:
+                    subprocess.run(['docker', 'stop', '-t', '1', container], capture_output=True, timeout=5)
+                process.wait(timeout=5)
+        finally:
+            subprocess.run(['docker', 'rm', '-f', container], capture_output=True, timeout=5)
+            remaining = subprocess.run(['docker', 'ps', '-a', '--filter', f'name=^/{container}$', '-q'],
+                                       capture_output=True, timeout=5, check=True)
+            if remaining.stdout.strip():
+                raise RuntimeError('disposable calibration container did not stop')
+        return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
+    parser.add_argument('--calibrate', action='store_true', help='run a one-shot SSH calibration envelope from stdin')
     parser.add_argument('--check', action='store_true', help='run the admission checks only (on-demand front)')
     parser.add_argument('--container', help="the serving container's name, which the unit passes: "
                                              '<resource_prefix>-inference (D6.8)')
     parser.add_argument('--cors-origin', help="the gateway's origin, which llama-server allows; the playbook passes "
                                               'http://127.0.0.1:<gateway_port> (D8.2)')
     args = parser.parse_args()
-    if not args.check and not (args.cors_origin and args.container):
+    if not (args.check or args.calibrate) and not (args.cors_origin and args.container):
         parser.error('--cors-origin and --container are required to serve (infra/templates/inference.service.j2 passes them)')
     root = args.root
     manifest_bytes = (root / 'active-profile.json').read_bytes()
     p = json.loads(manifest_bytes)
     node = json.loads((root / 'node.json').read_text())
+    if args.calibrate:
+        return serve_calibration(root, manifest_bytes, p, node)
     try:
         argv, image = command(root, p, node, node['image'], cors_origin=args.cors_origin, container=args.container)
     except (RuntimeError, ValueError) as error:

@@ -125,6 +125,7 @@ class CalibratedReference:
     def __init__(self, reference, permit, credential, *, clock=time.time, memory=available_memory):
         self.reference, self.permit, self.credential = reference, permit, credential
         self.clock, self.memory = clock, memory
+        self.endpoint = getattr(reference, 'endpoint', self.endpoint)
         self.concurrency = 0
 
     def describe(self):
@@ -132,8 +133,10 @@ class CalibratedReference:
 
     def check(self, concurrency):
         if not self.permit.allowed(self.credential, endpoint=self.endpoint,
-                                   profile_digest=digest(self.describe()), concurrency=concurrency,
-                                   available_bytes=self.memory(), now=self.clock()):
+                                   profile_digest=self.describe().get('profile_digest') or digest(self.describe()),
+                                   concurrency=concurrency,
+                                   available_bytes=self.memory() if self.endpoint == 'cpu-reference'
+                                   else self.permit.memory_floor_bytes, now=self.clock()):
             raise ValueError('benchmark is outside its calibration permit')
 
     def reset(self, block, timeout):
@@ -436,11 +439,97 @@ def calibration_lock(store, endpoint):
         os.close(fd)
 
 
+class RemoteReference(Reference):
+    """Observe a dedicated worker over a temporary authenticated SSH channel."""
+    def __init__(self, endpoint, permit, credential):
+        import borrow
+
+        self.borrow = borrow
+        self.endpoint = endpoint
+        self.permit = permit
+        self.credential = credential
+        host, claim = borrow.calibration_host(endpoint, permit)
+        self.claim_revision = claim['claimed_at']
+        self.info = {'engine': 'llama.cpp', 'build_digest': sha256(host['calibration_engine_sha256']),
+                     'profile_digest': permit.profile_digest, 'claim_revision': self.claim_revision,
+                     'fixture': 'dedicated-ssh-reference'}
+        self.key = credential
+        self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.process = None
+        self.session = None
+        self.loads = 0
+        self.read_context = claim.get('context')
+
+    def close(self):
+        session, self.session = self.session, None
+        if session is not None:
+            session.__exit__(None, None, None)
+        self.process = None
+
+    def reset(self, block, timeout):
+        self.close()
+        if self.read_context is not None and block['context'] + 96 > self.read_context:
+            raise ValueError('benchmark context exceeds the dedicated worker claim')
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        self.origin = f'http://127.0.0.1:{port}'
+        session = self.borrow.calibration_session(self.endpoint, self.permit, self.credential,
+                                                   block['concurrency'], port, self.claim_revision)
+        self.process = session.__enter__()
+        self.session = session
+        self.loads += 1
+        self.generation = digest({'nonce': secrets.token_hex(16), 'loads': self.loads, 'build': self.info})
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise ValueError('dedicated worker exited before calibration readiness')
+            try:
+                if self._get('/health', min(1, timeout)).get('status') == 'ok':
+                    if len(self._get('/slots', min(1, timeout))) != block['concurrency']:
+                        raise ValueError('worker slot count differs from the approved block')
+                    if block['temperature'] == 'warm':
+                        self.request({'context': block['context'], 'seed': block['seed'], 'index': 0},
+                                     max(0.01, deadline - time.monotonic()))
+                    return
+            except OSError:
+                time.sleep(0.05)
+        raise TimeoutError('dedicated worker never became ready')
+
+    def observe(self, timeout):
+        if self.process.poll() is not None:
+            raise ValueError('dedicated worker SSH channel exited')
+        return {'time_s': time.monotonic(), 'slots': self._get('/slots', timeout),
+                'generation': self.generation, 'loads': self.loads, 'ram_bytes': None, 'vram_bytes': None}
+
+
+def run_permitted(reference, permit, credential, store, cohort, concurrency):
+    local = CalibratedReference(reference, permit, credential)
+    local.check(max(concurrency))
+    with calibration_lock(store, local.endpoint) as lock:
+        reference.permit_lock_fd = lock
+        started = time.time()
+        try:
+            report = benchmark(local, cohort, concurrency)
+            local.check(max(concurrency))
+        finally:
+            reference.close()
+    report['calibration'] = {'permit_digest': permit.digest, 'endpoint': local.endpoint,
+                             'profile_digest': permit.profile_digest,
+                             'started_at': started, 'finished_at': time.time()}
+    report.pop('evidence_digest')
+    report['evidence_digest'] = digest(report)
+    report['calibration_signature'] = hmac.new(
+        credential.encode(), report['evidence_digest'].encode(), hashlib.sha256).hexdigest()
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--endpoint')
     source.add_argument('--reference-binary', type=Path)
+    source.add_argument('--remote-worker', help='explicitly dedicated and claimed calibration worker')
     parser.add_argument('--reference-model', type=Path)
     parser.add_argument('--reference-revision')
     parser.add_argument('--reference-model-sha256')
@@ -452,45 +541,41 @@ def main():
     try:
         cohort = Cohort.parse(json.loads(args.config.read_text()))
         concurrency = tuple(int(n) for n in args.concurrency.split(','))
-        if args.reference_binary:
+        if args.permit_digest:
+            from agentiac import mutation, paths
+            from agentiac.operations.plan_store import PlanStore
+
+            root = paths.root()
+            state_root = mutation.state_root(root)
+            if args.remote_worker and state_root.resolve() != root:
+                raise ValueError('remote calibration requires the Site ledger')
+            store = PlanStore(state_root)
+            permit = store.calibration_permit(args.permit_digest)
+            credential = os.environ.get('AGENTIAC_CALIBRATION_KEY')
+        if args.remote_worker:
+            if not args.permit_digest or os.environ.get('AGENTIAC_CALIBRATION_REMOTE') != '1':
+                raise ValueError('remote calibration requires an issued permit and explicit remote activation')
+            if not permit.allowed(credential, endpoint=args.remote_worker, profile_digest=permit.profile_digest,
+                                  concurrency=max(concurrency), available_bytes=permit.memory_floor_bytes,
+                                  now=time.time()):
+                raise ValueError('remote calibration is outside the permit')
+            with RemoteReference(args.remote_worker, permit, credential) as reference:
+                report = run_permitted(reference, permit, credential, store, cohort, concurrency)
+        elif args.reference_binary:
             if not all((args.reference_model, args.reference_revision, args.reference_model_sha256)):
                 raise ValueError('reference run requires a model, revision and model SHA-256')
             with Reference(args.reference_binary, args.reference_model,
                            args.reference_revision, args.reference_model_sha256) as reference:
-                if args.permit_digest:
-                    from agentiac import mutation, paths
-                    from agentiac.operations.plan_store import PlanStore
-
-                    store = PlanStore(mutation.state_root(paths.root()))
-                    permit = store.calibration_permit(args.permit_digest)
-                    credential = os.environ.get('AGENTIAC_CALIBRATION_KEY')
-                    local = CalibratedReference(reference, permit, credential)
-                    local.check(max(concurrency))
-                    with calibration_lock(store, local.endpoint) as lock:
-                        reference.permit_lock_fd = lock
-                        started = time.time()
-                        try:
-                            report = benchmark(local, cohort, concurrency)
-                            local.check(max(concurrency))
-                        finally:
-                            reference.close()
-                    report['calibration'] = {'permit_digest': permit.digest, 'endpoint': local.endpoint,
-                                             'profile_digest': permit.profile_digest,
-                                             'started_at': started, 'finished_at': time.time()}
-                    report.pop('evidence_digest')
-                    report['evidence_digest'] = digest(report)
-                    report['calibration_signature'] = hmac.new(
-                        credential.encode(), report['evidence_digest'].encode(), hashlib.sha256).hexdigest()
-                else:
-                    report = benchmark(reference, cohort, concurrency)
+                report = (run_permitted(reference, permit, credential, store, cohort, concurrency)
+                          if args.permit_digest else benchmark(reference, cohort, concurrency))
         else:
             if args.permit_digest:
-                raise ValueError('permits are supported only for the owned CPU reference process')
+                raise ValueError('permits require an owned reference process')
             report = benchmark(Fixture(args.endpoint), cohort, concurrency)
         with args.out.open('x') as stream:
             json.dump(report, stream, indent=2, sort_keys=True, allow_nan=False)
             stream.write('\n')
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(2, f'serving benchmark failed: {error}\n')
 
 

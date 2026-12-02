@@ -1,6 +1,7 @@
 """Ledger-backed calibration, credential isolation, expiry and reviewed adoption."""
 import hashlib
 import hmac
+import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
@@ -159,3 +160,47 @@ child.wait()
             if parent.poll() is None:
                 parent.kill()
                 parent.wait(timeout=2)
+
+
+class RemoteCalibrationTests(unittest.TestCase):
+    def test_worker_envelope_pins_profile_key_and_isolated_port(self):
+        path = bench.CODE / 'scripts/serve-profile.py'
+        spec = importlib.util.spec_from_file_location('calibration_launcher', path)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        raw = b'fixture profile'
+        payload = {'credential': KEY, 'credential_digest': hashlib.sha256(KEY.encode()).hexdigest(),
+                   'profile_digest': hashlib.sha256(raw).hexdigest(), 'issued_at': 100, 'expires_at': 120,
+                   'concurrency': 2, 'max_concurrency': 2, 'port': 18090, 'memory_floor_bytes': 1}
+        self.assertEqual(launcher.calibration_request(payload, raw, {'port': 18091}, 101), payload)
+        for changes in ({'concurrency': 4}, {'port': 18091}, {'credential': 'regular-serving-credential'},
+                        {'expires_at': 101}, {'profile_digest': '0' * 64}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                launcher.calibration_request({**payload, **changes}, raw, {'port': 18091}, 101)
+
+    def test_dedicated_selection_refuses_unclaimed_and_routed_workers(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location('borrow_calibration', bench.CODE / 'scripts/borrow.py')
+        borrow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(borrow)
+        permit = SimpleNamespace(endpoint='dedicated')
+        host = {'borrowed': True, 'calibration_dedicated': True, 'default_profile': 'profile',
+                'calibration_port': 18090, 'backend_port': 18091, 'ondemand_backend_port': 18092}
+        with tempfile.TemporaryDirectory() as directory:
+            routes = Path(directory) / 'routes.json'
+            routes.write_text('{"targets":{"normal":{"node":"dedicated"}}}')
+            with patch.object(borrow, 'hosts', return_value={'dedicated': host}), \
+                    patch.object(borrow, 'serves_strata', return_value=False), \
+                    patch.object(borrow, 'serves_tensorfold', return_value=False), \
+                    patch.object(borrow.route, 'ROUTES', routes), \
+                    patch.object(borrow.claims, 'read', return_value=None) as claim:
+                with self.assertRaisesRegex(ValueError, 'matching claim'):
+                    borrow.calibration_host('dedicated', permit)
+                claim.return_value = {'backend': 'profile', 'claimed_at': 'claim-revision'}
+                with self.assertRaisesRegex(ValueError, 'normal route target'):
+                    borrow.calibration_host('dedicated', permit)
+                routes.write_text('{"targets":{}}')
+                self.assertEqual(borrow.calibration_host('dedicated', permit),
+                                 (host, claim.return_value))
