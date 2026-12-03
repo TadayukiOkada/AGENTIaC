@@ -19,9 +19,13 @@ class StageResult:
     artifact: str | None = None
     evidence: tuple[VerifiedEvidence, ...] = ()
     retryable: bool = False
+    pair_kind: str | None = None
+    proof: str | None = None
 
 
 class Coordinator:
+    states = ('queued', 'active', 'cancelling', 'needs_attention')
+
     def __init__(self, store, lock, run_stage, reconcile, *, runtime_pin='fixture', scope=('src',), route=None):
         self.store = store
         self.lock = Path(lock)
@@ -39,7 +43,7 @@ class Coordinator:
             except BlockingIOError:
                 return self.store.get(run_id)
             run = self.store.get(run_id)
-            if run is None or run.state not in ('queued', 'active', 'cancelling', 'needs_attention'):
+            if run is None or run.state not in self.states:
                 return run
             if run.state == 'queued' and self.store.unsettled_other(run_id):
                 return run
@@ -98,10 +102,10 @@ class Coordinator:
             self._terminate(session, owned)
         return self._transition(run, 'cancelled', owned)
 
-    def _terminate(self, session, owned):
+    def _terminate(self, session, owned, *, proof=None):
         if session.state != 'terminated':
             self.store.transition_session(session.session_id, session.revision, 'terminated', **owned,
-                                          proof=None if session.state == 'prepared' else 'exited')
+                                          proof=None if session.state == 'prepared' else (proof or 'exited'))
 
     def _execute(self, run_id, owned):
         run = self.store.get(run_id)
@@ -391,7 +395,7 @@ class InvestigationCoordinator(Coordinator):
                     self.store.publish_evidence(entries, **owned)
             except (Conflict, ValueError):
                 passed = False
-        self._terminate(session, owned)
+        self._terminate(session, owned, proof=result.proof)
         row = self.store.task(run.run_id, revision, task.id)
         rev = row['revision']
         if not passed:
@@ -405,3 +409,86 @@ class InvestigationCoordinator(Coordinator):
         artifact = result.artifact or (digest([item.evidence.artifact_sha256 for item in result.evidence])
                                        if result.evidence else None)
         self.store.transition_task(run.run_id, revision, task.id, rev, 'succeeded', artifact=artifact, **owned)
+
+
+class WorkspaceCoordinator(InvestigationCoordinator):
+    """Use the same fenced scheduler for distinct writer workspaces and paired readers."""
+
+    states = (*Coordinator.states, 'integrating')
+
+    def __init__(self, store, lock, run_stage, reconcile, *, plan, manager, resolve_commit,
+                 workspace_binding, runtime_pin, route=None):
+        super().__init__(store, lock, run_stage, reconcile, plan=plan, runtime_pin=runtime_pin, route=route,
+                         handlers={role: run_stage for role in ('executor', 'navigator', 'verifier', 'reviewer')})
+        self.manager = manager
+        self.resolve_commit = resolve_commit
+        self.workspace_binding = workspace_binding
+
+    def _load(self, run, revision):
+        return self.plan
+
+    def _start(self, run, graph_rev, task_id, role, revision, owned, **fields):
+        if role == 'executor':
+            fields = {**fields, 'workspace_id': digest([run.run_id, task_id]), 'common_dir_id': self.workspace_binding,
+                      'lease_s': run.spec.deadline_s}
+        return super()._start(run, graph_rev, task_id, role, revision, owned, **fields)
+
+    def _settle(self, run, revision, plan, task, attempt, session, result, owned):
+        if result.passed and result.pair_kind and result.artifact and self.store.session(session.session_id).state != 'terminated':
+            from .messages import pair_peer
+
+            key = str(uuid5(UUID(attempt.start_key), 'pair'))
+            message = Message(key, run.run_id, revision, task.id, attempt.attempt_no, pair_peer(task.id),
+                              result.pair_kind, result.artifact)
+            self.store.publish_pair_message(message, **owned)
+        super()._settle(run, revision, plan, task, attempt, session, result, owned)
+
+    def _execute(self, run_id, owned):
+        run = self.store.get(run_id)
+        if run.state == 'integrating':
+            return self.manager.publish(self.store, run, **owned)
+        if run.state == 'cancelling':
+            return self._cancel(run, owned)
+        if run.state == 'needs_attention' and self.store.integration_intent(run_id):
+            return run
+        revision = self.store.graph_revision(run_id)
+        if run.state == 'needs_attention' and revision and any(
+                self.store.task(run_id, revision, task.id)['state'] == 'cancelling' for task in self.plan.tasks):
+            return self._cancel(self._transition(run, 'cancelling', owned), owned)
+        if run.state in ('queued', 'needs_attention'):
+            run = self._transition(run, 'active', owned)
+        if not revision:
+            revision = 1
+            self._accept_workspaces(run, revision, owned, 'workspaces')
+        while True:
+            outcome = self._schedule(run, revision, self.plan, owned)
+            run = self.store.get(run_id)
+            if run.state == 'cancelling':
+                return self._cancel(run, owned)
+            if outcome in ('unknown', 'route'):
+                return self._transition(run, 'needs_attention', owned,
+                                        reason='runtime_unknown' if outcome == 'unknown' else 'route_unavailable')
+            if outcome != 'succeeded':
+                review = self.store.task(run_id, revision, 'workspace-review')
+                if (revision == 1 and review['state'] == 'failed' and
+                        self.store.clock() < run.deadline_at):
+                    revision = 2
+                    self._accept_workspaces(run, revision, owned, 'review_changes_requested')
+                    continue
+                return self._transition(run, 'failed', owned,
+                                        reason='deadline' if outcome == 'deadline' else 'workspace_stage_rejected')
+            verified = self.store.task_artifact(run_id, 'workspace-verify')
+            reviewed = self.store.task_artifact(run_id, 'workspace-review')
+            if not verified or verified != reviewed:
+                return self._transition(run, 'needs_attention', owned, reason='candidate_receipts_differ')
+            try:
+                intent = self.manager.intent(self.resolve_commit(verified))
+            except (OSError, ValueError):
+                return self._transition(run, 'needs_attention', owned, reason='candidate_ref_changed')
+            run = self._transition(run, 'integrating', owned, integration=intent)
+            return self.manager.publish(self.store, run, **owned)
+
+    def _accept_workspaces(self, run, revision, owned, reason):
+        self.store.accept_graph(run.run_id, revision, self.plan.tasks, **owned,
+                                roles=('executor', 'navigator', 'verifier', 'reviewer'),
+                                recipes=('workspace',), reason=reason)

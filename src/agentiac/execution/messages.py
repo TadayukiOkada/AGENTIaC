@@ -9,6 +9,16 @@ from .graph import covered, path_id
 MESSAGE_KINDS = frozenset(('question', 'answer', 'proposal', 'objection', 'evidence', 'review', 'handoff'))
 
 
+PAIR_KINDS = frozenset(('question', 'answer', 'proposal', 'objection', 'review'))
+
+
+def pair_peer(task):
+    source, _, key = task.partition('-')
+    if not key or source not in ('driver', 'navigator'):
+        raise ValueError('Pair message requires a driver or navigator task')
+    return ('navigator-' if source == 'driver' else 'driver-') + key
+
+
 @dataclass(frozen=True)
 class Message:
     message_id: str

@@ -43,6 +43,10 @@ INVESTIGATION_DDL = (
         message_id TEXT PRIMARY KEY REFERENCES messages, run_id TEXT NOT NULL REFERENCES runs,
         graph_rev INTEGER NOT NULL, task_id TEXT NOT NULL, depth INTEGER NOT NULL, envelope TEXT NOT NULL,
         evidence TEXT, FOREIGN KEY(run_id,graph_rev,task_id) REFERENCES tasks(run_id,graph_rev,task_id))""",
+    """CREATE TABLE IF NOT EXISTS pair_envelopes (
+        message_id TEXT PRIMARY KEY REFERENCES messages, run_id TEXT NOT NULL REFERENCES runs,
+        graph_rev INTEGER NOT NULL, task_id TEXT NOT NULL, envelope TEXT NOT NULL,
+        FOREIGN KEY(run_id,graph_rev,task_id) REFERENCES tasks(run_id,graph_rev,task_id))""",
     """CREATE INDEX IF NOT EXISTS investigation_sender
         ON investigation_messages(run_id,graph_rev,task_id)""",
 )
@@ -261,7 +265,8 @@ class ExecutionStore:
                 if existing['body_digest'] != body:
                     raise Conflict('request key was used with another body')
                 return self._dto(row)
-            if row['state'] == 'integrating':
+            if row['state'] == 'integrating' or db.execute(
+                    'SELECT 1 FROM integration_intents WHERE run_id=?', (run_id,)).fetchone():
                 raise Conflict('integration_committed')
             self._edge(RUN_EDGES, row, expected_revision, 'cancelling')
             db.execute("INSERT INTO request_keys VALUES(?,'cancel',?,?,?)", (actor, request_id, body, run_id))
@@ -521,6 +526,66 @@ class ExecutionStore:
                     attempt=message.from_attempt, artifact=message.artifact_ref, reason=message.kind)
         return checksum
 
+    def publish_pair_message(self, message, *, owner, epoch):
+        from .messages import PAIR_KINDS, pair_peer
+
+        if not isinstance(message, Message) or message.kind not in PAIR_KINDS:
+            raise ValueError('expected a typed Pair message')
+        body = asdict(message)
+        checksum = digest(body)
+        with self._connection(write=True) as db:
+            run = self._owned(db, message.run_id, owner, epoch)
+            self._investigation_tables(db)
+            previous = db.execute('SELECT run_id,payload_digest FROM messages WHERE message_id=?',
+                                  (message.message_id,)).fetchone()
+            if previous is not None:
+                if tuple(previous) != (message.run_id, checksum):
+                    raise Conflict('Pair message ID was used with another body')
+                return checksum
+            if self._dto(run).spec.mode != 'workspace_write' or run['state'] != 'active':
+                raise Conflict('Pair messages require an active workspace run')
+            latest = db.execute('SELECT MAX(revision) FROM graph_revisions WHERE run_id=?',
+                                (message.run_id,)).fetchone()[0]
+            if latest != message.graph_rev or pair_peer(message.from_task) != message.to_task:
+                raise Conflict('Pair message is outside its active pair or graph')
+            source = db.execute(
+                "SELECT a.state,a.owner_epoch,s.session_id FROM attempts a JOIN sessions s "
+                "ON (a.run_id,a.task_id,a.attempt_no)=(s.run_id,s.task_id,s.attempt_no) "
+                "WHERE (a.run_id,a.graph_rev,a.task_id,a.attempt_no)=(?,?,?,?)",
+                (message.run_id, message.graph_rev, message.from_task, message.from_attempt)).fetchone()
+            target = db.execute('SELECT 1 FROM tasks WHERE (run_id,graph_rev,task_id)=(?,?,?)',
+                                (message.run_id, message.graph_rev, message.to_task)).fetchone()
+            if (source is None or target is None or source['owner_epoch'] != epoch
+                    or source['state'] not in ('starting', 'live', 'unknown')):
+                raise Conflict('Pair message is missing its active sender or recipient')
+            if message.from_task.startswith('driver-') and not db.execute(
+                    'SELECT 1 FROM writer_leases WHERE session_id=? AND epoch=? AND writer_active=1',
+                    (source['session_id'], epoch)).fetchone():
+                raise Conflict('Pair driver no longer owns its writer epoch')
+            if db.execute("SELECT COUNT(*) FROM pair_envelopes WHERE run_id=? AND task_id=?",
+                          (message.run_id, message.from_task)).fetchone()[0] >= 8:
+                raise Conflict('Pair message budget exhausted')
+            if message.reply_to is not None:
+                reply = db.execute("SELECT envelope FROM pair_envelopes WHERE run_id=? AND graph_rev=? AND message_id=?",
+                                   (message.run_id, message.graph_rev, message.reply_to)).fetchone()
+                if reply is None or json.loads(reply[0])['from_task'] != message.to_task:
+                    raise Conflict('Pair reply is outside its active pair')
+            db.execute('INSERT INTO messages VALUES (?,?,?)', (message.message_id, message.run_id, checksum))
+            db.execute('INSERT INTO pair_envelopes VALUES (?,?,?,?,?)',
+                       (message.message_id, message.run_id, message.graph_rev, message.from_task, document(body)))
+            self._event(db, message.run_id, owner, 'message.accepted', task_id=message.from_task,
+                        attempt=message.from_attempt, artifact=message.artifact_ref, reason=message.kind)
+            return checksum
+
+    def pair_messages(self, run_id, graph_rev, to_task):
+        with self._connection() as db:
+            if db is None or not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='pair_envelopes'").fetchone():
+                return ()
+            return tuple(body for row in db.execute(
+                'SELECT envelope FROM pair_envelopes WHERE run_id=? AND graph_rev=? ORDER BY rowid',
+                (run_id, graph_rev)) if (body := json.loads(row[0]))['to_task'] == to_task)
+
     def record_contradiction(self, run_id, graph_rev, claim_id, *, owner, epoch):
         text_id(claim_id)
         with self._connection(write=True) as db:
@@ -565,6 +630,12 @@ class ExecutionStore:
             db.execute('UPDATE runs SET state=?,revision=revision+1 WHERE run_id=?', (state, run_id))
             self._event(db, run_id, owner, 'run.state', before=row['state'], after=state, reason=reason, artifact=artifact)
             return self._dto(self._run(db, run_id))
+
+    def assert_integration(self, run_id, revision, *, owner, epoch):
+        with self._connection() as db:
+            row = self._owned(db, run_id, owner, epoch)
+            if row['state'] != 'integrating' or row['revision'] != revision:
+                raise Conflict('integration is no longer owned at this revision')
 
     def integration_intent(self, run_id):
         with self._connection() as db:
@@ -623,7 +694,7 @@ class ExecutionStore:
             if db is None:
                 return ()
             return tuple(row[0] for row in db.execute(
-                "SELECT run_id FROM runs WHERE state IN ('queued','active','cancelling') ORDER BY rowid"))
+                "SELECT run_id FROM runs WHERE state IN ('queued','active','cancelling','integrating') ORDER BY rowid"))
 
     def graph_revision(self, run_id):
         with self._connection() as db:
