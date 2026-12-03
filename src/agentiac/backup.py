@@ -17,9 +17,11 @@ keep their `.git` on purpose: the restore test reproduces patch hashes with `git
 """
 import datetime
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tarfile
@@ -340,3 +342,377 @@ def line(record, now=None):
     check = verified.get('at') and 'verified' if verified.get('sha256_match') else 'not verified'
     return (f"set {record.get('set', '?')}: {record.get('files', '?')} files, {size / 1073741824:.2f} GiB "
             f"compressed to {record.get('archive', '?')} at {record.get('destination', '?')}, {age}, {check}")
+
+
+EXECUTION_SCOPE = 'execution-operations-v1'
+_EXEC_DB = 'execution/execution.sqlite'
+_PLAN_DB = 'operation-plans/plans.sqlite'
+_JOB_DB = 'operations/operations.sqlite'
+_DATABASES = {
+    _EXEC_DB: ({1, 2}, {'runs', 'sessions', 'attempts', 'events', 'writer_leases'}),
+    _PLAN_DB: ({1}, {'plans', 'steps'}),
+    _JOB_DB: ({0}, {'jobs', 'attempts', 'probe_workers'}),
+}
+_ARTIFACTS = {
+    'execution': {'config', 'stage', 'candidate', 'workspace-checkpoint'},
+    'operation-plans': {'fixtures', 'lifecycle-drafts'},
+}
+_LOCKS = {'execution': {'coordinator.lock'}, 'operation-plans': {'apply.lock'}}
+_EXCLUSIONS = {'execution': {'workspaces', 'native', 'launches'}, 'operation-plans': {'snapshots'}}
+
+
+def _private(path, *, directory=False, control=False):
+    import stat
+
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not kind(info.st_mode) or info.st_uid != os.getuid() or (not control and info.st_mode & 0o077)
+            or (not directory and info.st_nlink != 1)):
+        raise ValueError('snapshot members must be owner-only regular files or private directories')
+    if path.resolve() != path:
+        raise ValueError('snapshot members must not traverse symbolic links')
+    return info
+
+
+def _stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _private_parents(path):
+    if not path.exists():
+        _private_parents(path.parent)
+        path.mkdir(mode=0o700)
+    _private(path, directory=True)
+
+
+def _copy_private(source, target=None):
+    original = _private(source)
+    content = hashlib.sha256()
+    size = 0
+    if target is not None:
+        _private_parents(target.parent)
+    with contextlib.ExitStack() as stack:
+        stream = stack.enter_context(os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb'))
+        if _stamp(os.fstat(stream.fileno())) != _stamp(original):
+            raise ValueError('snapshot source changed before opening')
+        output = None
+        if target is not None:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            output = stack.enter_context(os.fdopen(fd, 'wb'))
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            content.update(chunk)
+            size += len(chunk)
+            if output is not None:
+                output.write(chunk)
+        if (_stamp(_private(source)) != _stamp(original)
+                or _stamp(os.fstat(stream.fileno())) != _stamp(original) or size != original.st_size):
+            raise ValueError('snapshot source changed during capture')
+        if output is not None:
+            output.flush()
+            os.fsync(output.fileno())
+    return {'bytes': size, 'sha256': content.hexdigest()}, _stamp(original)
+
+
+def _private_tree(folder):
+    _private(folder, directory=True)
+    for entry in sorted(folder.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            yield from _private_tree(entry)
+        else:
+            _private(entry)
+            yield entry
+
+
+def _inventory(roots):
+    files = {}
+    missing = []
+    for namespace, folder in roots.items():
+        db = next(name for name in _DATABASES if name.startswith(namespace + '/'))
+        db_name = Path(db).name
+        if not folder.exists() and not folder.is_symlink():
+            if namespace != 'operations':
+                missing.append('missing:' + db)
+            continue
+        _private(folder, directory=True)
+        names = {entry.name for entry in folder.iterdir()}
+        if db_name in names:
+            _private(folder / db_name)
+            files[db] = folder / db_name
+        else:
+            missing.append('missing:' + db)
+        if namespace == 'operations':
+            jobs = folder / 'jobs'
+            if jobs.is_symlink() or (jobs.exists() and (not jobs.is_dir() or any(jobs.iterdir()))):
+                missing.append('uncovered:operations/jobs')
+            continue  # Management authentication and credentials are outside this scope.
+        for name in sorted(names - {db_name}):
+            entry = folder / name
+            if name in _LOCKS.get(namespace, ()) or name in {db_name + s for s in ('-wal', '-shm', '-journal')}:
+                _private(entry, control=name in _LOCKS.get(namespace, ()))
+            elif name in _ARTIFACTS.get(namespace, ()):
+                for member in _private_tree(entry):
+                    files[f'{namespace}/{member.relative_to(folder).as_posix()}'] = member
+            elif name in _EXCLUSIONS.get(namespace, ()):
+                _private(entry, directory=True)
+                if name != 'snapshots' and any(entry.iterdir()):
+                    missing.append(f'quiescence-unverified:{namespace}/{name}')
+            else:
+                missing.append(f'uncovered:{namespace}/{name}')
+    return files, missing
+
+
+def _snapshot_locks(roots, stack):
+    issues = []
+    for namespace, lock_names in _LOCKS.items():
+        for name in lock_names:
+            path = roots[namespace] / name
+            if not path.exists() and not path.is_symlink():
+                continue
+            _private(path, control=True)
+            lock = stack.enter_context(os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                issues.append(f'unquiesced:{namespace}/{name}')
+    return issues
+
+
+def _artifact_issues(connection, files, folder):
+    from agentiac.execution.contracts import digest
+
+    issues = []
+    for (reference,) in connection.execute('SELECT DISTINCT profile_digest FROM runs'):
+        name = f'execution/config/{reference}'
+        path = folder / name
+        if (not isinstance(reference, str) or not re.fullmatch(r'[a-f0-9]{64}', reference)
+                or name not in files or files[name]['bytes'] > 131072):
+            issues.append('missing-or-invalid-execution-config')
+            continue
+        try:
+            config = json.loads(path.read_bytes())
+            valid = digest(config) == reference
+        except (ValueError, TypeError):
+            valid = False
+        if not valid:
+            issues.append('execution-config-digest-mismatch')
+    for name, record in files.items():
+        if name.startswith('execution/candidate/') and PurePosixPath(name).name != record['sha256']:
+            issues.append('execution-candidate-digest-mismatch')
+    return issues
+
+
+def _sqlite_snapshot_status(connection, name):
+    versions, required = _DATABASES[name]
+    schema = connection.execute("SELECT type, name FROM sqlite_master").fetchall()
+    if (connection.execute('PRAGMA user_version').fetchone()[0] not in versions
+            or not required <= {table for kind, table in schema if kind == 'table'}
+            or connection.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
+            or connection.execute('PRAGMA foreign_key_check').fetchone() is not None):
+        raise ValueError(f'invalid SQLite snapshot: {name}')
+    if name == _EXEC_DB:
+        active = (connection.execute("SELECT 1 FROM sessions WHERE state != 'terminated' LIMIT 1").fetchone()
+                  or connection.execute("SELECT 1 FROM writer_leases WHERE writer_active = 1 LIMIT 1").fetchone()
+                  or connection.execute("SELECT 1 FROM runs WHERE state IN ('active','integrating','cancelling',"
+                                        "'needs_attention') LIMIT 1").fetchone())
+        handles = connection.execute('SELECT count(*) FROM sessions WHERE handle IS NOT NULL').fetchone()[0]
+    elif name == _PLAN_DB:
+        active = connection.execute("SELECT 1 FROM plans WHERE state IN ('applying','retryable') LIMIT 1").fetchone()
+        handles = 0
+    else:
+        active = connection.execute("SELECT 1 FROM jobs WHERE status IN ('running','cancel_requested',"
+                                    "'needs_attention') LIMIT 1").fetchone()
+        handles = 0
+    return bool(active), handles
+
+
+def _readonly(path, *, immutable=False):
+    mode = '?mode=ro' + ('&immutable=1' if immutable else '')
+    conn = sqlite3.connect(path.as_uri() + mode, uri=True, timeout=5)
+    conn.execute('PRAGMA trusted_schema=OFF')
+    return contextlib.closing(conn)
+
+
+def _new_private_destination(destination, forbidden):
+    destination = Path(destination).absolute()
+    if (destination.resolve() != destination or not destination.parent.is_dir()
+            or any(destination.is_relative_to(path) for path in forbidden)):
+        raise ValueError('snapshot destination must be a fresh local directory outside the source and Site')
+    destination.mkdir(mode=0o700)
+    return destination
+
+
+def _snapshot_manifest(folder, data):
+    from agentiac.management.snapshots import fsync, write_manifest
+
+    for directory, _, _ in os.walk(folder, topdown=False):
+        fsync(directory)
+    write_manifest(folder, data)
+    fsync(folder)
+    fsync(folder.parent)
+
+
+def execution_snapshot(root, destination, *, plan_root=None, operations=None):
+    """Export an operator-selected local snapshot using a stable cut across ledgers and artifacts."""
+    from agentiac.management.snapshots import fsync
+
+    root = Path(root).resolve()
+    plan_root = Path(plan_root or root).resolve()
+    jobs = Path(operations).absolute() if operations is not None else root / 'private/management'
+    roots = {'execution': root / 'artifacts/execution', 'operation-plans': plan_root / 'artifacts/operation-plans',
+             'operations': jobs}
+    for folder in roots.values():
+        if folder.resolve() != folder:
+            raise ValueError('snapshot source must not traverse a symbolic link')
+    destination = _new_private_destination(destination, (root, plan_root, jobs))
+    pending = destination / '.incomplete'
+    pending.touch(mode=0o600, exist_ok=False)
+    fsync(pending)
+    fsync(destination)
+    files, issues = _inventory(roots)
+    manifest_files = {}
+    original_artifacts = {}
+    with contextlib.ExitStack() as stack:
+        issues.extend(_snapshot_locks(roots, stack))
+        observers = {}
+        for name, path in files.items():
+            if name not in _DATABASES:
+                continue
+            sidecars = [path.with_name(path.name + suffix) for suffix in ('-wal', '-shm', '-journal')]
+            present = tuple(side.exists() or side.is_symlink() for side in sidecars)
+            for side, exists in zip(sidecars, present):
+                if exists:
+                    _private(side)
+            wal, shm, journal = present
+            if journal or wal != shm:
+                issues.append('unquiesced-sidecars:' + name)
+                continue
+            source = stack.enter_context(_readonly(path, immutable=not wal))
+            version = source.execute('PRAGMA data_version').fetchone()[0]
+            stamp = _stamp(_private(path))
+            source.execute('BEGIN')
+            source.execute('SELECT count(*) FROM sqlite_master').fetchone()
+            observers[name] = source, version, stamp, sidecars, present
+        for name, path in files.items():
+            target = destination / name
+            if name in _DATABASES:
+                if name not in observers:
+                    continue
+                source = observers[name][0]
+                _private_parents(target.parent)
+                target.touch(mode=0o600, exist_ok=False)
+                with contextlib.closing(sqlite3.connect(target)) as copy:
+                    copy.execute('PRAGMA trusted_schema=OFF')
+                    source.backup(copy, pages=256)
+                    copy.execute('PRAGMA journal_mode=DELETE')
+                    active, _ = _sqlite_snapshot_status(copy, name)
+                if active:
+                    issues.append('unquiesced:' + name)
+                fsync(target)
+                manifest_files[name] = _copy_private(target)[0]
+            else:
+                record, stamp = _copy_private(path, target)
+                manifest_files[name] = record
+                original_artifacts[name] = record, stamp
+        if _EXEC_DB in manifest_files:
+            with _readonly(destination / _EXEC_DB, immutable=True) as copy:
+                issues.extend(_artifact_issues(copy, manifest_files, destination))
+        inventory_after, issues_after = _inventory(roots)
+        if files != inventory_after or set(issues_after) - set(issues):
+            issues.append('source-inventory-changed')
+        for name, original in original_artifacts.items():
+            if _copy_private(files[name]) != original:
+                issues.append('source-artifact-changed:' + name)
+        for name, (source, version, stamp, sidecars, present) in observers.items():
+            source.rollback()
+            if (source.execute('PRAGMA data_version').fetchone()[0] != version
+                    or _stamp(_private(files[name])) != stamp
+                    or tuple(side.exists() or side.is_symlink() for side in sidecars) != present):
+                issues.append('source-database-changed:' + name)
+
+    result = {'version': 1, 'scope': EXECUTION_SCOPE, 'status': 'incomplete' if issues else 'complete',
+              'coverage': sorted(manifest_files), 'incomplete': sorted(set(issues)), 'files': manifest_files}
+    _snapshot_manifest(destination, result)
+    if not issues:
+        pending.unlink()
+        fsync(destination)
+    return result
+
+
+def _archive_member(name):
+    if not isinstance(name, str):
+        return False
+    path = PurePosixPath(name)
+    return (not path.is_absolute() and len(path.parts) >= 2 and name == path.as_posix()
+            and all(part not in ('.', '..') for part in path.parts)
+            and (name in _DATABASES or (len(path.parts) >= 3 and path.parts[1] in _ARTIFACTS.get(path.parts[0], ()))))
+
+
+def _verify_execution(folder):
+    if folder.resolve() != folder:
+        raise ValueError('snapshot path must not traverse a symbolic link')
+    _private(folder, directory=True)
+    if (folder / '.incomplete').exists():
+        raise ValueError('incomplete execution snapshot')
+    manifest = folder / 'manifest.json'
+    if _private(manifest).st_size > 16 * 1024**2:
+        raise ValueError('snapshot manifest exceeds its size limit')
+    result = json.loads(manifest.read_text())
+    if (not isinstance(result, dict) or result.get('scope') != EXECUTION_SCOPE or type(result.get('version')) is not int
+            or result['version'] != 1):
+        raise ValueError('unsupported execution snapshot manifest')
+    if result.get('status') != 'complete' or result.get('incomplete') != []:
+        raise ValueError('incomplete execution snapshot')
+    records = result.get('files')
+    if (not isinstance(records, dict) or not {_EXEC_DB, _PLAN_DB} <= records.keys()
+            or not all(_archive_member(name) for name in records)
+            or result.get('coverage') != sorted(records)):
+        raise ValueError('invalid execution snapshot coverage')
+    actual = {path.relative_to(folder).as_posix() for path in _private_tree(folder)}
+    if actual != {*records, 'manifest.json'}:
+        raise ValueError('snapshot manifest does not match archive members')
+    handles = 0
+    for name, record in records.items():
+        file = folder / name
+        if _copy_private(file)[0] != record:
+            raise ValueError('snapshot checksum or size mismatch')
+        if name in _DATABASES:
+            try:
+                with _readonly(file, immutable=True) as conn:
+                    busy, count = _sqlite_snapshot_status(conn, name)
+                    if name == _EXEC_DB and _artifact_issues(conn, records, folder):
+                        raise ValueError('incomplete snapshot has missing or invalid execution artifacts')
+            except sqlite3.Error as error:
+                raise ValueError('invalid SQLite snapshot') from error
+            if busy:
+                raise ValueError('incomplete snapshot contains active execution or operations')
+            handles += count
+    return result, handles
+
+
+def restore_execution(snapshot, destination, *, root=None):
+    """Materialize only in a fresh quarantine and validate the copy against its own manifest."""
+    snapshot = Path(snapshot).absolute()
+    result, handles = _verify_execution(snapshot)
+    forbidden = (snapshot,) if root is None else (snapshot, Path(root).resolve())
+    into = _new_private_destination(destination, forbidden)
+    quarantine = into / 'quarantine'
+    quarantine.mkdir(mode=0o700)
+    for name, record in result['files'].items():
+        if _copy_private(snapshot / name, quarantine / name)[0] != record:
+            raise ValueError('archive changed during restore')
+    _snapshot_manifest(quarantine, result)
+    restored, restored_handles = _verify_execution(quarantine)
+    if restored != result or restored_handles != handles:
+        raise ValueError('restored data differs from the snapshot')
+    report = {'status': 'verified', 'scope': EXECUTION_SCOPE, 'members': len(result['files']),
+              'execution_handles_quarantined': handles, 'activation': 'owner-review-required'}
+    from agentiac.management.snapshots import fsync
+    path = into / 'verification.json'
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(report, stream, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    fsync(into)
+    return report

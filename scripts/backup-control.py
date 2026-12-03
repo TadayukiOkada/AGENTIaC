@@ -263,12 +263,29 @@ def do_status(destination):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('action', choices=('plan', 'run', 'verify', 'prune', 'status'))
-    parser.add_argument('--destination', default=backup.DESTINATION)
-    parser.add_argument('--keep', type=int, default=4, help='weekly archives always kept, newest first')
+    parser.add_argument('action', choices=('plan', 'run', 'verify', 'prune', 'status', 'execution-snapshot'))
+    parser.add_argument('--destination')
+    parser.add_argument('--into', type=Path, help='fresh local directory for execution-snapshot')
+    parser.add_argument('--keep', type=int, help='weekly archives always kept, newest first (default: 4)')
     parser.add_argument('--dry-run', action='store_true', help='build the archive and stop before uploading')
     args = parser.parse_args(argv)
 
+    if args.action == 'execution-snapshot':
+        if args.into is None or args.destination or args.dry_run or args.keep is not None:
+            parser.error('execution-snapshot requires --into and uses a private local destination')
+        from agentiac import mutation
+        from agentiac.management.paths import STATE_DIR
+        try:
+            result = backup.execution_snapshot(ROOT, args.into, plan_root=mutation.state_root(ROOT),
+                                               operations=STATE_DIR)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise SystemExit(f'execution snapshot refused: {error}') from None
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result['status'] == 'complete' else 1
+    if args.into is not None:
+        parser.error('--into is only supported with execution-snapshot')
+    args.destination = args.destination or backup.DESTINATION
+    args.keep = args.keep if args.keep is not None else 4
     if args.action == 'plan':
         sys.exit(do_plan(args.destination))
     if args.action == 'status':
@@ -282,4 +299,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

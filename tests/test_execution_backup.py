@@ -32,7 +32,11 @@ class ExecutionBackupTests(unittest.TestCase):
         self.archive = self.root / 'archive'
 
     def test_round_trip_is_private_and_independent(self):
+        original_members = set(self.execution.iterdir())
+        original_database = self.database.read_bytes()
         manifest = backup.execution_snapshot(self.site, self.archive)
+        self.assertEqual(set(self.execution.iterdir()), original_members)
+        self.assertEqual(self.database.read_bytes(), original_database)
         self.assertEqual(manifest['status'], 'complete')
         into = self.root / 'isolated'
         report = backup.restore_execution(self.archive, into)
@@ -86,3 +90,108 @@ class ExecutionBackupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup.execution_snapshot(self.site, self.archive)
         self.assertEqual(external.read_text(), 'external')
+
+    def test_online_commit_during_capture_is_incomplete(self):
+        import contextlib
+
+        original = backup._copy_private
+        with contextlib.closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("INSERT INTO workspaces VALUES ('old', 'repo', 'common', 'base')")
+            writer.commit()
+
+            def changing(source, target=None):
+                result = original(source, target)
+                if source == self.blob and target is not None:
+                    writer.execute("INSERT INTO workspaces VALUES ('new', 'repo', 'common', 'base')")
+                    writer.commit()
+                return result
+
+            with patch.object(backup, '_copy_private', side_effect=changing):
+                manifest = backup.execution_snapshot(self.site, self.archive)
+        self.assertIn('source-database-changed:execution/execution.sqlite', manifest['incomplete'])
+
+    def test_live_writer_and_unknown_native_state_stay_incomplete(self):
+        import fcntl
+
+        lock = self.execution / 'coordinator.lock'
+        lock.touch(mode=0o600)
+        with lock.open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            result = backup.execution_snapshot(self.site, self.archive)
+        self.assertIn('unquiesced:execution/coordinator.lock', result['incomplete'])
+
+    def test_old_schema_and_terminated_handles_restore_only_to_quarantine(self):
+        with sqlite3.connect(self.database) as source:
+            source.execute('PRAGMA user_version=1')
+            source.execute("INSERT INTO sessions(session_id, state, handle, config_ref) "
+                           "VALUES ('fixture','terminated','{}','pin')")
+        backup.execution_snapshot(self.site, self.archive)
+        into = self.root / 'restored'
+        result = backup.restore_execution(self.archive, into)
+        self.assertEqual(result['execution_handles_quarantined'], 1)
+        self.assertFalse((into / 'execution').exists())
+        self.assertTrue((into / 'quarantine/execution/execution.sqlite').is_file())
+
+    def test_manifest_escape_and_archive_symlink_are_refused(self):
+        import json
+
+        backup.execution_snapshot(self.site, self.archive)
+        manifest = self.archive / 'manifest.json'
+        original = manifest.read_text()
+        data = json.loads(original)
+        data['files']['../escape'] = data['files']['execution/execution.sqlite']
+        data['coverage'] = sorted(data['files'])
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'coverage'):
+            backup.restore_execution(self.archive, self.root / 'restored')
+        manifest.write_text(original)
+        (self.archive / 'execution/config' / self.blob.name).unlink()
+        (self.archive / 'execution/config' / self.blob.name).symlink_to(self.blob)
+        with self.assertRaises(ValueError):
+            backup.restore_execution(self.archive, self.root / 'restored')
+
+    def test_cli_round_trip_uses_local_snapshot_and_independent_restore(self):
+        import json
+        import shutil
+        import subprocess
+        import sys
+
+        code = Path(__file__).resolve().parents[1]
+        shutil.copytree(code / 'examples/site', self.site, dirs_exist_ok=True)
+        env = {**os.environ, 'AGENTIAC_ROOT': str(self.site), 'PYTHONPATH': str(code / 'src'),
+               'AGENTIAC_STATE_ROOT': str(self.site), 'AGENTIAC_MANAGEMENT_STATE': str(self.site / 'private/jobs')}
+
+        def cli(*args):
+            return json.loads(subprocess.check_output(
+                [sys.executable, '-m', 'agentiac.command', 'ops', *map(str, args)],
+                cwd=self.root, env=env, text=True))
+
+        self.assertEqual(cli('backup', 'execution-snapshot', '--into', self.archive)['status'], 'complete')
+        result = cli('restore', '--execution-snapshot', self.archive, '--into', self.root / 'separate')
+        self.assertEqual(result['status'], 'verified')
+
+    def test_dashboard_operations_are_covered_without_authentication_state(self):
+        from agentiac.operations.ledger import Ledger
+
+        ledger = Ledger(self.site)
+        ledger.close()
+        self.assertEqual(backup.execution_snapshot(self.site, self.archive)['status'], 'complete')
+        into = self.root / 'dashboard-copy'
+        report = backup.restore_execution(self.archive, into)
+        self.assertEqual(report['status'], 'verified')
+        self.assertTrue((into / 'quarantine/operations/operations.sqlite').is_file())
+        self.assertFalse((into / 'quarantine/operations/session.sqlite').exists())
+
+    def test_invalid_sqlite_cannot_be_verified_by_rehashing_it(self):
+        import json
+
+        backup.execution_snapshot(self.site, self.archive)
+        member = 'execution/execution.sqlite'
+        path = self.archive / member
+        path.write_bytes(b'not sqlite')
+        manifest = self.archive / 'manifest.json'
+        doc = json.loads(manifest.read_text())
+        doc['files'][member] = backup._copy_private(path)[0]
+        manifest.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'SQLite'):
+            backup.restore_execution(self.archive, self.root / 'unverified')
