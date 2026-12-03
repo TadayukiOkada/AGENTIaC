@@ -299,3 +299,38 @@ inodes.
 - **Container cleanup**: after capturing exit status, logs, and artifacts, remove only
   specific stopped evaluation containers you own; never run blanket `docker system prune`
   on shared workers.
+
+## A24 release gate
+
+Keep the rollout held until the isolated integration, a completed 24-hour soak, the
+operator's canary, a rollback exercise, and an independent restore all have recorded
+results. Record the Core and Site revisions, the fixture report digest, the target and old
+route, worker claim/deploy epochs, the artifact pins, and the rollback owner. Keep operator
+receipts in the private Site. The test report's resource limits describe its synthetic
+workload.
+
+1. Verify the A22 private snapshot in a fresh directory outside the Site before allowing
+   durable managed runs. Use `agentiac ops backup execution-snapshot --into SNAPSHOT` and
+   `agentiac ops restore --execution-snapshot SNAPSHOT --into FRESH_DIR`. Require a verified
+   report and keep recovered process handles under quarantine.
+2. Agree on the canary endpoints, benchmark workload, time window, acceptance SLO and
+   abort thresholds with the owner. Record a cap-1 baseline through the normal managed
+   entry, including duplicate load/writer, bypass, uncertain release and worker epoch
+   checks. Retain the prior unit configuration, flag values, route and weights.
+3. Run parallel calibration on an explicitly approved dedicated endpoint outside the shared
+   route, using an expiring A13b permit bound to the endpoint, profile digest, credential,
+   concurrency and measured memory floor. Compare the same cohort at cap 1 and the
+   approved cap of 2 or 4, with load generation and progress evidence. Keep the normal
+   managed gateway at its cap of 1. Apply any later profile adoption through its own
+   exact digest approval.
+4. Stop the rollout for duplicate loading, duplicate writers, capacity bypass, an uncertain
+   release, integrity failure, or an exceeded approved threshold. Close managed admission
+   and reconcile active work against the owning epochs. Preserve worktrees, tainted leases,
+   DB snapshots and receipts. Restore the approved old unit and flags and route with the
+   operator present. Require the old route, artifact pins and worker health to reconcile
+   before reopening. Rehearse route compensation and snapshot restore in a disposable
+   workspace before applying a rollback to the live Site.
+
+The A21 discovery, evaluation, promotion and rollback plans are review-only records.
+A Dashboard apply request records an intent and needs a separately authorized CLI apply.
+See [the isolated rehearsal](testing.md#a24-isolated-integration-and-soak) for fixture commands.

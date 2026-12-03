@@ -125,3 +125,45 @@ git—never passed by the caller—and stored on the result rather than the case
 case IDs stay stable. Unreadable parts appear in `unknowns` without blocking the rest. The
 same provenance block is emitted as one JSON line per alias before its first attempt so an
 early-failing run still records its identity.
+
+## A24 isolated integration and soak
+
+Use the Dashboard Python environment for the integration test because the gateway bridge
+returns FastAPI responses. The fixture uses ephemeral loopback sockets, in-process backend
+responses, separate SQLite ledgers and a scratch Git checkout. The Desktop and production
+gateway are outside its fixture. From Core:
+
+```sh
+state=$(mktemp -d)
+site="$PWD/examples/site"
+AGENTIAC_ROOT="$site" PYTHONPATH=src AGENTIAC_SANDBOX_TEST=1 \
+  .venv-dashboard/bin/python -m unittest discover -s tests -p test_execution_serving_e2e.py
+AGENTIAC_ROOT="$site" PYTHONPATH=src \
+  .venv/bin/python scripts/execution-soak.py --fixture --duration-s 86400 --seed 1 \
+  --output "$state/agentiac-soak.json"
+```
+
+The integration test exercises the managed Execution coordinator and Suite attempt ledger
+against the gateway bridge and two actual on-demand front handlers. The standalone request
+shares an endpoint with the managed request. The fixture counts agent starts, requests and
+loaded instances independently, tests capacity and ticket rejection, and verifies that the
+same immutable candidate reaches the verifier and reviewer. A second integration takes a
+recorded apply request through failed-route compensation and then verifies an independent
+quarantined restore of the resulting plans. A separate calibration permit controls the
+fixture's cap-2 case.
+
+The soak runs one seeded round about every four seconds. Each shuffle visits every fault
+once. The faults cover cancellation, coordinator/runtime replay, deadline and exit-code
+proxies, fragment boundaries, incomplete transport, mismatched launch policy, and a
+concurrently changed scratch Git ref. The harness uses an in-memory process observer,
+the real Execution/Suite/launch databases, and an in-process serving capacity ledger.
+It samples open FDs, resident memory, SQLite file and WAL sizes, checkpoint health,
+queue depth and bytes, and reconciliation of uncertain writer and serving reservations.
+The documented resource limits in the synthetic report bound this fixture workload.
+
+The report is rewritten atomically. `running`, `failed`, and `short-fixture` are partial evidence.
+A full soak requires `state=complete`, `soak=day-long-fixture`, and at least 86,400
+seconds of monotonic elapsed time. Preserve the report, matching harness SHA-256, and the
+checkout revision. The process must remain alive for the entire interval. After interruption,
+use a fresh output path and start a new full interval. See the [deployment gate](operations.md#a24-release-gate)
+for the operator evidence that remains after the local test.
