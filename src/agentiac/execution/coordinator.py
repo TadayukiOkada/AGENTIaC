@@ -1,10 +1,13 @@
 """Fenced coordinator for the four-stage serial workflow."""
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import fcntl
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
-from .contracts import Conflict, TaskSpecV1
+from .contracts import Conflict, TaskSpecV1, digest
+from .graph import TERMINAL, restore_plan, validate_graph
+from .messages import Message, VerifiedEvidence
 
 
 ROLES = ('planner', 'executor', 'verifier', 'reviewer')
@@ -14,6 +17,7 @@ ROLES = ('planner', 'executor', 'verifier', 'reviewer')
 class StageResult:
     passed: bool | None
     artifact: str | None = None
+    evidence: tuple[VerifiedEvidence, ...] = ()
 
 
 class Coordinator:
@@ -54,10 +58,13 @@ class Coordinator:
                     return self._cancel(current, owned)
                 raise
             finally:
-                graph_rev = self.store.graph_revision(run_id)
-                if not any(pair and pair[1].state != 'terminated' for pair in
-                           (self.store.latest_attempt(run_id, graph_rev, role) for role in ROLES)):
+                if not any(session.state != 'terminated' for _, session in self._attempt_pairs(run_id)):
                     self.store.release_owner(run_id, **owned)
+
+    def _attempt_pairs(self, run_id):
+        revision = self.store.graph_revision(run_id)
+        return tuple(pair for role in ROLES
+                     if (pair := self.store.latest_attempt(run_id, revision, role)) is not None)
 
     def _transition(self, run, state, owned, **fields):
         return self.store.cas_transition(run.run_id, run.revision, state, **owned, **fields)
@@ -158,3 +165,215 @@ class Coordinator:
                 revision = self.store.transition_task(run_id, graph_rev, role, revision, 'verifying', **owned)
             self.store.transition_task(run_id, graph_rev, role, revision, 'succeeded', **owned, artifact=result.artifact)
         return self._transition(run, 'succeeded', owned, artifact=self.store.task_artifact(run_id, 'executor'))
+
+
+class InvestigationCoordinator(Coordinator):
+    """Run a bounded read-only graph. External capabilities remain explicit handlers."""
+
+    def __init__(self, store, lock, run_stage, reconcile, *, plan, runtime_pin='fixture',
+                 handlers=None, replan=None):
+        super().__init__(store, lock, run_stage, reconcile, runtime_pin=runtime_pin)
+        self.plan = plan
+        self.handlers = {'researcher': run_stage, **(handlers or {})}
+        self.replan = replan
+
+    def _load(self, run, revision):
+        saved = self.store.investigation_plan(run.run_id, revision)
+        if saved is None:
+            return self.plan
+        return restore_plan(saved, run.spec, roles=self.handlers)
+
+    def _attempt_pairs(self, run_id):
+        run = self.store.get(run_id)
+        revision = self.store.graph_revision(run_id)
+        return tuple(pair for task in self._load(run, revision).tasks
+                     if (pair := self.store.latest_attempt(run_id, revision, task.id)) is not None)
+
+    def _cancel(self, run, owned):
+        revision = self.store.graph_revision(run.run_id)
+        unknown = False
+        for attempt, session in self._attempt_pairs(run.run_id):
+            if session.state == 'terminated':
+                continue
+            outcome = self.reconcile(attempt.start_key) if session.state != 'prepared' else StageResult(False)
+            if outcome is None or outcome.passed is None:
+                unknown = True
+                continue
+            self._terminate(session, owned)
+        for task in self._load(run, revision).tasks:
+            row = self.store.task(run.run_id, revision, task.id)
+            if row is None:
+                continue
+            state = row['state']
+            if state in ('ready', 'blocked', 'needs_attention'):
+                self.store.transition_task(run.run_id, revision, task.id, row['revision'], 'cancelled', **owned)
+            elif state in ('running', 'verifying', 'cancelling'):
+                pair = self.store.latest_attempt(run.run_id, revision, task.id)
+                updated = row['revision']
+                if state != 'cancelling':
+                    updated = self.store.transition_task(run.run_id, revision, task.id, updated, 'cancelling', **owned)
+                if not pair or pair[1].state == 'terminated':
+                    self.store.transition_task(run.run_id, revision, task.id, updated, 'cancelled', **owned)
+        return self._transition(run, 'needs_attention' if unknown else 'cancelled', owned,
+                                reason='stop_unconfirmed' if unknown else None)
+
+    def _execute(self, run_id, owned):
+        run = self.store.get(run_id)
+        if run.state == 'cancelling':
+            return self._cancel(run, owned)
+        revision = self.store.graph_revision(run_id)
+        if run.state == 'needs_attention' and revision:
+            if any(self.store.task(run_id, revision, task.id)['state'] == 'cancelling'
+                   for task in self._load(run, revision).tasks):
+                return self._cancel(self._transition(run, 'cancelling', owned), owned)
+        if run.state in ('queued', 'needs_attention'):
+            run = self._transition(run, 'active', owned)
+        if not revision:
+            revision = 1
+            plan = validate_graph(self.plan.tasks, run.spec, self.plan.limits, dict(self.plan.scopes),
+                                  roles=self.handlers)
+            self.store.accept_investigation(run_id, revision, plan, **owned, reason='investigation')
+        while True:
+            plan = self._load(run, revision)
+            outcome = self._schedule(run, revision, plan, owned)
+            run = self.store.get(run_id)
+            if run.state == 'cancelling':
+                return self._cancel(run, owned)
+            if outcome == 'unknown':
+                return self._transition(run, 'needs_attention', owned, reason='runtime_unknown')
+            if outcome == 'deadline':
+                return self._transition(run, 'failed', owned, reason='deadline')
+            messages = self.store.investigation_messages(run_id)
+            claims = {}
+            for envelope, report in messages:
+                if report is not None:
+                    claims.setdefault(report['claim_id'], set()).add(report['result'])
+            contradictions = tuple(sorted(claim for claim, results in claims.items()
+                                          if {'supports', 'refutes'} <= results))
+            for claim in contradictions:
+                self.store.record_contradiction(run_id, revision, claim, **owned)
+            if contradictions or outcome == 'failed':
+                if self.replan is not None and revision <= plan.limits.max_replans:
+                    replacement = self.replan(plan, revision, contradictions, messages)
+                    if replacement is not None:
+                        revision += 1
+                        self.store.accept_investigation(run_id, revision, replacement, **owned,
+                                                        reason='evidence_followup' if contradictions else 'dependency_failure')
+                        continue
+                if contradictions:
+                    return self._transition(run, 'needs_attention', owned, reason='evidence_contradicted')
+                return self._transition(run, 'failed', owned, reason='dependency_failure')
+            return self._transition(run, 'succeeded', owned)
+
+    def _rows(self, run_id, revision, plan, owned):
+        rows = {task.id: self.store.task(run_id, revision, task.id) for task in plan.tasks}
+        for task in plan.tasks:
+            row = rows[task.id]
+            if row['state'] == 'blocked' and any(rows[parent]['state'] in TERMINAL - {'succeeded'}
+                                                 for parent in task.depends_on):
+                self.store.transition_task(run_id, revision, task.id, row['revision'], 'skipped', **owned)
+                row['state'] = 'skipped'
+        return rows
+
+    def _schedule(self, run, revision, plan, owned):
+        active = {}
+        last_role = None
+        lost = False
+        pending_recovery = {
+            task.id for task in plan.tasks if self.store.task(run.run_id, revision, task.id)['state']
+            in ('running', 'verifying', 'needs_attention')
+        }
+        with ThreadPoolExecutor(max_workers=plan.limits.max_live) as pool:
+            while True:
+                current = self.store.get(run.run_id)
+                if current.state == 'cancelling':
+                    return 'cancelled'
+                expired = self.store.clock() >= run.deadline_at
+                rows = self._rows(run.run_id, revision, plan, owned)
+                if pending_recovery:
+                    # Reconcile persisted attempts before admitting new ones.
+                    for task in plan.tasks:
+                        if task.id not in pending_recovery:
+                            continue
+                        if len(active) >= plan.limits.max_live:
+                            break
+                        if sum(item[0].role == task.role for item in active.values()) >= plan.limits.cap(task.role):
+                            continue
+                        pending_recovery.remove(task.id)
+                        pair = self.store.latest_attempt(run.run_id, revision, task.id)
+                        if pair is None:
+                            lost = True
+                            continue
+                        attempt, session = pair
+                        if session.state == 'prepared' and expired:
+                            self._terminate(session, owned)
+                            self.store.transition_task(run.run_id, revision, task.id, rows[task.id]['revision'],
+                                                       'failed', **owned)
+                            continue
+                        active[self._dispatch(pool, run, task, attempt, session, owned)] = (task, attempt, session)
+                elif not (lost or expired):
+                    states = {key: row['state'] for key, row in rows.items()}
+                    live = tuple(task.role for task, _, _ in active.values())
+                    for task in plan.runnable(states, live, after_role=last_role):
+                        last_role = task.role
+                        rev = rows[task.id]['revision']
+                        if states[task.id] == 'blocked':
+                            rev = self.store.transition_task(run.run_id, revision, task.id, rev, 'ready', **owned)
+                        attempt, session = self.store.start_attempt(run.run_id, revision, task.id, rev, **owned,
+                            start_key=str(uuid4()), runtime_pin=self.runtime_pin, config_id=run.profile_digest,
+                            config_ref=run.profile_digest)
+                        active[self._dispatch(pool, run, task, attempt, session, owned)] = (task, attempt, session)
+                if not active:
+                    if lost:
+                        return 'unknown'
+                    if expired:
+                        return 'deadline'
+                    return 'succeeded' if all(row['state'] == 'succeeded' for row in rows.values()) else 'failed'
+                done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
+                for future in done:
+                    task, attempt, session = active.pop(future)
+                    try:
+                        result = future.result()
+                    except (OSError, ValueError, TimeoutError):
+                        result = StageResult(None)
+                    if self.store.get(run.run_id).state == 'cancelling':
+                        return 'cancelled'
+                    if result is None or result.passed is None:
+                        lost = True
+                        continue
+                    self._settle(run, revision, plan, task, attempt, session, result, owned)
+
+    def _dispatch(self, pool, run, task, attempt, session, owned):
+        if session.state == 'prepared':
+            self.store.transition_session(session.session_id, session.revision, 'starting', **owned)
+            deadline = min(run.deadline_at, self.store.clock() + task.timeout_s)
+            return pool.submit(self.handlers[task.role], task, attempt, deadline)
+        return pool.submit(self.reconcile, attempt.start_key)
+
+    def _settle(self, run, revision, plan, task, attempt, session, result, owned):
+        session = self.store.session(session.session_id)
+        passed = result.passed and len(result.evidence) <= plan.limits.max_messages_per_task
+        if passed and session.state != 'terminated':
+            try:
+                entries = tuple((Message(str(uuid5(UUID(attempt.start_key), str(index))), run.run_id,
+                                         revision, task.id, attempt.attempt_no, task.id,
+                                         'evidence', item.evidence.artifact_sha256), item)
+                                for index, item in enumerate(result.evidence))
+                if entries:
+                    self.store.publish_evidence(entries, **owned)
+            except (Conflict, ValueError):
+                passed = False
+        self._terminate(session, owned)
+        row = self.store.task(run.run_id, revision, task.id)
+        rev = row['revision']
+        if not passed:
+            if row['state'] == 'running' and attempt.attempt_no < plan.limits.max_attempts:
+                self.store.transition_task(run.run_id, revision, task.id, rev, 'ready', **owned)
+            else:
+                self.store.transition_task(run.run_id, revision, task.id, rev, 'failed', **owned)
+            return
+        if row['state'] == 'running':
+            rev = self.store.transition_task(run.run_id, revision, task.id, rev, 'verifying', **owned)
+        artifact = result.artifact or (digest([item.evidence.artifact_sha256 for item in result.evidence])
+                                       if result.evidence else None)
+        self.store.transition_task(run.run_id, revision, task.id, rev, 'succeeded', artifact=artifact, **owned)
