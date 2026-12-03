@@ -31,8 +31,9 @@ from .dto import (ErrorDTO, SessionDTO, SessionLoginDTO, CapabilitiesDTO, Overvi
                   RunSummaryDTO, RunPageDTO, RunViewDTO, RunEventsDTO, RunEventDTO, SubmitRunDTO, CancelRunDTO,
                   PlanPreviewDTO, PlanPageDTO, ApprovePlanDTO, RequestApplyDTO, ApplyRequestDTO, CapacityViewDTO)
 from .errors import ApiError
-from .operations import (OPERATIONS, execution_actor, execution_operations, execution_settings,
+from .operations import (OPERATIONS, execution_actor, execution_operations,
                          intent_access, operations_for)
+from .releases import execution_settings
 from .cache import SnapshotCache, SnapshotUnavailable, decode_cursor, encode_cursor, page
 from .reads import SNAPSHOTS
 from .relations import related as related_resources

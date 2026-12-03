@@ -123,11 +123,12 @@ def create_plan(release, root, state, unit_dir, history, port=8000, targets=(), 
         from agentiac.operations.probe import endpoint_for
         for target in targets:
             endpoint_for(root, target)
-        units = releases.render_units(release, root, state, port, targets, cert, key)
+        execution = releases.execution_unit_config(root)
+        units = releases.render_units(release, root, state, port, targets, cert, key, execution=execution)
         config = {'release': release, 'release_id': receipt['id'], 'release_receipt_sha256': snapshots.digest(Path(release) / 'release.json')
                   if (Path(release) / 'release.json').exists() else None, 'root': root, 'state': state,
                   'port': port, 'targets': sorted(set(targets)), 'cert': cert, 'key': key, 'ca': ca,
-                  'ssh_tunnel': ssh_tunnel}
+                  'ssh_tunnel': ssh_tunnel, 'execution_unit': execution}
         desired = {name: {'text': text, 'active': text is not None,
                           'enabled': bool(enable and text)} for name, text in units.items()}
     else:
@@ -271,7 +272,10 @@ def apply(plan, approval, manager=None, check_health=health):
             # Checked before any downtime: a plan's snapshot/record paths are single-use.
             raise ValueError('this exact plan was already attempted; create a new plan')
         config = plan['config']
+        execution = config.get('execution_unit', {'paths': [], 'intents': []}) if config else None
         if config and plan['action'] != 'stop':
+            if plan['action'] == 'activate' and releases.execution_unit_config(plan['root']) != execution:
+                raise ValueError('Dashboard execution permissions changed after plan review')
             receipt = releases.verify(config['release'], environment=True)
             if (receipt['id'] != config['release_id']
                     or (config.get('release_receipt_sha256') is not None and
@@ -293,6 +297,8 @@ def apply(plan, approval, manager=None, check_health=health):
             import re
             if not owner or not re.fullmatch(r'scrypt\$[0-9a-f]{32}\$[0-9a-f]{128}', owner[0]):
                 raise ValueError('initialize/recover the owner before approving service startup')
+        if execution and plan['action'] != 'stop':
+            releases.prepare_execution_paths(plan['root'], execution)
         write_json(history / '.incomplete', {'plan_hash': approval, 'plan': plan})
         schema_before = {name: snapshots.signature(Path(plan['state']) / name)
                          for name in snapshots.DATABASES} if plan['action'] != 'stop' else {}

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 
 from .snapshots import digest, fsync
@@ -137,12 +138,94 @@ def safe_path(path):
     return path
 
 
-def render_units(release, root, state, port, targets=(), cert=None, key=None):
+def execution_settings(root):
+    """Local operator declarations. Missing or invalid settings disable the new surfaces."""
+    from pathlib import Path
+
+    import yaml
+    from agentiac.repo_policy import names
+
+    root = Path(root).resolve()
+    path = root / 'agents/dashboard-execution.yml'
+    disabled = {'enabled': False, 'run_intents': False, 'plan_approvers': [], 'apply_requesters': []}
+    try:
+        if path.resolve() != path or path.stat().st_size > 16384:
+            return disabled
+        with path.open('rb') as source:
+            settings = yaml.safe_load(source.read(16385))
+    except (OSError, ValueError, yaml.YAMLError):
+        return disabled
+    if (not isinstance(settings, dict) or set(settings) - disabled.keys()
+            or any(type(settings.get(key, False)) is not bool for key in ('enabled', 'run_intents'))
+            or any(not names(settings.get(key, [])) for key in ('plan_approvers', 'apply_requesters'))):
+        return disabled
+    return {**disabled, **settings}
+
+
+def _ledger_paths(root):
+    from agentiac.execution.service import STATE_PATH as execution
+    from agentiac.operations.plan_store import STATE_PATH as plans
+
+    canonical = Path(root).resolve()
+    return canonical / execution, canonical / plans
+
+
+def execution_unit_config(root):
+    """Collect only the approved API state directories and intent gates."""
+    policy = execution_settings(root)
+    execution, plans = _ledger_paths(root)
+    paths, intents = [], []
+    if policy['enabled']:
+        # A read-only SQLite connection to a WAL database may still need to initialize its sidecars.
+        paths.append(safe_path(execution))
+        if policy['run_intents']:
+            intents.append('run-intents')
+        if policy['plan_approvers'] or policy['apply_requesters']:
+            paths.append(safe_path(plans))
+        if policy['plan_approvers']:
+            intents.append('approve-plan')
+        if policy['apply_requesters']:
+            intents.append('request-apply')
+    result = {'paths': paths, 'intents': intents}
+    _validate_execution_unit(root, result)
+    return result
+
+
+def _validate_execution_unit(root, execution):
+    if (not isinstance(execution, dict) or set(execution) != {'paths', 'intents'}
+            or not isinstance(execution['paths'], list) or not isinstance(execution['intents'], list)):
+        raise ValueError('invalid Dashboard execution permissions')
+    allowed = tuple(map(safe_path, _ledger_paths(root)))
+    paths, intents = execution['paths'], execution['intents']
+    required = {'run-intents': allowed[0], 'approve-plan': allowed[1], 'request-apply': allowed[1]}
+    for value in paths:
+        if value not in allowed or Path(value).resolve() != Path(value):
+            raise ValueError('Dashboard ledger directory is outside its allowed location or symlinked')
+    if any(action not in required or required[action] not in paths for action in intents):
+        raise ValueError('Dashboard intent is missing its approved ledger directory')
+
+
+def prepare_execution_paths(root, execution):
+    """Provision exact planned directories without creating or migrating databases."""
+    _validate_execution_unit(root, execution)
+    for value in execution['paths']:
+        path = Path(value)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = path.lstat()
+        if (path.resolve() != path or not stat.S_ISDIR(info.st_mode) or
+                info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ValueError('Dashboard ledger directory must be private and owned by the operator')
+
+
+def render_units(release, root, state, port, targets=(), cert=None, key=None, *, execution=None):
     release, root, state = map(safe_path, (release, root, state))
     if not 1024 <= port <= 65535:
         raise ValueError('invalid unprivileged dashboard port')
     if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', target) for target in targets):
         raise ValueError('invalid probe target ID')
+    execution = execution_unit_config(root) if execution is None else execution
+    _validate_execution_unit(root, execution)
     tls = validate_tls(cert, key)
     tls_args = (' --tls-cert ' + safe_path(cert) + ' --tls-key ' + safe_path(key)) if tls else ''
     prefix = (f'{MARKER}\n[Unit]\nDescription=agentiac private management\n'
@@ -152,7 +235,9 @@ def render_units(release, root, state, port, targets=(), cert=None, key=None):
               'Environment=PYTHONDONTWRITEBYTECODE=1\nUMask=0077\nNoNewPrivileges=yes\n'
               f'ProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={state}\n'
               'MemoryMax=512M\nCPUQuota=100%\nKillMode=control-group\nTimeoutStopSec=10\n')
-    api = (prefix + f'ExecStart={release}/.venv/bin/python -m agentiac.management.main --host 127.0.0.1 --port {port}'
+    api_access = ''.join(f'ReadWritePaths={path}\n' for path in execution['paths'])
+    api_access += "Environment=AGENTIAC_DASHBOARD_INTENTS=" + ','.join(execution['intents']) + '\n'
+    api = (prefix + api_access + f'ExecStart={release}/.venv/bin/python -m agentiac.management.main --host 127.0.0.1 --port {port}'
            + tls_args + '\nRestart=on-failure\nRestartSec=5\nPrivateTmp=yes\n\n[Install]\nWantedBy=default.target\n')
     worker = None
     if targets:

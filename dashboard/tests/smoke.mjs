@@ -273,7 +273,9 @@ assert ready.wait(3), 'fixture worker did not publish readiness'
 sock = socket.socket(); sock.bind(('127.0.0.1', 0)); sock.listen(128)
 print(sock.getsockname()[1], flush=True)
 uvicorn.Server(uvicorn.Config(api.app, log_level='error', proxy_headers=False)).run(sockets=[sock])
-`], {cwd: coreRoot, env: {...process.env, AGENTIAC_ROOT: siteRoot, AGENTIAC_STATE_ROOT: stateRoot, PYTHONPATH: join(coreRoot, 'src')}, stdio: ['ignore', 'pipe', 'pipe']});
+`], {cwd: coreRoot, env: {...process.env, AGENTIAC_ROOT: siteRoot, AGENTIAC_STATE_ROOT: stateRoot,
+  AGENTIAC_DASHBOARD_INTENTS: 'run-intents,approve-plan,request-apply',
+  PYTHONPATH: join(coreRoot, 'src')}, stdio: ['ignore', 'pipe', 'pipe']});
  children.push(python);
  let output = '';
  python.stdout.on('data', b => output += b);

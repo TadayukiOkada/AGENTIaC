@@ -24,6 +24,7 @@ from .workspaces import Change, FrozenChange, WorkspaceManager, ordered_changes
 
 
 RESULT = '.agentiac-result.json'
+STATE_PATH = Path('artifacts/execution')
 
 
 def _read(path, limit=65536):
@@ -185,7 +186,7 @@ def _managed_ingress_live(site):
 class ExecutionService:
     def __init__(self, site, *, state=None, actor=None):
         self.site = Path(site)
-        self.root = Path(state) if state else self.site / 'artifacts/execution'
+        self.root = Path(state) if state else self.site / STATE_PATH
         self.actor = actor if actor is not None else pwd.getpwuid(os.getuid()).pw_name
         self.store = ExecutionStore(self.root / 'execution.sqlite')
         self.backend = DockerBackend(self.root / 'native', site=self.site)

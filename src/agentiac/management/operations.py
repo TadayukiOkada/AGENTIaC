@@ -3,6 +3,8 @@
 The probe entry is a placeholder: `operations_for` replaces its `implemented` and `reason` on every read
 from the ledger's ready, explicitly allowlisted probe workers.
 """
+import os
+
 from .dto import OperationDTO
 
 
@@ -36,30 +38,6 @@ def operations_for(ledger):
             if op.id == 'probe-node' else op for op in OPERATIONS]
 
 
-def execution_settings(root):
-    """Local operator declarations. Missing or invalid settings disable the new surfaces."""
-    from pathlib import Path
-
-    import yaml
-    from agentiac.repo_policy import names
-
-    root = Path(root).resolve()
-    path = root / 'agents/dashboard-execution.yml'
-    disabled = {'enabled': False, 'run_intents': False, 'plan_approvers': [], 'apply_requesters': []}
-    try:
-        if path.resolve() != path or path.stat().st_size > 16384:
-            return disabled
-        with path.open('rb') as source:
-            settings = yaml.safe_load(source.read(16385))
-    except (OSError, ValueError, yaml.YAMLError):
-        return disabled
-    if (not isinstance(settings, dict) or set(settings) - disabled.keys()
-            or any(type(settings.get(key, False)) is not bool for key in ('enabled', 'run_intents'))
-            or any(not names(settings.get(key, [])) for key in ('plan_approvers', 'apply_requesters'))):
-        return disabled
-    return {**disabled, **settings}
-
-
 def execution_actor(session):
     # The local CLI initializes exactly one browser owner credential for its Unix account.
     if session['actor'] == 'owner':
@@ -74,11 +52,16 @@ def intent_access(settings, session):
     actor = execution_actor(session)
     operator = session['permission'] in ('operator', 'admin')
     enabled = settings['enabled']
-    return {
+    access = {
         'run-intents': enabled and operator and settings['run_intents'],
         'approve-plan': enabled and operator and actor in settings['plan_approvers'],
         'request-apply': enabled and session['permission'] == 'admin' and actor in settings['apply_requesters'],
     }
+    deployed = os.environ.get('AGENTIAC_DASHBOARD_INTENTS')
+    if deployed is not None:
+        allowed = set(deployed.split(','))
+        return {action: permitted and action in allowed for action, permitted in access.items()}
+    return access
 
 
 def execution_operations(settings, session):

@@ -168,3 +168,13 @@ class DashboardExecutionTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json()['state'], 'declared')
         self.assertEqual(result.json()['endpoints'][0]['slots'], 1)
+
+    def test_deployed_intent_gate_limits_later_local_flag_changes(self):
+        with patch.dict('os.environ', {'AGENTIAC_DASHBOARD_INTENTS': ''}):
+            runs = self.client.get('/api/v1/runs')
+            self.assertEqual(runs.status_code, 200)
+            self.assertFalse(runs.json()['can_submit'])
+            self.assertEqual(self.post('/runs', self.request).status_code, 403)
+        with patch.dict('os.environ', {'AGENTIAC_DASHBOARD_INTENTS': 'run-intents'}):
+            self.assertTrue(self.client.get('/api/v1/runs').json()['can_submit'])
+            self.assertEqual(self.submit()['state'], 'queued')
