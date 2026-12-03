@@ -43,6 +43,7 @@ test_cloud_egress
 test_execution_graph
 test_execution_runtime
 test_execution_workflow
+test_workspace_integration
 test_example_site
 test_failures
 test_former_names
