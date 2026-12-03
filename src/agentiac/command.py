@@ -212,14 +212,23 @@ def ops(args):
         return script('update.py', args.update_action, *([args.id] if args.update_action == 'plan' else []),
                       *['--json'] * args.json, *['--notify'] * getattr(args, 'notify', False))
     if action == 'backup':
-        return script('backup-control.py', args.backup_action, '--destination', args.destination,
-                      '--keep', str(args.keep), *['--dry-run'] * args.dry_run)
+        if args.backup_action == 'execution-snapshot':
+            if args.dry_run or args.destination or args.keep is not None:
+                raise SystemExit('execution-snapshot requires a local --into path and no set-B options')
+            return script('backup-control.py', args.backup_action, '--into', args.into)
+        return script('backup-control.py', args.backup_action, '--destination', args.destination or backup.DESTINATION,
+                      '--keep', str(args.keep if args.keep is not None else 4), *['--dry-run'] * args.dry_run)
     if action == 'recover':
         argv = [args.recover_action]
         if args.recover_action == 'pause':
             argv += [f'{args.minutes:g}'] + (['--reason', args.reason] if args.reason else [])
         argv += (['--check'] * getattr(args, 'check', False)) + (['--json'] * getattr(args, 'json', False))
         return script('recover.py', *argv)
+    if action == 'restore' and getattr(args, 'execution_snapshot', None):
+        if (not args.into or args.host or args.backend or args.archive or args.sha256 or args.destination
+                or args.dry_run or args.check):
+            raise SystemExit('execution snapshot restore requires only --execution-snapshot PATH and --into PATH')
+        return script('restore-control.py', '--execution-snapshot', args.execution_snapshot, '--into', args.into)
     if action == 'restore' and not args.host:
         if not args.into:
             raise SystemExit(explain('ops restore needs one of its two forms',
@@ -1455,13 +1464,15 @@ def build_parser(former=True):
     q.add_argument('--json', action='store_true', help='one JSON document instead of the gate report')
     q = o.add_parser('backup', help='the control backup (IP-15): what it covers, run it, verify a restore')
     b = q.add_subparsers(dest='backup_action', required=True, metavar='ACTION')
+    p = b.add_parser('execution-snapshot', help='write an opted-in private, local execution snapshot')
+    p.add_argument('--into', required=True, metavar='PATH', help='fresh owner-only directory outside the Site')
     b.add_parser('plan', help='what the set covers today; writes nothing and reaches no host')
     b.add_parser('run', help='build the archive, upload it, prune to the retention rule, record it')
     b.add_parser('verify', help='download the last archive back, compare its hash, re-run the aggregation')
     b.add_parser('prune', help='apply the retention rule to the remote only')
     b.add_parser('status', help='what was last backed up, and how old that is')
-    q.add_argument('--destination', default=backup.DESTINATION, help='rclone remote and path')
-    q.add_argument('--keep', type=int, default=4, help='weekly archives kept, newest first')
+    q.add_argument('--destination', help='rclone remote and path (default: the Site backup destination)')
+    q.add_argument('--keep', type=int, help='weekly archives kept, newest first (default: 4)')
     q.add_argument('--dry-run', action='store_true', help='build the archive and stop before uploading')
     q = o.add_parser('recover', help='re-claim the host the route points at, and never move the route '
                                      '(recovery-only)')
@@ -1489,6 +1500,7 @@ def build_parser(former=True):
     q.add_argument('--json', action='store_true', help='with HOST: one JSON document instead of the gate report')
     q.add_argument('--into', metavar='PATH', help='an agentiac checkout with no records of its own '
                                                   '(the control restore)')
+    q.add_argument('--execution-snapshot', metavar='PATH', help='verify and restore a private snapshot into quarantine')
     q.add_argument('--archive', help='a remote archive the backup record does not name')
     q.add_argument('--sha256', help='its digest, required with --archive')
     q.add_argument('--destination', default=None, help='rclone remote and path (default: what the record says)')

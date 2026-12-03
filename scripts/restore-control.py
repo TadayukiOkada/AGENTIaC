@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -147,11 +148,21 @@ def main(argv=None, destination=None, fetcher=None, runner=subprocess.run, recor
     parser = argparse.ArgumentParser(prog='restore-control.py', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--into', required=True, help='an agentiac checkout with no records of its own')
+    parser.add_argument('--execution-snapshot', type=Path, help='local execution snapshot archive')
     parser.add_argument('--archive', help='a remote archive the backup record does not name')
     parser.add_argument('--sha256', help='its digest, required with --archive')
     parser.add_argument('--destination', default=None, help='rclone remote and path (default: the record, then the declared backup_destination)')
     parser.add_argument('--dry-run', action='store_true', help='print what would happen and change nothing')
     args = parser.parse_args(argv)
+    if args.execution_snapshot is not None:
+        if args.archive or args.sha256 or args.destination or args.dry_run:
+            parser.error('execution restore requires only --execution-snapshot and --into')
+        try:
+            report = backup.restore_execution(args.execution_snapshot, args.into, root=ROOT)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            refuse(str(error))
+        print(json.dumps(report, sort_keys=True))
+        return 0
     record = record if record is not None else loader(ROOT)
     where = target(ROOT, args.into, holds_the_records=record is not None)
     destination = args.destination or (record or {}).get('destination') or backup.destination(ROOT)
