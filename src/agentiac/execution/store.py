@@ -210,10 +210,33 @@ class ExecutionStore:
             row = self._run(db, run_id)
             return self._dto(row) if row is not None else None
 
-    def events(self, run_id, *, after=0, limit=50):
+    def visible_runs(self, *, actor, repos, after='', limit=50):
+        text_id(actor)
+        if after:
+            request_key(after)
+        bounded_int(limit, 1, 200)
+        if not repos:
+            return ()
+        with self._connection() as db:
+            if db is None:
+                return ()
+            rows = db.execute(
+                "SELECT * FROM runs WHERE actor_id=? AND run_id>? AND "
+                "json_extract(spec,'$.repo_id') IN (SELECT value FROM json_each(?)) ORDER BY run_id LIMIT ?",
+                (actor, after, document(tuple(repos)), limit))
+            return tuple(self._dto(row) for row in rows)
+
+    def events(self, run_id, *, after=0, limit=50, anchor=None):
         bounded_int(after, 0, 2**63 - 1)
         bounded_int(limit, 1, 200)
         with self._connection() as db:
+            if db is not None and anchor is not None:
+                db.execute('BEGIN')
+            if anchor is not None:
+                row = None if db is None else db.execute('SELECT * FROM events WHERE run_id=? AND seq=?',
+                                                         (run_id, after)).fetchone()
+                if row is None or digest(asdict(Event(**dict(row)))) != anchor:
+                    raise Conflict('event cursor no longer belongs to this run snapshot')
             rows = () if db is None else db.execute(
                 'SELECT * FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?', (run_id, after, limit))
             events = tuple(Event(**dict(row)) for row in rows)

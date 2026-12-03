@@ -221,7 +221,12 @@ class ExecutionService:
         return run
 
     def submit(self, *, repo, profile, goal, request_id, deadline):
-        approved = _profile(_read(profile))
+        run = self.accept_submit(repo=repo, profile=profile, goal_text=_read(goal, 16384).decode(),
+                                 request_id=request_id, deadline=deadline)
+        return self.execute(run.run_id)
+
+    def accept_submit(self, *, repo, profile, goal_text, request_id, deadline):
+        approved = _profile(profile if isinstance(profile, bytes) else _read(profile))
         mode = 'read_only' if 'investigation' in approved else 'workspace_write'
         entry, policy = self._policy(repo, mode)
         request_key(request_id)
@@ -229,9 +234,9 @@ class ExecutionService:
         base = repo_policy.git(checkout.top, 'rev-parse', 'HEAD^{commit}').strip()
         if not agent_sandbox._local_alias(declared.load(self.site), approved['alias']):
             raise ValueError('workflow alias is not declared local')
-        goal_text = _read(goal, 16384).decode()
-        if not goal_text.strip():
-            raise ValueError('workflow goal is empty')
+        if (not isinstance(goal_text, str) or not goal_text.strip() or
+                len(goal_text.encode()) > 16384):
+            raise ValueError('workflow goal is empty or oversized')
         goal_ref = digest(goal_text)
         configuration = {'profile': approved, 'goal': goal_text, 'checkout': checkout.binding}
         profile_digest = digest(configuration)
@@ -242,9 +247,27 @@ class ExecutionService:
             self._check_parallel(_workspace_plan(approved, deadline)[0])
         self._prepare_state()
         _save(self.root / 'config' / profile_digest, json.dumps(configuration).encode())
-        run = self.store.submit(spec, actor=self.actor, request_id=request_id, profile_digest=profile_digest,
-                                policy_rev=policy)
-        return self.execute(run.run_id)
+        return self.store.submit(spec, actor=self.actor, request_id=request_id, profile_digest=profile_digest,
+                                 policy_rev=policy)
+
+    def readable_repositories(self):
+        policy = repo_policy.read(self.site)
+        if repo_policy.problems(policy):
+            return ()
+        return tuple(sorted(entry['id'] for entry in policy['repos']
+                            if self.actor in entry['allowed_principals']))
+
+    def visible_run(self, run_id):
+        run = self._owned_run(run_id)
+        if run.spec.repo_id not in self.readable_repositories():
+            raise ValueError('run is unavailable')
+        return run
+
+    def visible_runs(self, *, after='', limit=50):
+        return self.store.visible_runs(actor=self.actor, repos=self.readable_repositories(), after=after, limit=limit)
+
+    def visible_events(self, run_id, *, after=0, anchor=None, limit=50):
+        return self.store.events(self.visible_run(run_id).run_id, after=after, limit=limit, anchor=anchor)
 
     def show(self, run_id):
         return self._owned_run(run_id)
@@ -253,9 +276,12 @@ class ExecutionService:
         return self.store.events(self._owned_run(run_id).run_id, after=after)
 
     def cancel(self, run_id, revision, request_id):
-        self._owned_run(run_id)
-        run = self.store.cancel(run_id, revision, actor=self.actor, request_id=request_id)
+        run = self.accept_cancel(run_id, revision, request_id)
         return self.execute(run_id) if run.state == 'cancelling' else run
+
+    def accept_cancel(self, run_id, revision, request_id, *, require_repository=False):
+        run = self.visible_run(run_id) if require_repository else self._owned_run(run_id)
+        return self.store.cancel(run.run_id, revision, actor=self.actor, request_id=request_id)
 
     def execute(self, run_id, *, resume=False):
         run = self._owned_run(run_id)

@@ -34,3 +34,63 @@ def operations_for(ledger):
             'reason': 'Ready minimal OS/CPU/memory worker: ' + ', '.join(targets)
                       if targets else 'No ready, explicitly allowlisted minimal-probe worker'})
             if op.id == 'probe-node' else op for op in OPERATIONS]
+
+
+def execution_settings(root):
+    """Local operator declarations. Missing or invalid settings disable the new surfaces."""
+    from pathlib import Path
+
+    import yaml
+    from agentiac.repo_policy import names
+
+    root = Path(root).resolve()
+    path = root / 'agents/dashboard-execution.yml'
+    disabled = {'enabled': False, 'run_intents': False, 'plan_approvers': [], 'apply_requesters': []}
+    try:
+        if path.resolve() != path or path.stat().st_size > 16384:
+            return disabled
+        with path.open('rb') as source:
+            settings = yaml.safe_load(source.read(16385))
+    except (OSError, ValueError, yaml.YAMLError):
+        return disabled
+    if (not isinstance(settings, dict) or set(settings) - disabled.keys()
+            or any(type(settings.get(key, False)) is not bool for key in ('enabled', 'run_intents'))
+            or any(not names(settings.get(key, [])) for key in ('plan_approvers', 'apply_requesters'))):
+        return disabled
+    return {**disabled, **settings}
+
+
+def execution_actor(session):
+    # The local CLI initializes exactly one browser owner credential for its Unix account.
+    if session['actor'] == 'owner':
+        import os
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name
+    return session['actor']
+
+
+def intent_access(settings, session):
+    actor = execution_actor(session)
+    operator = session['permission'] in ('operator', 'admin')
+    enabled = settings['enabled']
+    return {
+        'run-intents': enabled and operator and settings['run_intents'],
+        'approve-plan': enabled and operator and actor in settings['plan_approvers'],
+        'request-apply': enabled and session['permission'] == 'admin' and actor in settings['apply_requesters'],
+    }
+
+
+def execution_operations(settings, session):
+    enabled = settings['enabled']
+    access = intent_access(settings, session)
+    return [OperationDTO(id=key, phase='A20', permission=permission, readonly=permission == 'viewer',
+                         implemented=enabled if permission == 'viewer' else access[key], reason=reason)
+            for key, permission, reason in (
+                ('read-runs', 'viewer', 'Read authorized saved Runs and events'),
+                ('read-plans', 'viewer', 'Read saved operation plan previews'),
+                ('read-capacity', 'viewer', 'Read declared capacity limits'),
+                ('run-intents', 'operator', 'Queue submit and cancel intents'),
+                ('approve-plan', 'operator', 'Approve an exact operation plan preview'),
+                ('request-apply', 'admin', 'Record an apply request for an approved preview'),
+            )]

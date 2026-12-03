@@ -105,3 +105,66 @@ class DashboardExecutionTests(unittest.TestCase):
             self.assertEqual(self.post(path + '/approve', payload).status_code, 202)
             self.assertEqual(self.post(path + '/approve', payload).status_code, 202)
         self.assertEqual(self.client.get('/api/v1' + path).json()['state'], 'approved')
+
+    def test_repository_access_is_checked_on_reads_and_cancel(self):
+        queued = self.submit()
+        policy_path = self.root / 'agents/execution.yml'
+        policy = yaml.safe_load(policy_path.read_text())
+        policy['repos'][0]['allowed_principals'] = ['different']
+        policy_path.write_text(yaml.safe_dump(policy))
+        path = '/runs/' + queued['run_id']
+        self.assertEqual(self.client.get('/api/v1/runs').json()['runs'], [])
+        self.assertEqual(self.client.get('/api/v1' + path).status_code, 404)
+        self.assertEqual(self.client.get('/api/v1' + path + '/events').status_code, 404)
+        body = {'expected_revision': queued['revision'], 'request_id': str(uuid4())}
+        self.assertEqual(self.post(path + '/cancel', body).status_code, 404)
+        self.assertEqual(self.post('/runs', self.request).status_code, 403)
+
+    def test_apply_intent_is_separate_and_never_applies(self):
+        plan = RoutePlan('old', 'new', 'a' * 64, 'b' * 64, 'c' * 64, 'endpoint')
+        ledger = PlanStore(self.root)
+        ledger.prepare_route(plan)
+        ledger.approve(plan.digest, actor='fixture', expires_at=int(ledger.clock()) + 200)
+        path = '/plans/' + plan.digest
+        record = self.client.get('/api/v1' + path).json()
+        payload = {'digest': plan.digest, 'expected_revision': record['revision'], 'request_id': str(uuid4())}
+        self.assertEqual(self.post(path + '/apply-intent', payload).status_code, 403)
+        self.permission = 'admin'
+        self.assertEqual(self.post(path + '/apply-intent', payload).status_code, 403)
+        settings_path = self.root / 'agents/dashboard-execution.yml'
+        settings = yaml.safe_load(settings_path.read_text())
+        settings['apply_requesters'] = ['fixture']
+        settings_path.write_text(yaml.safe_dump(settings))
+        with patch.object(PlanStore, 'apply', side_effect=AssertionError('HTTP applied an operation')):
+            self.assertEqual(self.post(path + '/apply-intent', {**payload, 'expected_revision': '0' * 64}).status_code,
+                             409)
+            self.assertEqual(self.post(path + '/apply-intent', payload).status_code, 202)
+            self.assertEqual(self.post(path + '/apply-intent', payload).json()['request_id'], payload['request_id'])
+        self.assertEqual(self.client.get('/api/v1' + path).json()['state'], 'approved')
+
+    def test_saved_event_cursor_detects_different_snapshot(self):
+        from agentiac.management.cache import encode_cursor
+
+        run = self.submit()
+        path = '/api/v1/runs/' + run['run_id'] + '/events'
+        first = self.client.get(path).json()
+        stale = encode_cursor('run-events:' + run['run_id'] + ':fixture',
+                              str(first['events'][0]['seq']) + ':' + '0' * 64)
+        self.assertEqual(self.client.get(path, params={'cursor': stale}).status_code, 410)
+        self.assertEqual(self.client.get(path).json()['events'], first['events'])
+
+    def test_capacity_is_declared_limits_and_no_runtime_collection(self):
+        (self.root / 'infra').mkdir()
+        (self.root / 'infra/serving.yml').write_text(yaml.safe_dump({
+            'version': 1, 'pools': {'pool': {'slots': 2, 'kv': 4096, 'prefill': 2}},
+            'endpoints': {'endpoint': {'pool': 'pool', 'slots': 1, 'kv': 4096, 'prefill': 1}},
+            'profiles': {'profile': {'endpoint': 'endpoint', 'context': 4096}},
+            'aliases': {'alias': 'profile'},
+            'limits': {'principal_slots': 1, 'run_slots': 1, 'session_slots': 1,
+                       'queue_bytes': 8192, 'queue_items': 8, 'quantum': 1, 'max_skips': 1},
+        }))
+        with patch('subprocess.Popen', side_effect=AssertionError('GET spawned a process')):
+            result = self.client.get('/api/v1/capacity')
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()['state'], 'declared')
+        self.assertEqual(result.json()['endpoints'][0]['slots'], 1)

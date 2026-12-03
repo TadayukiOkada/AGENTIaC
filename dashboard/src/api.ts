@@ -56,3 +56,20 @@ export async function pages<P extends { next_cursor?: string | null }>(path: str
   } while (cursor)
   return out
 }
+
+export function postIntent<T>(path: string, csrfToken: string, body: object): Promise<T> {
+  return api<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    body: JSON.stringify(body),
+  })
+}
+
+export async function snapshotPages<P extends { next_cursor?: string | null }>(path: string): Promise<P[]> {
+  try {
+    return await pages<P>(path)
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 410) throw error
+    return pages<P>(path)
+  }
+}

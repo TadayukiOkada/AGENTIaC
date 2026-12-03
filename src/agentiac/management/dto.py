@@ -346,3 +346,137 @@ class OverviewDTO(BaseModel):
 
 def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+class RunSummaryDTO(BaseModel):
+    run_id: str
+    repo_id: str
+    profile: str
+    base_commit: str
+    mode: Literal['read_only', 'workspace_write']
+    state: Literal['queued', 'active', 'integrating', 'cancelling', 'succeeded', 'failed', 'cancelled', 'needs_attention']
+    revision: int
+    deadline_at: str
+
+
+class RunPageDTO(BaseModel):
+    schema_version: int = 1
+    as_of: str
+    next_cursor: str | None = None
+    runs: list[RunSummaryDTO]
+    repositories: list[str] = Field(default_factory=list)
+    profiles: list[str] = Field(default_factory=list)
+    can_submit: bool = False
+
+
+class RunViewDTO(BaseModel):
+    schema_version: int = 1
+    as_of: str
+    run: RunSummaryDTO
+    can_cancel: bool = False
+
+
+class RunEventDTO(BaseModel):
+    seq: int
+    ts: str
+    kind: str
+    task_id: str | None = None
+    attempt_id: int | None = None
+    state_from: str | None = None
+    state_to: str | None = None
+    reason_code: str | None = None
+    artifact_ref: str | None = None
+
+
+class RunEventsDTO(BaseModel):
+    schema_version: int = 1
+    as_of: str
+    next_cursor: str | None = None
+    has_more: bool = False
+    events: list[RunEventDTO]
+
+
+class SubmitRunDTO(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    repo_id: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+    profile: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+    goal: str = Field(min_length=1, max_length=4096)
+    request_id: str = Field(pattern=r'^[0-9a-f-]{36}$')
+    deadline_s: int = Field(ge=1, le=86400, strict=True)
+
+
+class CancelRunDTO(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    request_id: str = Field(pattern=r'^[0-9a-f-]{36}$')
+    expected_revision: int = Field(ge=0, le=9007199254740991, strict=True)
+
+
+class PlanPhaseDTO(BaseModel):
+    position: int
+    state: str
+    phase: str | None = None
+
+
+class PlanPreviewDTO(BaseModel):
+    schema_version: int = 1
+    digest: str
+    revision: str
+    kind: Literal['fixture', 'route', 'calibrate', 'adopt-profile']
+    state: str
+    previous: str | None = None
+    target: str | None = None
+    endpoint: str | None = None
+    approval_expires_at: str | None = None
+    parameters: dict[str, int | str] = Field(default_factory=dict)
+    steps: list[PlanPhaseDTO]
+    can_approve: bool = False
+    can_request_apply: bool = False
+
+
+class PlanPageDTO(BaseModel):
+    schema_version: int = 1
+    as_of: str
+    next_cursor: str | None = None
+    plans: list[PlanPreviewDTO]
+
+
+class ApprovePlanDTO(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    expected_revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+    expires_at: int = Field(gt=0, le=253402300799, strict=True)
+
+
+class RequestApplyDTO(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    expected_revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+    request_id: str = Field(pattern=r'^[0-9a-f-]{36}$')
+
+
+class ApplyRequestDTO(BaseModel):
+    schema_version: int = 1
+    digest: str
+    request_id: str
+    state: Literal['requested'] = 'requested'
+
+
+class CapacityLimitDTO(BaseModel):
+    id: str
+    pool: str | None = None
+    slots: int
+    kv: int
+    prefill: int
+
+
+class CapacityViewDTO(BaseModel):
+    schema_version: int = 1
+    as_of: str
+    state: Literal['declared', 'unavailable']
+    pools: list[CapacityLimitDTO] = Field(default_factory=list)
+    endpoints: list[CapacityLimitDTO] = Field(default_factory=list)
+    principal_slots: int | None = None
+    run_slots: int | None = None
+    session_slots: int | None = None
+    queue_items: int | None = None
+    queue_bytes: int | None = None
