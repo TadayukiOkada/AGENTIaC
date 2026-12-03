@@ -610,10 +610,14 @@ def _plan_preview(record, access):
                           state=record['state'], previous=spec.get('previous'), target=spec.get('target'),
                           endpoint=spec.get('endpoint'), approval_expires_at=_timestamp(expires) if expires else None,
                           parameters={key: spec[key] for key in ('ttl_s', 'max_concurrency', 'memory_floor_bytes',
-                                      'profile_digest', 'permit_digest', 'evidence_digest', 'old_render', 'new_render')
-                                      if key in spec},
+                                      'profile_digest', 'permit_digest', 'evidence_digest', 'old_render', 'new_render',
+                                      'phase', 'node', 'backend', 'profile', 'draft_digest', 'candidate_revision',
+                                      'candidate_pin', 'rollback_pin',
+                                      'claim_floor_bytes', 'disk_floor_bytes', 'suite', 'cohort')
+                                      if spec.get(key) is not None},
                           steps=record['steps'], can_approve=access['approve-plan'] and record['state'] == 'planned',
-                          can_request_apply=access['request-apply'] and record['state'] == 'approved' and
+                          can_request_apply=spec.get('scope') != 'lifecycle-update' and access['request-apply'] and
+                          record['state'] == 'approved' and
                           expires is not None and expires > datetime.datetime.now(datetime.timezone.utc).timestamp())
 
 

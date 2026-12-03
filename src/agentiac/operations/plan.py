@@ -248,3 +248,96 @@ class AdoptionPlan:
         except (AttributeError, TypeError, ValueError):
             pass
         raise ValueError('invalid adoption plan')
+
+
+@dataclass(frozen=True)
+class LifecyclePlan:
+    phase: str
+    node: str
+    target: str
+    previous: str
+    backend: str
+    profile: str | None
+    suite: str
+    cohort: str
+    candidate_alias: str
+    previous_alias: str
+    rollback_artifact: str
+    draft_digest: str
+    candidate_revision: str
+    candidate_pin: str
+    rollback_pin: str
+    evidence_digest: str
+    claim_floor_bytes: int
+    disk_floor_bytes: int
+    prepare_mode: str
+
+    def __post_init__(self):
+        from agentiac.discovery import artifact_path, identifier, pinned
+
+        if self.phase not in ('evaluate', 'promote', 'rollback'):
+            raise ValueError('invalid lifecycle proposal phase')
+        for value in (self.node, self.target, self.previous, self.backend, self.suite, self.cohort,
+                      self.candidate_alias, self.previous_alias):
+            identifier(value)
+        artifact_path(self.rollback_artifact)
+        if self.profile is not None:
+            identifier(self.profile)
+        pinned(self.candidate_revision, revision=True)
+        for value in (self.draft_digest, self.candidate_pin, self.rollback_pin, self.evidence_digest):
+            pinned(value)
+        for value in (self.claim_floor_bytes, self.disk_floor_bytes):
+            if type(value) is not int or value <= 0:
+                raise ValueError('lifecycle proposals require positive floors')
+        if self.target == self.previous or self.prepare_mode not in ('isolated', 'container'):
+            raise ValueError('invalid lifecycle route or prepare mode')
+
+    @property
+    def steps(self):
+        return {'evaluate': ('prepare', 'verify'), 'promote': ('prepare', 'verify', 'route'),
+                'rollback': ('verify', 'route')}[self.phase]
+
+    def document(self):
+        prepare = ['ops', 'prepare', self.node, '--backend', self.backend]
+        if self.prepare_mode == 'isolated':
+            prepare.extend(('--download', '--isolated'))
+        destination = self.previous if self.phase == 'rollback' else self.target
+        conditions = {
+            'prepare': {'requires': ['declared-candidate-pin', 'claim-floor', 'disk-floor', 'previous-route'],
+                        'observes': ['prepared-artifact-pins', 'unchanged-route-baseline'], 'argv': prepare},
+            'verify': {'requires': ['prepared-artifact-pins', 'rollback-artifact-pin'],
+                       'observes': ['serving-cohort', 'suite-evidence', 'rollback-trial']},
+            'route': {'requires': ['unchanged-route-baseline', 'verified-destination-pin', 'rollback-trial'],
+                      'observes': ['destination-serving', 'route-health'], 'destination': destination,
+                      'source': self.target if self.phase == 'rollback' else self.previous},
+        }
+        if self.phase == 'evaluate':
+            conditions['verify']['suite_argv'] = [
+                'eval', 'suite', 'run', '--alias', self.previous_alias, '--alias', self.candidate_alias,
+                '--task', self.suite, '--promotion-cohort', self.cohort, '--rollback-artifact', self.rollback_artifact,
+            ]
+        if self.phase == 'promote':
+            conditions['prepare'] = {'requires': ['declared-candidate-pin', 'previous-route'],
+                                     'observes': ['prepared-artifact-pins', 'claim-floor', 'disk-floor']}
+        if self.phase == 'rollback':
+            conditions['verify'] = {'requires': ['rollback-artifact-pin', 'unchanged-route-baseline'],
+                                    'observes': ['rollback-trial', 'rollback-claim-floor']}
+        if self.profile and self.phase == 'evaluate':
+            conditions['prepare']['download_argv'] = ['ops', 'download', self.node, '--model', self.profile]
+        return {'schema_version': SCHEMA, 'scope': 'lifecycle-update', **self.__dict__,
+                'conditions': {phase: conditions[phase] for phase in self.steps}}
+
+    @property
+    def digest(self):
+        return hashlib.sha256(canonical(self.document()).encode('ascii')).hexdigest()
+
+    @classmethod
+    def parse(cls, document):
+        try:
+            plan = cls(**{key: value for key, value in document.items()
+                          if key not in ('schema_version', 'scope', 'conditions')})
+            if canonical(plan.document()) == canonical(document):
+                return plan
+        except (AttributeError, TypeError, ValueError):
+            pass
+        raise ValueError('invalid lifecycle update proposal')

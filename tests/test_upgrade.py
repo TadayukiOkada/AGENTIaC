@@ -919,5 +919,130 @@ class ContainerPlanTests(SyntheticSiteTestCase):
         self.assertTrue(any('does not match' in b or 'has sha256' in b for b in blocked['blockers']), blocked['blockers'])
 
 
+class LifecycleProposalTests(unittest.TestCase):
+    def setUp(self):
+        import datetime
+        import hashlib
+        from types import SimpleNamespace
+
+        from agentiac import catalog, discovery
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.now = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        self.files = []
+        manifests = {}
+        for target, payload in (('trial', b'candidate'), ('incumbent', b'rollback')):
+            area = self.root / target
+            area.mkdir()
+            (area / 'weights.bin').write_bytes(payload)
+            pin = discovery.ArtifactPin('weights.bin', len(payload), hashlib.sha256(payload).hexdigest())
+            self.files.append(pin)
+            manifests[target] = {'id': target, 'model_repository': 'fixture/model', 'model_revision': 'a' * 40,
+                                 'files': [{'path': pin.path, 'size': pin.bytes, 'sha256': pin.sha256}],
+                                 'workers': {'worker-a': {'min_available_gib': 8}}}
+        self.graph = SimpleNamespace(root=self.root, backends=manifests, profiles={}, nodes={'worker-a': {}},
+                                     route={'default': 'incumbent', 'targets': {
+                                         target: {'node': 'worker-a', 'backend': target}
+                                         for target in manifests}})
+        self.baseline = {'target': 'trial', 'previous': 'incumbent', 'suite': 'coding-fixture', 'cohort': 'test-cohort',
+                         'node': 'worker-a', 'collected_at': self.now.isoformat(), 'rollback_artifact': 'rollback.json',
+                         'free_disk_bytes': 100 * upgrade.GIB, 'free_memory_bytes': 16 * upgrade.GIB}
+        self.draft = discovery.Draft('test-model', 'model', 'fixture/model', 'a' * 40, 'mit', 'b' * 64,
+                                     'c' * 64, 'https://fixture.invalid', tuple(self.files[:1]))
+
+        def row(graph, target):
+            return {'node': 'worker-a', 'declared': {
+                'backend': target, 'workers': ['worker-a'], 'context_window': 1024,
+                'weights': {'repository': 'fixture/model'}}}
+
+        self.enterContext(mock.patch.object(catalog, 'target_row', side_effect=row))
+        self.enterContext(mock.patch.object(catalog, '_license_ledger', return_value={'fixture/model': {
+            'revision': 'a' * 40, 'sha256': 'b' * 64, 'detected_mit': True}}))
+        self.enterContext(mock.patch.object(upgrade, 'prepare_gate'))
+
+    def proposal(self, phase, **kwargs):
+        return upgrade.lifecycle_proposal(self.graph, self.draft, self.baseline, phase, now=self.now, **kwargs)
+
+    def test_reviewed_plan_round_trips_but_cannot_be_applied(self):
+        from agentiac.operations.plan_store import PlanStore
+
+        plan = self.proposal('evaluate')
+        self.assertEqual(plan.steps, ('prepare', 'verify'))
+        self.assertEqual(plan.document()['conditions']['prepare']['argv'],
+                         ['ops', 'prepare', 'worker-a', '--backend', 'trial', '--download', '--isolated'])
+        self.assertIn('--promotion-cohort', plan.document()['conditions']['verify']['suite_argv'])
+        store = PlanStore(self.root, clock=lambda: 100)
+        first = store.prepare_lifecycle(plan)
+        self.assertEqual(store.prepare_lifecycle(plan), first)
+        store.approve(plan.digest, actor='owner', expires_at=200)
+        with self.assertRaisesRegex(ValueError, 'proposals only'):
+            store.request_apply(plan.digest, actor='owner', expected_revision='unused', request_id='eaf9a93a-cab1-4ab2-9a8b-9fde073979e4')
+        with self.assertRaisesRegex(ValueError, 'proposals only'):
+            store.apply(plan.digest)
+
+    def test_missing_stale_and_insufficient_headroom_is_refused(self):
+        for reading, value in (('collected_at', '2025-12-25T00:00:00+00:00'), ('free_memory_bytes', 1),
+                               ('free_disk_bytes', 1), ('node', 'worker-b')):
+            with self.subTest(reading=reading), mock.patch.dict(self.baseline, {reading: value}):
+                with self.assertRaisesRegex(ValueError, 'headroom'):
+                    self.proposal('evaluate')
+
+    def test_component_candidate_requires_matching_lock_and_unfrozen_policy(self):
+        from dataclasses import replace
+
+        self.draft = replace(self.draft, kind='component')
+        self.graph.backends['trial']['source_revision'] = self.draft.revision
+        component = {'id': self.draft.id, 'owner': 'project', 'hosts': ['worker-a'],
+                     'source': {'repository': self.draft.repository},
+                     'pin': {'lock': 'backends/trial.json', 'revision': self.draft.revision},
+                     'policy': 'manual'}
+        self.graph.components = [component]
+        self.assertEqual(self.proposal('evaluate').candidate_revision, self.draft.revision)
+        with mock.patch.dict(component, {'policy': 'frozen'}):
+            with self.assertRaisesRegex(ValueError, 'frozen'):
+                self.proposal('evaluate')
+        with mock.patch.dict(component['pin'], {'revision': 'f' * 40}):
+            with self.assertRaisesRegex(ValueError, 'reviewed backend lock'):
+                self.proposal('evaluate')
+
+    def test_stale_suite_cannot_supply_promotion_evidence(self):
+        from agentiac import catalog
+
+        rows = [{'result': {'load_receipt': {'readiness_at': '2025-12-25T00:00:00+00:00'}}}]
+        with mock.patch.object(catalog.evidence, 'promotion_index', return_value={'test-cohort': rows}), \
+                mock.patch.object(catalog, 'compare') as compare:
+            with self.assertRaisesRegex(ValueError, 'cohort is missing or stale'):
+                catalog.lifecycle_evidence(self.graph, {}, {}, 'coding-fixture', 'test-cohort', self.now)
+        compare.assert_not_called()
+
+    def test_promotion_and_rollback_verify_trial_and_weights(self):
+        from agentiac import catalog
+
+        plan = self.proposal('evaluate')
+        marker = self.root / 'rollback.json'
+        receipt = {'target': 'incumbent', 'pin': plan.rollback_pin, 'status': 'failed',
+                   'tested_at': self.now.isoformat()}
+        for result in ('failed', 'verified'):
+            receipt['status'] = result
+            marker.write_text(json.dumps(receipt))
+            paired = {'rollback': catalog.evidence.rollback_artifact(self.root, 'rollback.json')}
+            with mock.patch.object(catalog, 'lifecycle_evidence', return_value=paired):
+                args = {'artifacts': self.root / 'trial', 'rollback_artifacts': self.root / 'incumbent'}
+                if result == 'failed':
+                    with self.assertRaisesRegex(ValueError, 'rollback trial failed'):
+                        self.proposal('promote', **args)
+                else:
+                    promote = self.proposal('promote', **args)
+                    self.assertEqual(promote.document()['conditions']['route']['destination'], 'trial')
+        self.graph.route['default'] = 'trial'
+        rollback = self.proposal('rollback', rollback_artifacts=self.root / 'incumbent')
+        self.assertEqual(rollback.document()['conditions']['route']['destination'], 'incumbent')
+        (self.root / 'incumbent' / 'weights.bin').write_bytes(b'corrupt!')
+        with self.assertRaisesRegex(ValueError, 'artifact changed'):
+            self.proposal('rollback', rollback_artifacts=self.root / 'incumbent')
+
+
 if __name__ == '__main__':
     unittest.main()

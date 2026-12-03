@@ -134,16 +134,32 @@ def download(p, root, open_url=None, run=subprocess.run):
     The license is settled **first**: a refusal that came after ~100 GiB had been moved onto a borrowed host would
     still have spent the disk and the bandwidth, so nothing is fetched until the provenance step has accepted it.
     """
+    paths = set()
+    if not p['files']:
+        raise ValueError('model profile has no pinned files')
+    for entry in p['files']:
+        name = entry['path']
+        rel = PurePosixPath(name)
+        if (not re.fullmatch(r'[A-Za-z0-9_./-]+', name) or not rel.parts or str(rel) != name
+                or rel.is_absolute() or any(part.startswith('.') for part in rel.parts)
+                or rel.parts[0] in ('provenance', 'verified.json', 'verified.json.tmp')
+                or any(part.endswith('.part') for part in rel.parts) or name in paths):
+            raise ValueError('unsafe or duplicate model file path')
+        if (type(entry['bytes']) is not int or entry['bytes'] <= 0
+                or not re.fullmatch(r'[0-9a-f]{64}', entry['sha256'])):
+            raise ValueError('model files require exact size and SHA-256 pins')
+        paths.add(name)
+    if any(str(parent) in paths for name in paths for parent in PurePosixPath(name).parents):
+        raise ValueError('model file paths overlap')
     target = Path(root) / p['id'] / p['revision']
     target.mkdir(parents=True, exist_ok=True)
     with (target / '.download.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         hashes = license_provenance(p, target, open_url=open_url)
         for entry in p['files']:
-            rel = PurePosixPath(entry['path'])
-            if rel.is_absolute() or '..' in rel.parts:
-                raise ValueError('unsafe model file path')
             dest = target / entry['path']
+            if dest.resolve() != dest.absolute():
+                raise ValueError('model path must not contain symbolic links')
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
                 if dest.stat().st_size == entry['bytes'] and digest(dest) == entry['sha256']:
@@ -151,6 +167,8 @@ def download(p, root, open_url=None, run=subprocess.run):
                     continue
                 raise RuntimeError('existing final file failed verification; preserve for inspection: ' + str(dest))
             partial = dest.with_name(dest.name + '.part')
+            if partial.is_symlink():
+                raise ValueError('partial model file must not be a symbolic link')
             remaining = entry['bytes'] - (partial.stat().st_size if partial.exists() else 0)
             if shutil.disk_usage(target).free < remaining + 20 * 1024**3:
                 raise RuntimeError('insufficient disk headroom; no automatic deletion')

@@ -300,26 +300,18 @@ def route_target(name, targets):
     return [target for target, spec in targets.items() if spec['node'] == name]
 
 
-def references_to(entry, graph, facts):
-    """What the declaration still names this candidate by, so a person can see the order §5.3 asks for.
+def references_to(entry, graph, facts=None):
+    return retention.reverse_references(entry, retention.reference_index(graph))
 
-    A candidate with references left is not yet deletable: `ops retire` refuses it for exactly this reason, and
-    the value of listing them here is that the same fact is visible while reading the disk report. A *record*
-    that mentions a tag (docs, a handoff) is not a reference: `ops retire --check` reads the declarations."""
-    found = []
-    for target, spec in sorted(graph.route['targets'].items()):
-        if spec['node'] == entry['host'] and spec.get('backend') == entry.get('backend'):
-            found.append(f'target {target}')
-    facts = graph.nodes.get(entry['host']) or {}
-    for key, path in sorted((facts.get('strata_trial_roots') or {}).items()):
-        if entry.get('path') and path == entry['path']:
-            found.append(f'infra/inventory.yml {key}')
-    if entry.get('image') and (facts.get('runtime_image') or graph.vars.get('runtime_image')) == entry['image']:
-        found.append('infra/inventory.yml runtime_image (what serve-profile.py reads)')
-    for stem, spec in sorted(graph.backends.items()):
-        if stem == entry.get('backend'):
-            found.append(f'backends/{stem}.json')
-    return found
+
+def declared_references(graph, hosts=()):
+    index = retention.reference_index(graph)
+    items = []
+    for entry in retention.candidates(graph.retention):
+        if not hosts or entry['host'] in hosts:
+            refs = retention.reverse_references(entry, index)
+            items.append(dict(entry, references=refs, reference_status=retention.reference_status(entry, refs)))
+    return items
 
 
 def candidates():
@@ -331,7 +323,7 @@ def candidates():
     with something outside do not come back (F8)."""
     graph = declared.load()
     inventory = borrow.hosts()          # the same inventory with the group vars merged: `runtime_image` is one
-    items = retention.candidates(graph.retention)
+    items = declared_references(graph)
     by_host = {}
     for item in items:
         by_host.setdefault(item['host'], []).append(item)
@@ -345,14 +337,18 @@ def candidates():
             size = row['size_bytes'] if row else next(
                 (human_bytes(image['size']) for image in (rows or {}).get('images', [])
                  if image['tag'] == entry.get('image')), 0)
-            out.append(dict(entry, reachable=rows is not None, present=row is not None or bool(size),
+            present = row is not None or bool(size)
+            status = retention.reference_status(entry, entry['references'], present=present)
+            if status == 'unknown':
+                continue
+            out.append(dict(entry, reachable=rows is not None, present=present,
                             filesystem=(row or {}).get('filesystem'), free_gib=gib((row or {}).get('avail_bytes', 0)),
                             size_gib=gib(size), last_used=(row or {}).get('last_used'),
-                            references=references_to(entry, graph, inventory[host]),
+                            reference_status=status,
                             next=(f'{cli_name()} ops retire ' + host +
                                   (f' --backend {entry["backend"]}' if entry.get('backend')
                                    else f' --name {entry["handle"]}') + ' --check')
-                            if entry.get('path') else f'on {host}: docker rmi {entry["image"]}'))
+                            if status == 'orphan' else None))
     return out
 
 
@@ -377,7 +373,8 @@ def candidate_lines(items):
         rows.append(f"         reason: {item['reason']}")
         if item['references']:
             rows.append('         still named by: ' + ', '.join(item['references']) + ' (§5.3: those go first)')
-        rows.append(f"         next: {item['next']}")
+        if item['next']:
+            rows.append(f"         next: {item['next']}")
     return rows
 
 
@@ -465,10 +462,15 @@ def main():
                         help='nodes to measure (default: every node, and one with nothing of ours on it is left '
                              'out of the report)')
     parser.add_argument('--json', action='store_true', help='one JSON document instead of the lines')
-    parser.add_argument('--candidates', action='store_true',
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--references', action='store_true', help='read declared reverse references locally as JSON')
+    mode.add_argument('--candidates', action='store_true',
                         help='what infra/retention.yml marks goable, with its size, its last read and what still '
                              'names it (PA §11). Reads only: nothing here deletes anything')
     args = parser.parse_args()
+    if args.references:
+        print(json.dumps({'schema_version': 1, 'references': declared_references(declared.load(), args.hosts)}))
+        return 0
     if args.candidates:
         items = candidates()
         if args.json:

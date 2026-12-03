@@ -216,3 +216,84 @@ def candidates(ledger):
                               'form': entry.get('form'), 'path': entry.get('path'), 'image': entry.get('image'),
                               'reason': entry['reason']})
     return found
+
+
+def reference_index(graph):
+    """Index declared references by node and resource, including protected generations."""
+    index = {}
+
+    def add(kind, host, value, source):
+        if isinstance(value, str) and value:
+            index.setdefault((kind, host, value), set()).add(source)
+
+    for host, facts in graph.nodes.items():
+        for key in ('strata_root', 'models_root', 'templates_root'):
+            add('path', host, facts.get(key) or graph.vars.get(key), f'inventory {host} {key}')
+        for key, value in (facts.get('strata_trial_roots') or {}).items():
+            add('path', host, value, f'infra/inventory.yml {key}')
+        project = facts.get('project_root') or graph.vars.get('project_root')
+        if project:
+            for script in ('serve-profile.py', 'stop-project.py', 'netwatch.py'):
+                add('path', host, str(Path(project) / 'scripts' / script), 'worker systemd templates')
+        add('image', None, facts.get('runtime_image') or graph.vars.get('runtime_image'),
+            f'inventory {host} runtime_image')
+    for target, spec in graph.route['targets'].items():
+        add('backend', spec['node'], spec.get('backend'), f'target {target}')
+    for stem, manifest in graph.backends.items():
+        source = f'backends/{stem}.json'
+        image = manifest.get('image')
+        add('image', None, image.get('tag') if isinstance(image, dict) else image, source)
+        base = (manifest.get('build_args') or {}).get('BASE_IMAGE')
+        add('image', None, base, f'{source} build base')
+        for host in manifest.get('workers') or {}:
+            add('backend', host, stem, source)
+            add('path', host, identities.service_root(manifest, host), source)
+            directory = identities.model_directory(manifest)
+            root = graph.nodes.get(host, {}).get('project_root') or graph.vars.get('project_root')
+            if directory and root:
+                add('path', host, str(Path(root) / directory), f'{source} model')
+    for profile, spec in graph.profiles.items():
+        add('image', None, spec.get('image'), f'profiles/{profile}.json')
+        for host, facts in graph.nodes.items():
+            root = facts.get('project_root') or graph.vars.get('project_root')
+            revision = spec.get('revision')
+            if root and revision:
+                add('path', host, str(Path(root) / 'models' / profile / revision), f'profiles/{profile}.json')
+    for host, ledger in graph.retention.items():
+        for state in ('serving', 'rollback'):
+            for record in ledger.get(state, ()):
+                source = f'retention {host} {state} {handle(record)}'
+                add('path', host, record.get('path'), source)
+                add('image', None, record.get('image'), source)
+                add('backend', host, record.get('backend'), source)
+        for state in AREAS:
+            for record in ledger.get(state, ()):
+                if record.get('class') in OUT_OF_SCOPE:
+                    add('path', host, record.get('path'), f'retention {host} {record["class"]}')
+    return index
+
+
+def reverse_references(entry, index):
+    found = set()
+    host = entry['host']
+    image = entry.get('image')
+    path = entry.get('path')
+    for (kind, node, value), sources in index.items():
+        if kind == 'backend' and node == host and value == entry.get('backend'):
+            found.update(sources)
+        if kind == 'image' and image and value.split('@', 1)[0] == image.split('@', 1)[0]:
+            found.update(sources)
+        if kind == 'path' and path:
+            left, right = Path(value), Path(path)
+            if left.is_relative_to(right) or right.is_relative_to(left):
+                found.update(sources)
+    return sorted(found)
+
+
+def reference_status(entry, references, *, present=False):
+    if references:
+        return 'referenced'
+    path = entry.get('path')
+    if present and path and Path(path).is_absolute() and len(Path(path).parts) > 1 and '..' not in Path(path).parts:
+        return 'orphan'
+    return 'unknown'
