@@ -58,6 +58,16 @@ ROUTES = {
     ('POST', '/api/v1/jobs'): ('operator', '/api/v1/jobs'),
     ('POST', '/api/v1/jobs/{job_id}/cancel'): ('operator', f'/api/v1/jobs/{JOB}/cancel'),
     ('POST', '/api/v1/jobs/{job_id}/retry'): ('operator', f'/api/v1/jobs/{JOB}/retry'),
+    ('GET', '/api/v1/runs'): ('viewer', '/api/v1/runs'),
+    ('GET', '/api/v1/runs/{run_id}'): ('viewer', '/api/v1/runs/00000000-0000-0000-0000-000000000000'),
+    ('GET', '/api/v1/runs/{run_id}/events'): ('viewer', '/api/v1/runs/00000000-0000-0000-0000-000000000000/events'),
+    ('POST', '/api/v1/runs'): ('operator', '/api/v1/runs'),
+    ('POST', '/api/v1/runs/{run_id}/cancel'): ('operator', '/api/v1/runs/00000000-0000-0000-0000-000000000000/cancel'),
+    ('GET', '/api/v1/plans'): ('viewer', '/api/v1/plans'),
+    ('GET', '/api/v1/plans/{digest}'): ('viewer', f'/api/v1/plans/{JOB * 2}'),
+    ('POST', '/api/v1/plans/{digest}/approve'): ('operator', f'/api/v1/plans/{JOB * 2}/approve'),
+    ('POST', '/api/v1/plans/{digest}/apply-intent'): ('admin', f'/api/v1/plans/{JOB * 2}/apply-intent'),
+    ('GET', '/api/v1/capacity'): ('viewer', '/api/v1/capacity'),
     ('GET', '/api/v1/session'): ('session', '/api/v1/session'),
     ('POST', '/api/v1/session'): ('public', '/api/v1/session'),
     ('DELETE', '/api/v1/session'): ('session', '/api/v1/session'),
@@ -125,7 +135,7 @@ class RouteContractTest(Base):
             if permission == 'public' or method == 'DELETE':
                 continue
             r = self.call(client, method, path, csrf=session['csrf_token'])
-            if permission == 'operator':
+            if permission in ('operator', 'admin'):
                 self.assertEqual((r.status_code, r.json()['code']), (403, 'permission'), (method, path))
             else:
                 self.assertNotIn(r.status_code, (401, 403), (method, path, r.text))
@@ -146,6 +156,16 @@ class RouteContractTest(Base):
             self.assertNotIn(r.status_code, (401, 403), (method, path, r.text))
             # Past the gates: a domain answer (404 unknown job, 409, ...) or no ready probe worker here.
             self.assertTrue(r.status_code < 500 or r.json()['code'] == 'probe_unavailable', (method, path, r.text))
+
+    def test_apply_request_requires_admin_and_csrf(self):
+        path = f'/api/v1/plans/{JOB * 2}/apply-intent'
+        operator, session = self.client('operator')
+        self.assertEqual(self.call(operator, 'POST', path, csrf=session['csrf_token']).json()['code'],
+                         'permission')
+        admin, session = self.client('admin')
+        self.assertEqual(self.call(admin, 'POST', path).json()['code'], 'csrf')
+        self.assertEqual(self.call(admin, 'POST', path, csrf=session['csrf_token'], origin=False).json()['code'],
+                         'origin_not_allowed')
 
     def test_logout_needs_the_csrf_token(self):
         client, session = self.client('viewer')

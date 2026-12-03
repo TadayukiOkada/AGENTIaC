@@ -220,6 +220,36 @@ ledger.DB_PATH = pathlib.Path('${temp}/operations.sqlite')
 ledger.LOG_DIR = pathlib.Path('${temp}/jobs')
 from agentiac.management import reads
 reads.hardware.latest = lambda *a: None
+# Seed saved execution records and declarations. No managed execution worker is started.
+import json, uuid
+from agentiac.execution.contracts import RunSpecV1
+from agentiac.execution.service import ExecutionService
+from agentiac.management.operations import execution_actor
+from agentiac.operations.plan import RoutePlan
+from agentiac.operations.plan_store import PlanStore
+actor = execution_actor({'actor': 'owner', 'permission': 'admin'})
+agents = api.ROOT / 'agents'
+(agents / 'dashboard-execution.yml').write_text(json.dumps({
+    'enabled': True, 'run_intents': True, 'plan_approvers': [actor], 'apply_requesters': [actor],
+}))
+(agents / 'execution.yml').write_text(json.dumps({'enabled': True, 'repos': [{
+    'id': 'fixture-repo', 'checkout_root': str(api.ROOT), 'tool_profile': 'read_only',
+    'allowed_principals': [actor],
+}]}))
+(agents / 'execution-profiles').mkdir()
+(agents / 'execution-profiles' / 'fixture.json').write_text('{}')
+service = ExecutionService(api.ROOT, actor=actor)
+service.store.submit(RunSpecV1('fixture-repo', 'a' * 40, 'local', 'goal', 'read_only', 3600),
+                     actor=actor, request_id=str(uuid.uuid4()), profile_digest='a' * 64, policy_rev='fixture')
+PlanStore(api.ROOT).prepare_route(RoutePlan('staging', 'candidate', 'a' * 64, 'b' * 64, 'c' * 64, 'fixture-endpoint'))
+(api.ROOT / 'infra/serving.yml').write_text(json.dumps({
+    'version': 1, 'pools': {'shared': {'slots': 2, 'kv': 4096, 'prefill': 1}},
+    'endpoints': {'fixture-endpoint': {'pool': 'shared', 'slots': 1, 'kv': 4096, 'prefill': 1}},
+    'profiles': {'fixture': {'endpoint': 'fixture-endpoint', 'context': 4096}},
+    'aliases': {'fixture': 'fixture'},
+    'limits': {'principal_slots': 1, 'run_slots': 1, 'session_slots': 1,
+               'queue_bytes': 8192, 'queue_items': 8, 'quantum': 1, 'max_skips': 1},
+}))
 # The worker targets a real catalogue ID but transports only to a disposable local child.
 import threading
 from agentiac.operations import probe, worker
@@ -243,7 +273,9 @@ assert ready.wait(3), 'fixture worker did not publish readiness'
 sock = socket.socket(); sock.bind(('127.0.0.1', 0)); sock.listen(128)
 print(sock.getsockname()[1], flush=True)
 uvicorn.Server(uvicorn.Config(api.app, log_level='error', proxy_headers=False)).run(sockets=[sock])
-`], {cwd: coreRoot, env: {...process.env, AGENTIAC_ROOT: siteRoot, AGENTIAC_STATE_ROOT: stateRoot, PYTHONPATH: join(coreRoot, 'src')}, stdio: ['ignore', 'pipe', 'pipe']});
+`], {cwd: coreRoot, env: {...process.env, AGENTIAC_ROOT: siteRoot, AGENTIAC_STATE_ROOT: stateRoot,
+  AGENTIAC_DASHBOARD_INTENTS: 'run-intents,approve-plan,request-apply',
+  PYTHONPATH: join(coreRoot, 'src')}, stdio: ['ignore', 'pipe', 'pipe']});
  children.push(python);
  let output = '';
  python.stdout.on('data', b => output += b);
@@ -442,6 +474,31 @@ uvicorn.Server(uvicorn.Config(api.app, log_level='error', proxy_headers=False)).
  await until(`location.hash==='#/deployments' && [...document.querySelectorAll('h4')].some(h=>h.textContent==='Control (ops deploy)') && !!document.querySelector('.panel a[href^="#/models/"]') && !document.querySelector('[role=status]')?.textContent.includes('pending')`);
  await evaluate(`location.hash='#/configuration/component%2Fpi'`);
  await until(`[...document.querySelectorAll('tr.detail-row .related a')].some(a=>a.textContent==='agents/pi')`);
+ // Execution views read saved fixtures, resume event cursors, and write only operator intents.
+ await evaluate(`location.hash='#/runs'`);
+ await until(`!!document.querySelector('[aria-label="runs"] a[href^="#/runs/"]')`);
+ await a11y('runs');
+ await evaluate(`document.querySelector('[aria-label="runs"] a[href^="#/runs/"]').click()`);
+ await until(`document.querySelector('[aria-label="Run detail"]')?.textContent.includes('run.state')`);
+ await evaluate(`window.executionFetch=window.fetch; window.expiredCursor=false;
+  window.fetch=async (...a)=>{const url=String(a[0]); if(!window.expiredCursor && url.includes('/events?') && url.includes('cursor=')){
+   window.expiredCursor=true;return new Response(JSON.stringify({code:'cursor_expired',message:'fixture expired'}),{status:410});
+  }return window.executionFetch(...a)}`);
+ await until(`window.expiredCursor && document.querySelector('[aria-label="Run detail"]')?.textContent.includes('run.state') && !document.querySelector('[aria-label="runs"] [role=alert]')`);
+ await evaluate(`window.fetch=window.executionFetch; [...document.querySelectorAll('button')].find(b=>b.textContent==='Request cancellation').click()`);
+ await until(`document.querySelector('[aria-label="Run detail"]')?.textContent.includes('cancelling')`);
+ await evaluate(`location.hash='#/plans'`);
+ await until(`!!document.querySelector('[aria-label="plans"] a[href^="#/plans/"]')`);
+ await evaluate(`document.querySelector('[aria-label="plans"] a[href^="#/plans/"]').click()`);
+ await until(`document.querySelector('[aria-label="Plan preview"]')?.textContent.includes('candidate')`);
+ await a11y('plan preview');
+ await evaluate(`[...document.querySelectorAll('button')].find(b=>b.textContent==='Approve exact digest').click()`);
+ await until(`document.querySelector('[aria-label="Plan preview"]')?.textContent.includes('approved')`);
+ await evaluate(`[...document.querySelectorAll('button')].find(b=>b.textContent==='Record apply request').click()`);
+ await until(`document.querySelector('[aria-label="plans"] [role=status]')?.textContent.includes('Apply request recorded')`);
+ await evaluate(`location.hash='#/capacity'`);
+ await until(`document.querySelector('[aria-label="capacity"]')?.textContent.includes('fixture-endpoint')`);
+ await a11y('capacity');
  // Opt-in review screenshots of an open detail with relations (DASHBOARD_SMOKE_SCREENSHOTS=<absolute dir>).
  if (process.env.DASHBOARD_SMOKE_SCREENSHOTS) {
   await evaluate(`location.hash='#/nodes/workera'`);
@@ -487,12 +544,14 @@ uvicorn.Server(uvicorn.Config(api.app, log_level='error', proxy_headers=False)).
   await until(`[...document.querySelectorAll('tr.detail-row .related a')].some(a=>a.textContent==='agents/pi')`);
  }
 
+ await evaluate(`location.hash='#/configuration/component%2Fpi'`);
+ await until(`[...document.querySelectorAll('tr.detail-row .related a')].some(a=>a.textContent==='agents/pi')`);
  await call('Page.reload');
  await until(`!!document.querySelector('table')`);
  await until(`location.hash==='#/configuration/component%2Fpi' && [...document.querySelectorAll('tr.detail-row .related a')].some(a=>a.textContent==='agents/pi')`);
  await evaluate(`[...document.querySelectorAll('button')].find(b=>b.textContent==='logout').click()`);
  await until(`!!document.querySelector('input[name=password]')`);
- console.log('PASS: login errors, authenticated read, refresh, dark theme, accessibility of every view, unknown hardware, probe acceptance/completion/snapshot, relation deep links/back/reload, engines, deployments, node-first names, session restore, logout');
+ console.log('PASS: login errors, authenticated read, refresh, dark theme, accessibility of every view, unknown hardware, probe acceptance/completion/snapshot, relation deep links/back/reload, engines, deployments, node-first names, session restore, execution and plan intents, capacity, logout');
 } finally {
  socket?.close();
  for (const child of children.reverse()) {child.kill('SIGTERM');}

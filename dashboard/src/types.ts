@@ -14,3 +14,10 @@ import type { ConfigurationResourcesDTO } from './generated/api'
 export type ConfigurationResources = ConfigurationResourcesDTO
 export type ConfigReport = Pick<ConfigurationResourcesDTO, 'resources' | 'route' | 'references' | 'target_names'>
 export type Event = import('./generated/api').EventDTO
+
+export type {
+  RunSummaryDTO as RunSummary, RunPageDTO as RunPage, RunViewDTO as RunView,
+  RunEventDTO as RunEvent, RunEventsDTO as RunEvents,
+  PlanPreviewDTO as PlanPreview, PlanPageDTO as PlanPage, CapacityViewDTO as CapacityView,
+  ApplyRequestDTO as ApplyRequest,
+} from './generated/api'

@@ -1,17 +1,19 @@
-import { Fragment, useEffect, useState } from 'react'
-import { api, pages } from './api'
+import { Fragment, useEffect, useRef, useState } from 'react'
+import { api, pages, postIntent, snapshotPages } from './api'
 import { ApiError } from './api'
 import type {
   Session, Hardware, NodeRow, ModelRow, AgentRow, ConfigurationResource,
   Overview, Job, JobAccepted, JobList, Events, LogChunk, ConfigReport,
   NodeList, ModelList, AgentList, Snapshot, ConfigurationResources, EngineRow, EngineList, Deployments,
+  RunSummary, RunPage, RunView, RunEvent, RunEvents, PlanPreview, PlanPage, CapacityView, ApplyRequest,
 } from './types'
 import { Badge, Fields, Sections, Toggle, Value, age, gib, join, opt, rec, short, statusTone, text, tokens } from './view'
 import { Related, anchor, link, parseHash, targetName } from './related'
 import { Engines } from './Engines'
 import type { LifecycleIssueDTO } from './generated/api'
 
-type View = 'overview' | 'nodes' | 'models' | 'engines' | 'agents' | 'deployments' | 'jobs' | 'monitoring' | 'configuration'
+type ExecutionView = 'runs' | 'plans' | 'capacity'
+type View = ExecutionView | 'overview' | 'nodes' | 'models' | 'engines' | 'agents' | 'deployments' | 'jobs' | 'monitoring' | 'configuration'
 
 const NAV: Array<{ id: View; label: string }> = [
   { id: 'overview', label: 'Overview' },
@@ -21,12 +23,19 @@ const NAV: Array<{ id: View; label: string }> = [
   { id: 'agents', label: 'Agents' },
   { id: 'deployments', label: 'Deployments' },
   { id: 'jobs', label: 'Jobs' },
+  { id: 'runs', label: 'Runs' },
+  { id: 'plans', label: 'Plans' },
+  { id: 'capacity', label: 'Capacity' },
   { id: 'monitoring', label: 'Monitoring' },
   { id: 'configuration', label: 'Configuration' },
 ]
 
 const ROW_KEY: Record<string, string> = {
   nodes: 'node', models: 'model', engines: 'engine', agents: 'agent', configuration: 'config', deployments: 'deploy',
+}
+
+function isExecutionView(view: View): view is ExecutionView {
+  return view === 'runs' || view === 'plans' || view === 'capacity'
 }
 
 function routeView(hash: string): View {
@@ -148,6 +157,7 @@ async function mutateJob(session: Session, path: string): Promise<Record<string,
 
 export function Dashboard() {
   const [view, setView] = useState<View>(() => routeView(window.location.hash))
+  const [executionId, setExecutionId] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
   const [refresh, setRefresh] = useState(0)
   const [refreshing, setRefreshing] = useState(false)
@@ -188,6 +198,7 @@ export function Dashboard() {
       const { view: target, id } = parseHash(window.location.hash)
       const next = routeView(window.location.hash)
       setView(next)
+      setExecutionId(isExecutionView(next) ? id ?? null : null)
       if (!id || next !== target) return
       if (next !== 'engines') setQuery('')
       if (next === 'jobs') { setJobId(id); return }
@@ -258,7 +269,9 @@ export function Dashboard() {
     return () => { active = false; clearTimeout(timer) }
   }, [session, jobId, refresh])
 
-  const nav = NAV.map((item) => (
+  const nav = NAV.filter(item => !isExecutionView(item.id) ||
+    data?.overview.operations.some(operation => operation.id === `read-${item.id}` && operation.implemented))
+    .map((item) => (
     <button
       key={item.id}
       type="button"
@@ -288,7 +301,7 @@ export function Dashboard() {
           <button type="button" onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
             theme: {theme}
           </button>
-          {view !== 'engines' && <input name="q" aria-label="search" value={query} placeholder="search" onChange={(event) => setQuery(event.currentTarget.value)} />}
+          {view !== 'engines' && !isExecutionView(view) && <input name="q" aria-label="search" value={query} placeholder="search" onChange={(event) => setQuery(event.currentTarget.value)} />}
           {view !== 'engines' && <button type="button" onClick={() => setQuery('')}>clear search</button>}
         </div>
       </header>
@@ -339,6 +352,8 @@ export function Dashboard() {
 
       {session && current && (
         <section className="content">
+          {isExecutionView(view) && <ExecutionPanel key={view} view={view} id={executionId}
+            session={session} refresh={refresh} />}
           {view === 'monitoring' &&
             <p role="status">This view currently shows related saved records. Dedicated APIs and live monitoring are pending.</p>}
           <div className="status">
@@ -868,4 +883,221 @@ export function Dashboard() {
       )}
     </div>
   )
+}
+
+function DigestText({ value }: { value: string }) {
+  return <code>{value.slice(0, 16)}<wbr />{value.slice(16, 32)}<wbr />{value.slice(32, 48)}<wbr />{value.slice(48)}</code>
+}
+
+function ExecutionPanel({ view, id, session, refresh }: {
+  view: ExecutionView; id: string | null; session: Session; refresh: number
+}) {
+  const [runs, setRuns] = useState<RunSummary[]>([])
+  const [runOptions, setRunOptions] = useState<RunPage | null>(null)
+  const [run, setRun] = useState<RunView | null>(null)
+  const [events, setEvents] = useState<RunEvent[]>([])
+  const [plans, setPlans] = useState<PlanPreview[]>([])
+  const [plan, setPlan] = useState<PlanPreview | null>(null)
+  const [capacity, setCapacity] = useState<CapacityView | null>(null)
+  const [problem, setProblem] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [reload, setReload] = useState(0)
+  const nextKey = useRef<{ signature: string; id: string } | null>(null)
+  const approvalExpiry = useRef<{ signature: string; expires: number } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    setProblem('')
+    const load = async () => {
+      if (view === 'runs') {
+        const result = await snapshotPages<RunPage>('/runs?limit=100')
+        if (active) {
+          setRunOptions(result[0])
+          setRuns(result.flatMap(page => page.runs))
+        }
+      } else if (view === 'plans') {
+        const result = await snapshotPages<PlanPage>('/plans?limit=100')
+        if (active) setPlans(result.flatMap(page => page.plans))
+      } else {
+        const result = await api<CapacityView>('/capacity')
+        if (active) setCapacity(result)
+      }
+    }
+    void load().catch(error => { if (active) setProblem(error.message) })
+    return () => { active = false }
+  }, [view, refresh, reload])
+
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    setRun(null)
+    setEvents([])
+    setPlan(null)
+    if (!id || view === 'capacity') return
+    const route = `/${view}/${encodeURIComponent(id)}`
+    let cursor: string | null = null
+    const poll = async (recover = true) => {
+      try {
+        if (view === 'plans') {
+          const loaded = await api<PlanPreview>(route)
+          if (active) setPlan(loaded)
+          return
+        }
+        const loaded = await api<RunView>(route)
+        if (!active) return
+        setRun(loaded)
+        const query = cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''
+        const page = await api<RunEvents>(`${route}/events?limit=100${query}`)
+        if (!active) return
+        cursor = page.next_cursor ?? null
+        setEvents(previous => [...previous, ...page.events].slice(-500))
+        if (page.has_more || ['queued', 'active', 'cancelling', 'integrating'].includes(loaded.run.state)) {
+          timer = setTimeout(() => { void poll() }, page.has_more ? 0 : 2000)
+        }
+      } catch (error) {
+        if (!active) return
+        if (recover && error instanceof ApiError && error.status === 410) {
+          setEvents([])
+          cursor = null
+          await poll(false)
+          return
+        }
+        setProblem(error instanceof Error ? error.message : String(error))
+      }
+    }
+    void poll()
+    return () => { active = false; clearTimeout(timer) }
+  }, [id, view, refresh, reload])
+
+  function requestId(signature: string) {
+    if (nextKey.current?.signature !== signature) {
+      nextKey.current = { signature, id: crypto.randomUUID() }
+    }
+    return nextKey.current.id
+  }
+
+  async function mutate<T>(path: string, body: object, message: string, written?: (result: T) => void) {
+    setBusy(true)
+    setProblem('')
+    setNotice('')
+    try {
+      const result = await postIntent<T>(path, session.csrf_token, body)
+      nextKey.current = null
+      approvalExpiry.current = null
+      setNotice(message)
+      written?.(result)
+      setReload(current => current + 1)
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : String(error))
+      if (error instanceof ApiError && error.status === 409) setReload(current => current + 1)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const repositories = runOptions?.repositories ?? []
+  const profiles = runOptions?.profiles ?? []
+  const detail = (value: string) => `#/${view}/${encodeURIComponent(value)}`
+  return <section className="panel" aria-label={view}>
+    {problem && <p role="alert">{problem}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {view === 'runs' && <>
+      <h2>Runs</h2>
+      {runOptions?.can_submit && repositories.length > 0 && profiles.length > 0 &&
+        <form onSubmit={event => {
+          event.preventDefault()
+          const form = new FormData(event.currentTarget)
+          const body = { repo_id: String(form.get('repository')), profile: String(form.get('profile')),
+            goal: String(form.get('goal')), deadline_s: Number(form.get('deadline')) }
+          void mutate<RunView>('/runs', { ...body, request_id: requestId(JSON.stringify(body)) },
+            'Run queued.', result => { window.location.hash = detail(result.run.run_id) })
+        }}>
+          <label>Repository <select name="repository">{repositories.map(repo => <option key={repo}>{repo}</option>)}</select></label>
+          <label>Profile <select name="profile">{profiles.map(profile => <option key={profile}>{profile}</option>)}</select></label>
+          <label>Goal <textarea name="goal" required maxLength={4096} /></label>
+          <label>Deadline (seconds) <input name="deadline" type="number" min={1} max={86400} defaultValue={1800} required /></label>
+          <button type="submit" disabled={busy}>Queue run</button>
+        </form>}
+      {runOptions && runs.length === 0 && <p>No saved runs.</p>}
+      {runs.length > 0 && <div className="table"><table>
+        <thead><tr><th>Run</th><th>Repository</th><th>Profile</th><th>State</th></tr></thead>
+        <tbody>{runs.map(item => <tr key={item.run_id}>
+          <td><a href={detail(item.run_id)}>{short(item.run_id)}</a></td>
+          <td>{item.repo_id}</td><td>{item.profile}</td><td>{item.state}</td>
+        </tr>)}</tbody>
+      </table></div>}
+      {run && <section aria-label="Run detail">
+        <h3>Run {short(run.run.run_id)}</h3>
+        <dl>
+          <dt>State</dt><dd>{run.run.state}</dd><dt>Revision</dt><dd>{run.run.revision}</dd>
+          <dt>Base commit</dt><dd><DigestText value={run.run.base_commit} /></dd>
+          <dt>Deadline</dt><dd>{run.run.deadline_at}</dd>
+        </dl>
+        {run.can_cancel && <button type="button" disabled={busy} onClick={() => {
+          const body = { expected_revision: run.run.revision }
+          const path = `/runs/${run.run.run_id}/cancel`
+          void mutate<RunView>(path, { ...body, request_id: requestId(path + JSON.stringify(body)) }, 'Cancellation requested.')
+        }}>Request cancellation</button>}
+        <h3>Events</h3>
+        {events.length === 0 ? <p>No saved events.</p> : <div className="table"><table>
+          <thead><tr><th>Sequence</th><th>Time</th><th>Event</th><th>Task</th><th>Outcome</th></tr></thead>
+          <tbody>{events.map(event => <tr key={event.seq}><td>{event.seq}</td><td>{event.ts}</td>
+            <td>{event.kind}</td><td>{event.task_id ?? '—'}</td><td>{event.reason_code ?? event.state_to ?? '—'}</td></tr>)}</tbody>
+        </table></div>}
+      </section>}
+    </>}
+    {view === 'plans' && <>
+      <h2>Plans</h2>
+      {plans.length === 0 && !problem && <p>No saved plans.</p>}
+      {plans.length > 0 && <div className="table"><table>
+        <thead><tr><th>Digest</th><th>Scope</th><th>Target</th><th>State</th></tr></thead>
+        <tbody>{plans.map(item => <tr key={item.digest}><td><a href={detail(item.digest)}>{short(item.digest)}</a></td>
+          <td>{item.kind}</td><td>{item.target ?? item.endpoint ?? '—'}</td><td>{item.state}</td></tr>)}</tbody>
+      </table></div>}
+      {plan && <section aria-label="Plan preview">
+        <h3>Plan preview</h3>
+        <dl>
+          <dt>Digest</dt><dd><DigestText value={plan.digest} /></dd><dt>State</dt><dd>{plan.state}</dd>
+          <dt>Scope</dt><dd>{plan.kind}</dd>
+          {plan.previous && <><dt>Previous</dt><dd>{plan.previous}</dd></>}
+          {plan.target && <><dt>Target</dt><dd>{plan.target}</dd></>}
+          {plan.endpoint && <><dt>Endpoint</dt><dd>{plan.endpoint}</dd></>}
+          {plan.approval_expires_at && <><dt>Approval expires</dt><dd>{plan.approval_expires_at}</dd></>}
+          {Object.entries(plan.parameters ?? {}).map(([name, value]) => <Fragment key={name}>
+            <dt>{name.replaceAll('_', ' ')}</dt><dd>{typeof value === 'string' ? <DigestText value={value} /> : value}</dd>
+          </Fragment>)}
+        </dl>
+        <ol>{plan.steps.map(step => <li key={step.position}>{step.phase ?? 'Fixture step'} — {step.state}</li>)}</ol>
+        {plan.can_approve && <button type="button" disabled={busy} onClick={() => {
+          const signature = plan.digest + plan.revision
+          if (approvalExpiry.current?.signature !== signature) {
+            approvalExpiry.current = { signature, expires: Math.floor(Date.now() / 1000) + 900 }
+          }
+          void mutate<PlanPreview>(`/plans/${plan.digest}/approve`,
+            { digest: plan.digest, expected_revision: plan.revision, expires_at: approvalExpiry.current.expires },
+            'Plan approved for 15 minutes.')
+        }}>Approve exact digest</button>}
+        {plan.can_request_apply && <button type="button" disabled={busy} onClick={() => {
+          const body = { digest: plan.digest, expected_revision: plan.revision }
+          void mutate<ApplyRequest>(`/plans/${plan.digest}/apply-intent`,
+            { ...body, request_id: requestId(JSON.stringify(body)) }, 'Apply request recorded. Apply remains a CLI action.')
+        }}>Record apply request</button>}
+      </section>}
+    </>}
+    {view === 'capacity' && <>
+      <h2>Declared capacity</h2>
+      {capacity?.state === 'unavailable' && <p>No saved serving capacity policy is available.</p>}
+      {capacity?.state === 'declared' && <>
+        <p>Queue limit: {capacity.queue_items} requests / {capacity.queue_bytes} bytes</p>
+        <p>Slots per principal: {capacity.principal_slots} · per run: {capacity.run_slots} · per session: {capacity.session_slots}</p>
+        <div className="table"><table>
+          <thead><tr><th>Resource</th><th>Pool</th><th>Slots</th><th>KV</th><th>Prefill</th></tr></thead>
+          <tbody>{[...(capacity.pools ?? []), ...(capacity.endpoints ?? [])].map(item => <tr key={`${item.pool ?? 'pool'}:${item.id}`}>
+            <td>{item.id}</td><td>{item.pool ?? '—'}</td><td>{item.slots}</td><td>{item.kv}</td><td>{item.prefill}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </>}
+    </>}
+  </section>
 }

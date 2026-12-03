@@ -123,5 +123,6 @@ test_management_cache .venv-dashboard/bin/python
 test_management_contract .venv-dashboard/bin/python
 test_management_deployments .venv-dashboard/bin/python
 test_management_engines .venv-dashboard/bin/python
+test_management_execution .venv-dashboard/bin/python
 test_management_relations .venv-dashboard/bin/python
 test_probe_worker .venv-dashboard/bin/python

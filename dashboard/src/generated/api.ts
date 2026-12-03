@@ -29,10 +29,49 @@ export type AgentListDTO = {
   "agents": Array<AgentDTO>
 }
 
+export type ApplyRequestDTO = {
+  "schema_version"?: number
+  "digest": string
+  "request_id": string
+  "state"?: "requested"
+}
+
+export type ApprovePlanDTO = {
+  "digest": string
+  "expected_revision": string
+  "expires_at": number
+}
+
+export type CancelRunDTO = {
+  "request_id": string
+  "expected_revision": number
+}
+
 export type CapabilitiesDTO = {
   "schema_version"?: number
   "as_of": string
   "operations": Array<OperationDTO>
+}
+
+export type CapacityLimitDTO = {
+  "id": string
+  "pool"?: string | null
+  "slots": number
+  "kv": number
+  "prefill": number
+}
+
+export type CapacityViewDTO = {
+  "schema_version"?: number
+  "as_of": string
+  "state": "declared" | "unavailable"
+  "pools"?: Array<CapacityLimitDTO>
+  "endpoints"?: Array<CapacityLimitDTO>
+  "principal_slots"?: number | null
+  "run_slots"?: number | null
+  "session_slots"?: number | null
+  "queue_items"?: number | null
+  "queue_bytes"?: number | null
 }
 
 export type ConfigurationHistoryDTO = {
@@ -328,6 +367,35 @@ export type OverviewDTO = {
   "freshness": Record<string, string>
 }
 
+export type PlanPageDTO = {
+  "schema_version"?: number
+  "as_of": string
+  "next_cursor"?: string | null
+  "plans": Array<PlanPreviewDTO>
+}
+
+export type PlanPhaseDTO = {
+  "position": number
+  "state": string
+  "phase"?: string | null
+}
+
+export type PlanPreviewDTO = {
+  "schema_version"?: number
+  "digest": string
+  "revision": string
+  "kind": "fixture" | "route" | "calibrate" | "adopt-profile"
+  "state": string
+  "previous"?: string | null
+  "target"?: string | null
+  "endpoint"?: string | null
+  "approval_expires_at"?: string | null
+  "parameters"?: Record<string, number | string>
+  "steps": Array<PlanPhaseDTO>
+  "can_approve"?: boolean
+  "can_request_apply"?: boolean
+}
+
 export type ProbeSnapshotDTO = {
   "data": MinimalProbeDTO
   "job_id": string
@@ -353,6 +421,12 @@ export type RelationDTO = {
   "exists": boolean
 }
 
+export type RequestApplyDTO = {
+  "digest": string
+  "expected_revision": string
+  "request_id": string
+}
+
 export type RouteChangeDTO = {
   "time"?: string | null
   "from_target"?: string | null
@@ -363,6 +437,54 @@ export type RouteStateDTO = {
   "current"?: string | null
   "declared_default"?: string | null
   "changes"?: Array<RouteChangeDTO>
+}
+
+export type RunEventDTO = {
+  "seq": number
+  "ts": string
+  "kind": string
+  "task_id"?: string | null
+  "attempt_id"?: number | null
+  "state_from"?: string | null
+  "state_to"?: string | null
+  "reason_code"?: string | null
+  "artifact_ref"?: string | null
+}
+
+export type RunEventsDTO = {
+  "schema_version"?: number
+  "as_of": string
+  "next_cursor"?: string | null
+  "has_more"?: boolean
+  "events": Array<RunEventDTO>
+}
+
+export type RunPageDTO = {
+  "schema_version"?: number
+  "as_of": string
+  "next_cursor"?: string | null
+  "runs": Array<RunSummaryDTO>
+  "repositories"?: Array<string>
+  "profiles"?: Array<string>
+  "can_submit"?: boolean
+}
+
+export type RunSummaryDTO = {
+  "run_id": string
+  "repo_id": string
+  "profile": string
+  "base_commit": string
+  "mode": "read_only" | "workspace_write"
+  "state": "queued" | "active" | "integrating" | "cancelling" | "succeeded" | "failed" | "cancelled" | "needs_attention"
+  "revision": number
+  "deadline_at": string
+}
+
+export type RunViewDTO = {
+  "schema_version"?: number
+  "as_of": string
+  "run": RunSummaryDTO
+  "can_cancel"?: boolean
 }
 
 export type SessionDTO = {
@@ -383,4 +505,12 @@ export type SnapshotDTO = {
   "ttl_s": number
   "stale"?: boolean
   "error"?: string | null
+}
+
+export type SubmitRunDTO = {
+  "repo_id": string
+  "profile": string
+  "goal": string
+  "request_id": string
+  "deadline_s": number
 }

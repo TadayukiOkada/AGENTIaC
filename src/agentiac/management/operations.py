@@ -3,6 +3,8 @@
 The probe entry is a placeholder: `operations_for` replaces its `implemented` and `reason` on every read
 from the ledger's ready, explicitly allowlisted probe workers.
 """
+import os
+
 from .dto import OperationDTO
 
 
@@ -34,3 +36,44 @@ def operations_for(ledger):
             'reason': 'Ready minimal OS/CPU/memory worker: ' + ', '.join(targets)
                       if targets else 'No ready, explicitly allowlisted minimal-probe worker'})
             if op.id == 'probe-node' else op for op in OPERATIONS]
+
+
+def execution_actor(session):
+    # The local CLI initializes exactly one browser owner credential for its Unix account.
+    if session['actor'] == 'owner':
+        import os
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name
+    return session['actor']
+
+
+def intent_access(settings, session):
+    actor = execution_actor(session)
+    operator = session['permission'] in ('operator', 'admin')
+    enabled = settings['enabled']
+    access = {
+        'run-intents': enabled and operator and settings['run_intents'],
+        'approve-plan': enabled and operator and actor in settings['plan_approvers'],
+        'request-apply': enabled and session['permission'] == 'admin' and actor in settings['apply_requesters'],
+    }
+    deployed = os.environ.get('AGENTIAC_DASHBOARD_INTENTS')
+    if deployed is not None:
+        allowed = set(deployed.split(','))
+        return {action: permitted and action in allowed for action, permitted in access.items()}
+    return access
+
+
+def execution_operations(settings, session):
+    enabled = settings['enabled']
+    access = intent_access(settings, session)
+    return [OperationDTO(id=key, phase='A20', permission=permission, readonly=permission == 'viewer',
+                         implemented=enabled if permission == 'viewer' else access[key], reason=reason)
+            for key, permission, reason in (
+                ('read-runs', 'viewer', 'Read authorized saved Runs and events'),
+                ('read-plans', 'viewer', 'Read saved operation plan previews'),
+                ('read-capacity', 'viewer', 'Read declared capacity limits'),
+                ('run-intents', 'operator', 'Queue submit and cancel intents'),
+                ('approve-plan', 'operator', 'Approve an exact operation plan preview'),
+                ('request-apply', 'admin', 'Record an apply request for an approved preview'),
+            )]

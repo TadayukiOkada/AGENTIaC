@@ -377,6 +377,56 @@ class DashboardOperationsTests(unittest.TestCase):
         self.assertIn('--target worker-a', units[releases.UNITS[1]])
         self.assertIn('ProtectSystem=strict', units[releases.UNITS[0]])
 
+    def test_execution_paths_are_approved_and_api_only(self):
+        root = self.base / 'site'
+        settings = root / 'agents/dashboard-execution.yml'
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'enabled': True, 'run_intents': True,
+                                        'plan_approvers': ['fixture'], 'apply_requesters': []}))
+        execution = root / 'artifacts/execution'
+        operation_plans = root / 'artifacts/operation-plans'
+        with (self.fake_release(), patch('agentiac.declared.load'),
+              patch('agentiac.declared.references', return_value=[]),
+              patch('agentiac.operations.probe.endpoint_for')):
+            plan = self.plan(root=root, targets=['worker-a'])
+            expected = [str(execution), str(operation_plans)]
+            self.assertEqual(plan['config']['execution_unit']['paths'], expected)
+            self.assertFalse(execution.exists())
+            api, probe = (plan['desired'][name]['text'] for name in releases.UNITS)
+            for path in expected:
+                self.assertIn('ReadWritePaths=' + path + '\n', api)
+                self.assertNotIn(path, probe)
+            self.assertIn('Environment=AGENTIAC_DASHBOARD_INTENTS=run-intents,approve-plan', api)
+            result = deployment.apply(plan, deployment.plan_hash(plan), self.manager, check_health=lambda config: None)
+        self.assertTrue(result['applied'])
+        for path in (execution, operation_plans):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(list(path.iterdir()), [])
+
+    def test_read_only_execution_needs_wal_path_but_no_intent_permissions(self):
+        root = self.base / 'site'
+        settings = root / 'agents/dashboard-execution.yml'
+        settings.parent.mkdir(parents=True)
+        settings.write_text('enabled: true\n')
+        unit = releases.render_units('/tmp/release', root, self.state, 8000)[releases.UNITS[0]]
+        self.assertIn(f'ReadWritePaths={root}/artifacts/execution\n', unit)
+        self.assertNotIn('operation-plans', unit)
+        self.assertIn('Environment=AGENTIAC_DASHBOARD_INTENTS=\n', unit)
+
+    def test_execution_permission_drift_refuses_before_touching_units(self):
+        root = self.base / 'site'
+        settings = root / 'agents/dashboard-execution.yml'
+        settings.parent.mkdir(parents=True)
+        settings.write_text('enabled: true\n')
+        with (self.fake_release(), patch('agentiac.declared.load'),
+              patch('agentiac.declared.references', return_value=[])):
+            plan = self.plan(root=root)
+            settings.write_text('enabled: true\nrun_intents: true\n')
+            with self.assertRaisesRegex(ValueError, 'execution permissions changed'):
+                deployment.apply(plan, deployment.plan_hash(plan), self.manager, check_health=lambda config: None)
+        self.assertEqual(self.manager.calls, [])
+        self.assertFalse((root / 'artifacts').exists())
+
     def test_unrecoverable_compensation_retains_intent_and_refuses_new_apply(self):
         with self.fake_release():
             plan = self.plan()

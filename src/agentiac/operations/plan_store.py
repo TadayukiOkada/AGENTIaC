@@ -208,7 +208,46 @@ class PlanStore:
             row, _ = self._load(db, digest)
             return self._view(db, row, plan)
 
-    def approve(self, digest, *, actor, expires_at):
+    @contextmanager
+    def _reading(self):
+        if self.directory.resolve() != self.directory or self.path.is_symlink():
+            raise ValueError('operation plan ledger path must not be a symbolic link')
+        if not self.path.is_file():
+            yield None
+            return
+        with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            if db.execute('PRAGMA user_version').fetchone()[0] != SCHEMA:
+                raise ValueError('unsupported operation plan ledger schema')
+            yield db
+
+    def _revision(self, db, row):
+        state = [row['digest'], row['state'], row['approved_by'], row['expires_at'],
+                 [step['state'] for step in self._steps(db, row['digest'])]]
+        return hashlib.sha256(canonical(state).encode()).hexdigest()
+
+    def _preview(self, db, digest):
+        row, plan = self._load(db, digest)
+        return {**self._view(db, row, plan), 'revision': self._revision(db, row)}
+
+    def read_preview(self, digest):
+        with self._reading() as db:
+            if db is None or not db.execute('SELECT 1 FROM plans WHERE digest=?', (digest,)).fetchone():
+                return None
+            return self._preview(db, digest)
+
+    def list_previews(self, *, after='', limit=50):
+        if after and not DIGEST.fullmatch(after) or type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError('invalid operation plan page')
+        with self._reading() as db:
+            if db is None:
+                return ()
+            rows = db.execute('SELECT digest FROM plans WHERE digest>? ORDER BY digest LIMIT ?', (after, limit))
+            return tuple(self._preview(db, row[0]) for row in rows)
+
+    def approve(self, digest, *, actor, expires_at, expected_revision=None):
         with self._locked() as db:
             now = self.clock()
             if (not isinstance(actor, str) or not actor.strip() or len(actor) > 128
@@ -216,6 +255,10 @@ class PlanStore:
                     or not now < expires_at <= now + MAX_APPROVAL_SECONDS):
                 raise ValueError('approval requires an actor and an expiry within the next 24 hours')
             row, plan = self._load(db, digest)
+            replay = row['state'] == 'approved' and row['approved_by'] == actor and row['expires_at'] == expires_at
+            if expected_revision is not None and not replay and not hmac.compare_digest(
+                    self._revision(db, row), expected_revision):
+                raise ValueError('operation plan preview changed')
             with db:
                 if row['state'] != 'planned':
                     if (row['state'] != 'approved' or row['approved_by'] != actor
@@ -225,6 +268,29 @@ class PlanStore:
                     db.execute("UPDATE plans SET state = 'approved', approved_by = ?, expires_at = ? WHERE digest = ?",
                                (actor, expires_at, digest))
             return self._view(db, self._load(db, digest)[0], plan)
+
+    def request_apply(self, digest, *, actor, expected_revision, request_id):
+        """Record a separately authorized request. Only the explicit CLI can apply it."""
+        from agentiac.execution.contracts import request_key
+
+        request_key(request_id)
+        with self._locked() as db, db:
+            row, _ = self._load(db, digest)
+            db.execute("CREATE TABLE IF NOT EXISTS apply_requests (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, "
+                       "actor TEXT NOT NULL, revision TEXT NOT NULL, created_at REAL NOT NULL)")
+            prior = db.execute('SELECT digest,actor,revision FROM apply_requests WHERE request_id=?',
+                               (request_id,)).fetchone()
+            if prior is not None:
+                if tuple(prior) != (digest, actor, expected_revision):
+                    raise ValueError('apply request ID has a different body')
+                return request_id
+            if not hmac.compare_digest(self._revision(db, row), expected_revision):
+                raise ValueError('operation plan preview changed')
+            if row['state'] != 'approved' or row['expires_at'] is None or row['expires_at'] <= self.clock():
+                raise ValueError('operation plan requires a current approval')
+            db.execute('INSERT INTO apply_requests VALUES (?,?,?,?,?)',
+                       (request_id, digest, actor, expected_revision, self.clock()))
+            return request_id
 
     def _result(self, db, digest, state, reason=None):
         row, plan = self._load(db, digest)
