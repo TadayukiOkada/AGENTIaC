@@ -64,6 +64,7 @@ test_layout
 test_local_coder
 test_loop_guard
 test_model_names
+test_model_discovery
 test_mutation
 test_netwatch
 test_observe
