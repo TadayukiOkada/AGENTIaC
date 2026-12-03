@@ -885,3 +885,34 @@ def probe(adapter, feature, request, run):
     value, note = adapter.probe_verdict(feature, stdout, stderr, returncode)
     entry = record_capability(adapter.id, adapter.version(), feature, value, note, root=ROOT)
     return {'feature': feature, 'value': value, 'reason': note, 'probed_at': entry['probed_at']}
+
+
+def managed_harness(agent_id, version, role, *, root=ROOT, now=None):
+    """Gate native lifecycle on the installed harness family and exact-version probes."""
+    if agent_id != 'pi':
+        return False
+    observed = capabilities_for(agent_id, version, root=root, now=now)
+    features = ('structured_noninteractive', 'local_alias_read_edit_bash') if role == 'executor' else (
+        'structured_noninteractive',)
+    return all(observed[feature]['value'] == 'native' for feature in features)
+
+
+class StructuredProvider:
+    """Injected structured exchange. No native harness, tool dispatch or provider default."""
+
+    def __init__(self, exchange, *, credential):
+        if not callable(exchange) or not isinstance(credential, str) or not credential or any(
+                c in credential for c in '\r\n'):
+            raise AdapterError('provider adapter requires an explicit exchange and private credential')
+        self._exchange = exchange
+        self._credential = credential
+
+    def input_ceiling(self, body):
+        serialized = json.dumps(body, ensure_ascii=True, separators=(',', ':'))
+        if self._credential in serialized:
+            raise AdapterError('provider credential must not be present in the payload')
+        return len(serialized.encode()) + 256
+
+    def send(self, body, *, timeout):
+        self.input_ceiling(body)
+        return self._exchange(body, credential=self._credential, timeout=timeout)

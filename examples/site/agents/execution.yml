@@ -1,2 +1,7 @@
 enabled: false
 repos: []
+roles: {}
+cloud_enabled: false
+limits:
+  site_microunits: 0
+  run_microunits: 0
