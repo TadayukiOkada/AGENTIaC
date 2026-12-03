@@ -38,6 +38,8 @@ test_eval_image
 test_evaluation_watch
 test_evidence
 test_execution_store
+test_execution_selection
+test_cloud_egress
 test_execution_graph
 test_execution_runtime
 test_execution_workflow
