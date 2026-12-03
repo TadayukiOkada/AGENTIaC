@@ -18,16 +18,18 @@ class StageResult:
     passed: bool | None
     artifact: str | None = None
     evidence: tuple[VerifiedEvidence, ...] = ()
+    retryable: bool = False
 
 
 class Coordinator:
-    def __init__(self, store, lock, run_stage, reconcile, *, runtime_pin='fixture', scope=('src',)):
+    def __init__(self, store, lock, run_stage, reconcile, *, runtime_pin='fixture', scope=('src',), route=None):
         self.store = store
         self.lock = Path(lock)
         self.run_stage = run_stage
         self.reconcile = reconcile
         self.runtime_pin = runtime_pin
         self.scope = tuple(scope)
+        self.route = route
 
     def run(self, run_id, *, resume=False):
         self.lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -65,6 +67,18 @@ class Coordinator:
         revision = self.store.graph_revision(run_id)
         return tuple(pair for role in ROLES
                      if (pair := self.store.latest_attempt(run_id, revision, role)) is not None)
+
+    def _start(self, run, graph_rev, task_id, role, revision, owned, **fields):
+        key = str(uuid4())
+        decision = self.route(run, graph_rev, task_id, role) if self.route else None
+        if decision is not None and decision.chosen is None:
+            self.store.reject_route(run.run_id, graph_rev, task_id, key, decision, **owned)
+            return None
+        pin = decision.chosen.pin if decision is not None else self.runtime_pin
+        config_id = decision.chosen.config_id if decision is not None else run.profile_digest
+        return self.store.start_attempt(run.run_id, graph_rev, task_id, revision, **owned,
+            start_key=key, runtime_pin=pin, config_id=config_id, config_ref=run.profile_digest,
+            route_decision=decision, **fields)
 
     def _transition(self, run, state, owned, **fields):
         return self.store.cas_transition(run.run_id, run.revision, state, **owned, **fields)
@@ -116,27 +130,30 @@ class Coordinator:
         return self._transition(run, 'failed', owned, reason='stage_rejected')
 
     def _run_graph(self, run_id, graph_rev, owned):
-        for role in ROLES:
+        role_index = 0
+        while role_index < len(ROLES):
+            role = ROLES[role_index]
             run = self.store.get(run_id)
             if run.state == 'cancelling':
                 return self._cancel(run, owned)
             task = self.store.task(run_id, graph_rev, role)
             if task['state'] == 'succeeded':
+                role_index += 1
                 continue
             if task['state'] == 'failed':
                 return self._rejected(run, role, graph_rev, owned)
             previous = self.store.latest_attempt(run_id, graph_rev, role)
-            if self.store.clock() >= run.deadline_at and not previous:
+            if self.store.clock() >= run.deadline_at and (not previous or task['state'] == 'ready'):
                 return self._transition(run, 'failed', owned, reason='deadline')
             if task['state'] == 'blocked':
                 self.store.transition_task(run_id, graph_rev, role, task['revision'], 'ready', **owned)
                 task = self.store.task(run_id, graph_rev, role)
-            if not previous:
+            if not previous or task['state'] == 'ready':
                 workspace = {'workspace_id': run_id, 'common_dir_id': run.spec.repo_id,
                              'lease_s': run.spec.deadline_s} if role == 'executor' else {}
-                previous = self.store.start_attempt(run_id, graph_rev, role, task['revision'], **owned,
-                    start_key=str(uuid4()), runtime_pin=self.runtime_pin, config_id=run.profile_digest,
-                    config_ref=run.profile_digest, **workspace)
+                previous = self._start(run, graph_rev, role, role, task['revision'], owned, **workspace)
+                if previous is None:
+                    return self._transition(run, 'needs_attention', owned, reason='route_unavailable')
                 task = self.store.task(run_id, graph_rev, role)
             attempt, session = previous
             candidate = self.store.task_artifact(run_id, 'executor') if role in ('verifier', 'reviewer') else None
@@ -158,12 +175,17 @@ class Coordinator:
                                if role == 'executor' and graph_rev == 2 else None)
             if not result.passed or (role == 'executor' and (
                     result.artifact is None or result.artifact == prior_candidate)):
+                if (self.route and result.retryable and task['state'] == 'running'
+                        and len(self.store.route_history(run_id, graph_rev, role)) == 1):
+                    self.store.transition_task(run_id, graph_rev, role, task['revision'], 'ready', **owned)
+                    continue
                 self.store.transition_task(run_id, graph_rev, role, task['revision'], 'failed', **owned)
                 return self._rejected(run, role, graph_rev, owned)
             revision = task['revision']
             if task['state'] == 'running':
                 revision = self.store.transition_task(run_id, graph_rev, role, revision, 'verifying', **owned)
             self.store.transition_task(run_id, graph_rev, role, revision, 'succeeded', **owned, artifact=result.artifact)
+            role_index += 1
         return self._transition(run, 'succeeded', owned, artifact=self.store.task_artifact(run_id, 'executor'))
 
 
@@ -171,8 +193,8 @@ class InvestigationCoordinator(Coordinator):
     """Run a bounded read-only graph. External capabilities remain explicit handlers."""
 
     def __init__(self, store, lock, run_stage, reconcile, *, plan, runtime_pin='fixture',
-                 handlers=None, replan=None):
-        super().__init__(store, lock, run_stage, reconcile, runtime_pin=runtime_pin)
+                 handlers=None, replan=None, route=None):
+        super().__init__(store, lock, run_stage, reconcile, runtime_pin=runtime_pin, route=route)
         self.plan = plan
         self.handlers = {'researcher': run_stage, **(handlers or {})}
         self.replan = replan
@@ -239,8 +261,9 @@ class InvestigationCoordinator(Coordinator):
             run = self.store.get(run_id)
             if run.state == 'cancelling':
                 return self._cancel(run, owned)
-            if outcome == 'unknown':
-                return self._transition(run, 'needs_attention', owned, reason='runtime_unknown')
+            if outcome in ('unknown', 'route'):
+                reason = 'runtime_unknown' if outcome == 'unknown' else 'route_unavailable'
+                return self._transition(run, 'needs_attention', owned, reason=reason)
             if outcome == 'deadline':
                 return self._transition(run, 'failed', owned, reason='deadline')
             messages = self.store.investigation_messages(run_id)
@@ -279,6 +302,7 @@ class InvestigationCoordinator(Coordinator):
         active = {}
         last_role = None
         lost = False
+        no_route = False
         pending_recovery = {
             task.id for task in plan.tasks if self.store.task(run.run_id, revision, task.id)['state']
             in ('running', 'verifying', 'needs_attention')
@@ -311,7 +335,7 @@ class InvestigationCoordinator(Coordinator):
                                                        'failed', **owned)
                             continue
                         active[self._dispatch(pool, run, task, attempt, session, owned)] = (task, attempt, session)
-                elif not (lost or expired):
+                elif not (lost or expired or no_route):
                     states = {key: row['state'] for key, row in rows.items()}
                     live = tuple(task.role for task, _, _ in active.values())
                     for task in plan.runnable(states, live, after_role=last_role):
@@ -319,13 +343,17 @@ class InvestigationCoordinator(Coordinator):
                         rev = rows[task.id]['revision']
                         if states[task.id] == 'blocked':
                             rev = self.store.transition_task(run.run_id, revision, task.id, rev, 'ready', **owned)
-                        attempt, session = self.store.start_attempt(run.run_id, revision, task.id, rev, **owned,
-                            start_key=str(uuid4()), runtime_pin=self.runtime_pin, config_id=run.profile_digest,
-                            config_ref=run.profile_digest)
+                        pair = self._start(run, revision, task.id, task.role, rev, owned)
+                        if pair is None:
+                            no_route = True
+                            break
+                        attempt, session = pair
                         active[self._dispatch(pool, run, task, attempt, session, owned)] = (task, attempt, session)
                 if not active:
                     if lost:
                         return 'unknown'
+                    if no_route:
+                        return 'route'
                     if expired:
                         return 'deadline'
                     return 'succeeded' if all(row['state'] == 'succeeded' for row in rows.values()) else 'failed'

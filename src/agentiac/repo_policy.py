@@ -14,6 +14,9 @@ EXECUTION = 'agents/execution.yml'
 PURPOSE = 'interactive'
 PROVIDER = 'openai'
 KIND = 'interactive_session'
+MANAGED_PURPOSE = 'managed_artifact'
+MANAGED_KINDS = frozenset(('evidence', 'review'))
+ROLES = ('planner', 'executor', 'verifier', 'reviewer', 'researcher')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 
 
@@ -115,11 +118,12 @@ def grant_problems(grant, principals, aliases):
         return ['each cloud grant must be a mapping']
     problems = []
     if set(grant) - {'id', 'principal', 'provider', 'model_alias', 'purpose', 'allowed_kinds',
-                     'approved_refs', 'policy_rev', 'expires_at'}:
+                     'approved_refs', 'policy_rev', 'expires_at', 'approved_consents'}:
         problems.append('unknown cloud grant field')
     if not all(name(grant.get(key)) for key in ('id', 'principal', 'provider', 'model_alias', 'purpose')):
         problems.append('grant ID, principal, provider, model_alias and purpose must be valid names')
-    elif grant['principal'] not in principals or (aliases is not None and grant['model_alias'] not in aliases):
+    elif grant['principal'] not in principals or (aliases is not None and
+            grant['purpose'] != MANAGED_PURPOSE and grant['model_alias'] not in aliases):
         problems.append('grant principal or subscription model is not declared')
     if type(grant.get('policy_rev')) is not int or grant['policy_rev'] < 1:
         problems.append('policy_rev must be a positive integer')
@@ -129,6 +133,20 @@ def grant_problems(grant, principals, aliases):
     if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref or len(ref) > 512
                                         or '\0' in ref or '\n' in ref for ref in refs) or len(set(refs)) != len(refs):
         problems.append('approved_refs must be a list of unique refs')
+    consent = grant.get('approved_consents')
+    if grant.get('purpose') == MANAGED_PURPOSE:
+        kinds = grant.get('allowed_kinds', [])
+        if not names(kinds) or not kinds or set(kinds) - MANAGED_KINDS:
+            problems.append('managed cloud grants require structured artifact kinds')
+        if (not isinstance(refs, list) or not refs or
+                any(not isinstance(ref, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', ref) for ref in refs)):
+            problems.append('managed cloud grants require exact Git commits')
+        if (not isinstance(consent, list) or not 1 <= len(consent) <= 64 or
+                any(not isinstance(item, str) or not re.fullmatch(r'[0-9a-f]{64}', item) for item in consent)
+                or len(set(consent)) != len(consent)):
+            problems.append('managed cloud grants require explicit approved consent digests')
+    elif consent is not None:
+        problems.append('approved_consents is available only for managed artifacts')
     try:
         epoch(grant.get('expires_at'))
     except PolicyError as error:
@@ -137,11 +155,11 @@ def grant_problems(grant, principals, aliases):
 
 
 def problems(document, aliases=None):
-    if (not isinstance(document, dict) or set(document) - {'schema_version', 'enabled', 'repos'}
+    if (not isinstance(document, dict) or set(document) - {'schema_version', 'enabled', 'repos', 'roles', 'limits', 'cloud_enabled'}
             or type(document.get('schema_version', 1)) is not int or document.get('schema_version', 1) != 1
             or type(document.get('enabled')) is not bool or not isinstance(document.get('repos'), list)):
         return [f'{EXECUTION}: expected a v1 mapping with enabled and repos']
-    found, ids, roots = [], set(), set()
+    found, ids, roots = _routing_problems(document), set(), set()
     for entry in document['repos']:
         issues = repo_problems(entry)
         if issues:
@@ -166,6 +184,68 @@ def problems(document, aliases=None):
                 found.append('duplicate cloud grant ID')
             grant_ids.add(grant['id'])
     return [f'{EXECUTION}: {issue}' for issue in found]
+
+
+def _routing_problems(document):
+    found = []
+    enabled = document.get('cloud_enabled', False)
+    if type(enabled) is not bool:
+        found.append('cloud_enabled must be a boolean')
+    limits = document.get('limits', {})
+    if not isinstance(limits, dict) or set(limits) - {'site_microunits', 'run_microunits'} or any(
+            type(value) is not int or not 0 <= value <= 10**12 for value in limits.values()):
+        found.append('cloud limits must be bounded integer microunits')
+    elif enabled is True and not 0 < limits.get('run_microunits', 0) <= limits.get('site_microunits', 0):
+        found.append('enabled cloud requires positive run and Site budgets')
+    roles = document.get('roles', {})
+    if not isinstance(roles, dict) or set(roles) - set(ROLES):
+        return [*found, 'invalid managed roles']
+    for role, declaration in roles.items():
+        if (not isinstance(declaration, dict) or
+                set(declaration) - {'candidates', 'constraints', 'quality_metric', 'latency_metric'}):
+            found.append(f'{role}: invalid role selection declaration')
+            continue
+        constraints = declaration.get('constraints', {})
+        bounds = {'context': (1, 10_000_000), 'quality_ppm': (0, 1_000_000), 'latency_ms': (1, 86_400_000)}
+        if not isinstance(constraints, dict) or set(constraints) - bounds.keys() or any(
+                type(value) is not int or not bounds[key][0] <= value <= bounds[key][1]
+                for key, value in constraints.items()):
+            found.append(f'{role}: invalid model constraints')
+        if declaration.get('quality_metric', 'pass_rate') not in ('pass_rate', 'answer_pass_rate') or (
+                declaration.get('latency_metric', 'wall_time_s') not in ('wall_time_s', 'ttft_s')):
+            found.append(f'{role}: unsupported model metrics')
+        candidates = declaration.get('candidates')
+        if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
+            found.append(f'{role}: missing or excessive model candidates')
+            continue
+        ids = set()
+        for row in candidates:
+            if (not isinstance(row, dict) or set(row) - {'id', 'alias', 'harness', 'version', 'pin', 'workload',
+                                                       'replica_group'} or
+                    not all(name(row.get(key)) for key in ('id', 'alias', 'harness', 'version', 'workload')) or
+                    not isinstance(row.get('pin'), str) or not re.fullmatch(r'[a-f0-9]{64}', row['pin']) or
+                    ('replica_group' in row and not name(row['replica_group']))):
+                found.append(f'{role}: invalid model candidate')
+            elif row['id'] in ids:
+                found.append(f'{role}: duplicate model candidate')
+            else:
+                ids.add(row['id'])
+    return found
+
+
+def managed_grant(policy, *, repo, actor, provider, model, grant_id, kind, base, consent, now):
+    if problems(policy) or policy['enabled'] is not True or policy.get('cloud_enabled') is not True:
+        raise PolicyError('managed cloud egress is disabled')
+    matches = [grant for entry in policy['repos'] if entry['id'] == repo and
+               not entry.get('sovereignty_required') and actor in entry['allowed_principals']
+               for grant in entry.get('cloud_grants', ())
+               if (grant['id'], grant['principal'], grant['provider'], grant['model_alias'], grant['purpose']) ==
+               (grant_id, actor, provider, model, MANAGED_PURPOSE)
+               and kind in grant['allowed_kinds'] and base in grant['approved_refs']
+               and consent in grant['approved_consents'] and epoch(grant['expires_at']) > now]
+    if len(matches) != 1:
+        raise PolicyError('managed cloud grant or consent is unavailable')
+    return matches[0]
 
 
 def repositories(root):

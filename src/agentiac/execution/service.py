@@ -12,12 +12,13 @@ import tarfile
 import tempfile
 import time
 
-from agentiac import adapters, agent_relay, agent_sandbox, declared, repo_policy, secrets
+from agentiac import adapters, agent_relay, agent_sandbox, declared, identities, repo_policy, route_aliases, secrets
 from .contracts import RunSpecV1, TaskSpecV1, digest, hash_id, request_key, text_id
 from .coordinator import Coordinator, InvestigationCoordinator, ROLES, StageResult
 from .graph import GraphLimits, covered, path_id, restore_plan, validate_graph
 from .messages import Evidence, VerifiedEvidence, verify_evidence
 from .runtime import DockerBackend, LaunchSpec, NativeRuntime, PiPayload
+from .selection import Candidate, catalog_candidates, select
 from .store import ExecutionStore
 
 
@@ -173,7 +174,8 @@ class ExecutionService:
         for entry in policy['repos']:
             if entry['id'] == repo and self.actor in entry['allowed_principals']:
                 if mode == 'read_only' or entry['tool_profile'] == 'workspace_write':
-                    return entry, digest(entry)
+                    roles = policy.get('roles') or {}
+                    return entry, digest({'repo': entry, 'roles': roles}) if roles else digest(entry)
         raise ValueError('repository is not approved for this actor and workflow')
 
     def _owned_run(self, run_id):
@@ -229,7 +231,12 @@ class ExecutionService:
                 config['checkout'] != checkout.binding):
             raise ValueError('workflow configuration or repository policy changed')
         self._prepare_state()
-        driver = LocalStages(self, run, config, checkout.top)
+        roles = repo_policy.read(self.site).get('roles') or {}
+        declared_policy = digest({'repo': entry, 'roles': roles}) if roles else digest(entry)
+        if declared_policy != run.policy_rev:
+            raise ValueError('role selection policy changed')
+        driver = LocalStages(self, run, config, checkout.top, roles=roles)
+        route = driver.route if roles else None
         lock = self.root / 'coordinator.lock'
         if run.spec.mode == 'read_only':
             plan = _investigation(config['profile'], run.spec)
@@ -237,10 +244,10 @@ class ExecutionService:
                 self._check_parallel(plan)
             coordinator = InvestigationCoordinator(
                 self.store, lock, driver.research, driver.reconcile_research,
-                plan=plan, runtime_pin=config['profile']['pin'], replan=driver.follow_up)
+                plan=plan, runtime_pin=config['profile']['pin'], replan=driver.follow_up, route=route)
         else:
             coordinator = Coordinator(self.store, lock, driver.run_stage, driver.reconcile,
-                                      runtime_pin=config['profile']['pin'], scope=config['profile']['scope'])
+                                      runtime_pin=config['profile']['pin'], scope=config['profile']['scope'], route=route)
         return coordinator.run(run_id, resume=resume)
 
     def _check_parallel(self, plan):
@@ -262,12 +269,48 @@ class ExecutionService:
 
 
 class LocalStages:
-    def __init__(self, service, run, config, repo):
+    def __init__(self, service, run, config, repo, *, roles=None):
         self.service = service
         self.run = run
         self.profile = config['profile']
         self.goal = config['goal']
         self.repo = repo
+        self.roles = roles or {}
+
+    def route(self, run, revision, task_id, role):
+        config = self.roles.get(role)
+        if config is None or role == 'verifier':
+            return None
+        graph = declared.load(self.service.site)
+        history = tuple(item['chosen'] for item in self.service.store.route_history(run.run_id, revision, task_id)
+                        if item['chosen'] is not None)
+        previous = Candidate(**{**history[0], 'evidence_refs': tuple(history[0]['evidence_refs'])}) if history else None
+        limits, candidates = catalog_candidates(self.service.site, graph, role, config)
+        return select(candidates, limits, previous=previous, excluded=tuple(item['id'] for item in history))
+
+    def _native_settings(self, role, key):
+        route = self.service.store.route_decision(key)
+        if route is None:
+            return self.profile
+        choice = route['chosen']
+        graph = declared.load(self.service.site)
+        alias = choice['alias']
+        target = route_aliases.target_for_api(graph.route, alias, graph.route['default'])
+        if (target is None or alias == graph.route['alias'] or not agent_sandbox._local_alias(graph, alias)
+                or identities.compute_target(graph, target).config_id != choice['config_id']
+                or not adapters.managed_harness(choice['harness'], choice['harness_version'], role,
+                                               root=self.service.site)):
+            raise ValueError('selected local route or harness is no longer valid')
+        # Bind the observed capability version to the actual installed tree before starting it.
+        harness = adapters.adapter(choice['harness'])
+        harness.require_installed()
+        if (adapters.tree_digest(adapters.PI_TREE) != choice['pin'] or
+                harness.version() != choice['harness_version']):
+            raise ValueError('selected harness installation or version changed')
+        model = graph.route['targets'][target]
+        return {**self.profile, 'pin': choice['pin'], 'alias': alias,
+                'model': {'id': alias, 'contextWindow': model['context_window'],
+                          'maxTokens': model['max_tokens']}}
 
     def _base(self):
         # Archive the approved commit, never the mutable user worktree.
@@ -357,6 +400,8 @@ class LocalStages:
         if receipt is None or receipt.result is None:
             return StageResult(None)
         try:
+            if receipt.exit_code in (124, 137, 143):
+                return self._record(key, StageResult(False, retryable=True))
             result = self._evaluate(role, receipt, candidate)
         except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError):
             result = StageResult(False)
@@ -387,7 +432,7 @@ class LocalStages:
             return StageResult(None)
 
     def _run_stage(self, role, key, candidate, deadline):
-        settings = self.profile
+        settings = self._native_settings(role, key)
         with tempfile.TemporaryDirectory(dir=self.service.root) as folder:
             root = Path(folder)
             work = root / 'workspace'
@@ -473,7 +518,7 @@ class LocalStages:
     def research(self, task, attempt, deadline):
         try:
             scope = self._research_scope(attempt)
-            settings = self.profile
+            settings = self._native_settings(task.role, attempt.start_key)
             with tempfile.TemporaryDirectory(dir=self.service.root) as folder:
                 root = Path(folder)
                 work = root / 'workspace'

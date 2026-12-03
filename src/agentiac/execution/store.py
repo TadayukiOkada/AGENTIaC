@@ -10,11 +10,27 @@ import time
 from uuid import uuid4
 
 from .contracts import (Attempt, Conflict, Event, EventPage, IntegrationIntent, RUN_EDGES, SESSION_EDGES, TASK_EDGES, Run, RunSpecV1,
-                        RunState, RuntimeHandle, SchemaError, Session, SessionState, VERSION, WriterLease, bounded_int, digest, document, graph_document,
+                        RunState, RuntimeHandle, SchemaError, Session, SessionState, WriterLease, bounded_int, digest, document, graph_document,
                         hash_id, request_key, text_id)
 
 from .graph import TERMINAL, covered
 from .messages import Message, VerifiedEvidence
+
+DATABASE_VERSION = 2
+
+ROUTING_DDL = (
+    """CREATE TABLE route_decisions (
+        start_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, graph_rev INTEGER NOT NULL, task_id TEXT NOT NULL,
+        decision TEXT NOT NULL, FOREIGN KEY(run_id,graph_rev,task_id) REFERENCES tasks(run_id,graph_rev,task_id))""",
+    """CREATE INDEX route_decisions_task ON route_decisions(run_id,graph_rev,task_id)""",
+    """CREATE TABLE cloud_charges (
+        charge_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs, period TEXT NOT NULL,
+        intent_digest TEXT NOT NULL, intent TEXT NOT NULL, reserve INTEGER NOT NULL CHECK(reserve > 0), actual INTEGER,
+        state TEXT NOT NULL CHECK(state IN ('reserved','dispatching','settled','unknown','denied')),
+        response_digest TEXT, CHECK(actual IS NULL OR (actual >= 0 AND actual <= reserve)))""",
+    """CREATE INDEX cloud_charges_period ON cloud_charges(period,run_id)""",
+    """CREATE INDEX cloud_charges_run ON cloud_charges(run_id)""",
+)
 
 INVESTIGATION_DDL = (
     """CREATE TABLE IF NOT EXISTS investigation_plans (
@@ -123,7 +139,7 @@ class ExecutionStore:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA foreign_keys=ON')
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            if write and version == 0:
+            if write and version in (0, 1):
                 db.execute('BEGIN IMMEDIATE')
                 try:
                     version = db.execute('PRAGMA user_version').fetchone()[0]
@@ -136,13 +152,16 @@ class ExecutionStore:
                             if sqlite3.complete_statement(sql):
                                 db.execute(sql)
                                 sql = ''
-                        db.execute(f'PRAGMA user_version={VERSION}')
-                        version = VERSION
+                    if version in (0, 1):
+                        for statement in ROUTING_DDL:
+                            db.execute(statement)
+                        db.execute(f'PRAGMA user_version={DATABASE_VERSION}')
+                        version = DATABASE_VERSION
                     db.commit()
                 except BaseException:
                     db.rollback()
                     raise
-            if version != VERSION:
+            if version != DATABASE_VERSION and not (not write and version == 1):
                 if not write and version == 0 and db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone() is None:
                     yield None
                     return
@@ -667,8 +686,128 @@ class ExecutionStore:
             row = None if db is None else db.execute('SELECT * FROM writer_leases WHERE session_id=?', (session_id,)).fetchone()
             return None if row is None else WriterLease(**{**dict(row), 'writer_active': bool(row['writer_active'])})
 
+    def route_history(self, run_id, graph_rev, task_id):
+        with self._connection() as db:
+            if db is None or db.execute('PRAGMA user_version').fetchone()[0] < DATABASE_VERSION:
+                return ()
+            return tuple(json.loads(row[0]) for row in db.execute(
+                'SELECT decision FROM route_decisions WHERE run_id=? AND graph_rev=? AND task_id=? ORDER BY rowid',
+                (run_id, graph_rev, task_id)))
+
+    def route_decision(self, start_key):
+        with self._connection() as db:
+            if db is None or db.execute('PRAGMA user_version').fetchone()[0] < DATABASE_VERSION:
+                return None
+            row = db.execute('SELECT decision FROM route_decisions WHERE start_key=?', (start_key,)).fetchone()
+            return None if row is None else json.loads(row[0])
+
+    def _route(self, db, run_id, graph_rev, task_id, start_key, decision, owner):
+        from .selection import RouteDecision
+
+        if not isinstance(decision, RouteDecision):
+            raise ValueError('expected an auditable route decision')
+        body = asdict(decision)
+        db.execute('INSERT INTO route_decisions VALUES (?,?,?,?,?)',
+                   (start_key, run_id, graph_rev, task_id, document(body)))
+        self._event(db, run_id, owner, 'route.decision', task_id=task_id, artifact=digest(body),
+                    reason='selected' if decision.chosen else 'no_eligible_candidate')
+
+    def reject_route(self, run_id, graph_rev, task_id, start_key, decision, *, owner, epoch):
+        if decision.chosen is not None:
+            raise ValueError('expected a rejected route')
+        with self._connection(write=True) as db:
+            run = self._owned(db, run_id, owner, epoch)
+            latest = db.execute('SELECT MAX(revision) FROM graph_revisions WHERE run_id=?', (run_id,)).fetchone()[0]
+            if run['state'] != 'active' or graph_rev != latest:
+                raise Conflict('route decision has a stale graph or run state')
+            self._route(db, run_id, graph_rev, task_id, start_key, decision, owner)
+
+    def cloud_charge(self, charge_id, *, intent_digest):
+        request_key(charge_id)
+        with self._connection() as db:
+            if db is None or db.execute('PRAGMA user_version').fetchone()[0] < DATABASE_VERSION:
+                return None
+            row = db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone()
+            if row is not None and row['intent_digest'] != intent_digest:
+                raise Conflict('charge ID was used with another intent')
+            return dict(row) if row is not None else None
+
+    def begin_cloud_charge(self, *, charge_id, intent_digest, run_id, repo, actor, base, reserve,
+                           site_limit, run_limit, deadline, intent):
+        request_key(charge_id)
+        hash_id(intent_digest)
+        if digest(intent) != intent_digest:
+            raise ValueError('cloud intent digest mismatch')
+        bounded_int(reserve, 1, 10**12)
+        bounded_int(site_limit, 1, 10**12)
+        bounded_int(run_limit, 1, site_limit)
+        with self._connection(write=True) as db:
+            prior = db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone()
+            if prior is not None:
+                if prior['intent_digest'] != intent_digest:
+                    raise Conflict('charge ID was used with another intent')
+                return dict(prior), False
+            run = self._run(db, run_id)
+            if run is None or run['actor_id'] != actor:
+                raise Conflict('cloud charge has no matching run')
+            spec = self._dto(run).spec
+            now = self.clock()
+            if ((spec.repo_id, spec.base_commit) != (repo, base) or run['state'] not in ('queued', 'active')
+                    or min(run['deadline_at'], deadline) <= now):
+                raise Conflict('cloud charge has no active matching Git snapshot')
+            period = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m')
+            site_total = db.execute('SELECT COALESCE(SUM(COALESCE(actual,reserve)),0) FROM cloud_charges WHERE period=?',
+                                    (period,)).fetchone()[0]
+            run_total = db.execute('SELECT COALESCE(SUM(COALESCE(actual,reserve)),0) FROM cloud_charges WHERE run_id=?',
+                                   (run_id,)).fetchone()[0]
+            if reserve > min(site_limit - site_total, run_limit - run_total):
+                raise Conflict('cloud budget exhausted')
+            db.execute("INSERT INTO cloud_charges VALUES (?,?,?,?,?,?,NULL,'reserved',NULL)",
+                       (charge_id, run_id, period, intent_digest, document(intent), reserve))
+            self._event(db, run_id, actor, 'charge.intent', artifact=intent_digest)
+            row = db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone()
+            return dict(row), True
+
+    def dispatch_cloud_charge(self, charge_id, *, deadline):
+        with self._connection(write=True) as db:
+            row = db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone()
+            if row is None or row['state'] != 'reserved':
+                raise Conflict('cloud charge was already dispatched')
+            run = self._run(db, row['run_id'])
+            if run['state'] not in ('queued', 'active') or min(run['deadline_at'], deadline) <= self.clock():
+                raise Conflict('cloud run is no longer active')
+            db.execute("UPDATE cloud_charges SET state='dispatching' WHERE charge_id=?", (charge_id,))
+
+    def deny_cloud_charge(self, charge_id):
+        with self._connection(write=True) as db:
+            row = db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone()
+            if row is None or row['state'] != 'reserved':
+                raise Conflict('cloud charge can no longer be denied without reconciliation')
+            db.execute("UPDATE cloud_charges SET state='denied',actual=0 WHERE charge_id=?", (charge_id,))
+            actor = self._run(db, row['run_id'])['actor_id']
+            self._event(db, row['run_id'], actor, 'charge.receipt', reason='denied', artifact=row['intent_digest'])
+            return dict(db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone())
+
+    def end_cloud_charge(self, charge_id, *, actual=None, response_digest=None):
+        with self._connection(write=True) as db:
+            row = db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone()
+            if row is None or row['state'] != 'dispatching':
+                raise Conflict('cloud charge is not awaiting settlement')
+            if actual is not None:
+                bounded_int(actual, 0, row['reserve'])
+                hash_id(response_digest)
+            elif response_digest is not None:
+                raise ValueError('unverified charges cannot record a response')
+            state = 'unknown' if actual is None else 'settled'
+            db.execute('UPDATE cloud_charges SET state=?,actual=?,response_digest=? WHERE charge_id=?',
+                       (state, actual, response_digest, charge_id))
+            actor = self._run(db, row['run_id'])['actor_id']
+            self._event(db, row['run_id'], actor, 'charge.receipt', reason=state,
+                        artifact=response_digest or row['intent_digest'])
+            return dict(db.execute('SELECT * FROM cloud_charges WHERE charge_id=?', (charge_id,)).fetchone())
+
     def start_attempt(self, run_id, graph_rev, task_id, revision, *, owner, epoch, start_key,
-                      runtime_pin, config_id, config_ref, workspace_id=None, common_dir_id=None, lease_s=None):
+                      runtime_pin, config_id, config_ref, workspace_id=None, common_dir_id=None, lease_s=None, route_decision=None):
         request_key(start_key)
         for field in (runtime_pin, config_id, config_ref):
             text_id(field)
@@ -679,8 +818,13 @@ class ExecutionStore:
         with self._connection(write=True) as db:
             run = self._owned(db, run_id, owner, epoch)
             prior = db.execute('SELECT * FROM attempts WHERE start_key=?', (start_key,)).fetchone()
-            request_digest = digest([run_id, graph_rev, task_id, revision, runtime_pin, config_id,
-                                     config_ref, workspace_id, common_dir_id, lease_s])
+            body = [run_id, graph_rev, task_id, revision, runtime_pin, config_id,
+                    config_ref, workspace_id, common_dir_id, lease_s]
+            if route_decision is not None:
+                if route_decision.chosen is None or route_decision.chosen.pin != runtime_pin:
+                    raise ValueError('route decision does not pin this attempt')
+                body.append(asdict(route_decision))
+            request_digest = digest(body)
             if prior is not None:
                 if prior['request_digest'] != request_digest:
                     raise Conflict('attempt start key was used with another body')
@@ -724,6 +868,8 @@ class ExecutionStore:
                                (session_id, workspace_id, epoch, min(run['deadline_at'], self.clock() + lease_s)))
                 except sqlite3.IntegrityError as error:
                     raise Conflict('workspace already has a writer') from error
+            if route_decision is not None:
+                self._route(db, run_id, graph_rev, task_id, start_key, route_decision, owner)
             db.execute("UPDATE tasks SET state='running',revision=revision+1 WHERE (run_id,graph_rev,task_id)=(?,?,?)",
                        key)
             self._event(db, run_id, owner, 'task.state', before=task['state'], after='running', task_id=task_id)
