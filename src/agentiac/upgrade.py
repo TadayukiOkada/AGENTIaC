@@ -1126,3 +1126,138 @@ def apply_draft(root, draft):
             names_path.write_text(names_text, encoding='utf-8')
             written.append(str(names_path.relative_to(root)))
     return written
+
+
+def _lifecycle_weights(manifest):
+    from agentiac.discovery import ArtifactPin
+
+    files = tuple(sorted((ArtifactPin(entry['path'], entry['size'], entry.get('sha256'))
+                          for entry in weight_entries(manifest)), key=lambda file: file.path))
+    if not files or len({file.path for file in files}) != len(files):
+        raise ValueError('both routes require complete and unique weight pins')
+    return files
+
+
+def lifecycle_proposal(graph, draft, baseline, phase, *, artifacts=None, rollback_artifacts=None, now=None):
+    """Build a proposal from reviewed declarations and locally retained observations."""
+    import datetime
+    from dataclasses import asdict
+    import math
+
+    from agentiac import catalog, discovery, identities, updates
+    from agentiac.operations.plan import LifecyclePlan
+
+    def digest(value):
+        return hashlib.sha256(identities.canonical_json(value).encode()).hexdigest()
+
+    now = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    fields = {'target', 'previous', 'suite', 'cohort', 'collected_at', 'free_disk_bytes', 'free_memory_bytes', 'rollback_artifact', 'node'}
+    if not isinstance(baseline, dict) or set(baseline) != fields:
+        raise ValueError('expected route, suite, cohort and measured headroom baseline')
+    if phase not in ('evaluate', 'promote', 'rollback'):
+        raise ValueError('unknown lifecycle proposal phase')
+    target, previous, suite, cohort = (discovery.identifier(baseline[key])
+                                      for key in ('target', 'previous', 'suite', 'cohort'))
+    rollback_artifact = discovery.artifact_path(baseline['rollback_artifact'])
+    expected = target if phase == 'rollback' else previous
+    routes = graph.route['targets']
+    if target == previous or graph.route['default'] != expected or target not in routes or previous not in routes:
+        raise ValueError('declared route baseline changed')
+    candidate = catalog.target_row(graph, target)
+    incumbent = catalog.target_row(graph, previous)
+    node, backend = candidate['node'], candidate['declared']['backend']
+    manifest = graph.backends.get(backend)
+    old_manifest = graph.backends.get(incumbent['declared']['backend'])
+    if not manifest or not old_manifest or node not in graph.nodes:
+        raise ValueError('both route targets require reviewed backend declarations')
+    worker = (manifest.get('workers') or {}).get(node, {})
+    weights, old_weights = _lifecycle_weights(manifest), _lifecycle_weights(old_manifest)
+    if draft.kind == 'model':
+        model = manifest.get('model') or {}
+        repository = manifest.get('model_repository') or model.get('repository')
+        revision = manifest.get('model_revision') or model.get('revision')
+        if (repository, revision, weights) != (draft.repository, draft.revision, draft.files):
+            raise ValueError('draft differs from the declared weight pins')
+    else:
+        updates.lifecycle_component(graph, draft, node, backend, manifest)
+
+    license_ledger = catalog._license_ledger(graph.root)
+    if draft.kind == 'model' and phase != 'rollback':
+        review = license_ledger.get(draft.repository, {})
+        detected = 'detected_mit' if draft.license == 'mit' else 'detected_apache2'
+        if (review.get('revision') != draft.revision or review.get('sha256') != draft.license_sha256
+                or review.get(detected) is not True):
+            raise ValueError('model license review does not match the pinned license text')
+    for check in (catalog._check_license(candidate, license_ledger),
+                  catalog._check_node(candidate, node),
+                  catalog._check_context(candidate, incumbent['declared']['context_window'] or 1)):
+        if check['status'] != 'ok' and phase != 'rollback':
+            raise ValueError(check['reason'])
+    if not catalog.recent_lifecycle_reading(baseline['collected_at'], now):
+        raise ValueError('headroom measurements are missing or stale')
+    destination_node = incumbent['node'] if phase == 'rollback' else node
+    if baseline['node'] != destination_node or destination_node not in graph.nodes:
+        raise ValueError('headroom measurements name a different worker')
+    destination_worker = ((old_manifest.get('workers') or {}).get(destination_node, {})
+                          if phase == 'rollback' else worker)
+    floor = destination_worker.get('min_available_gib', graph.nodes[destination_node].get('min_available_gib'))
+    scratch = destination_worker.get('scratch_gib', catalog.DEFAULT_SCRATCH_GIB)
+    if (type(floor) not in (float, int) or not math.isfinite(floor) or floor <= 0
+            or type(scratch) not in (float, int) or not math.isfinite(scratch) or scratch < 0):
+        raise ValueError('missing declared claim or scratch floor')
+    memory = math.ceil(floor * GIB)
+    disk = math.ceil((catalog.FLOOR_GIB + scratch) * GIB)
+    size = max(draft.bytes, sum(file.bytes for file in weights)) if phase == 'evaluate' else 0
+    if any(type(baseline[key]) is not int or baseline[key] < minimum for key, minimum in
+           (('free_disk_bytes', disk + size), ('free_memory_bytes', memory))):
+        raise ValueError('measured memory or disk headroom is below the required floor')
+
+    profile_id = routes[target].get('profile') or graph.nodes[node].get('default_profile')
+    profile = graph.profiles.get(profile_id, {})
+    if (draft.kind != 'model' or profile.get('repo') != draft.repository
+            or profile.get('revision') != draft.revision
+            or sorted(profile.get('files', []), key=lambda file: file['path']) != [asdict(file) for file in weights]):
+        profile_id = None
+    prepare_mode = 'isolated' if strata_shaped(manifest) and not container_shaped(manifest) else 'container'
+    if phase != 'rollback':
+        prepare_gate(graph, node, backend, download=prepare_mode == 'isolated')
+
+    candidate_pin = digest({'target': routes[target], 'backend': manifest, 'files': [asdict(file) for file in weights]})
+    rollback_pin = digest({'target': routes[previous], 'backend': old_manifest,
+                           'files': [asdict(file) for file in old_weights]})
+    paired = None
+    trial_pin = None
+    if phase != 'evaluate':
+        if rollback_artifacts is None:
+            raise ValueError('promotion and rollback require the staged rollback weights')
+        discovery.verify_files(rollback_artifacts, old_weights)
+        receipt = catalog.evidence.rollback_artifact(graph.root, rollback_artifact)
+        if receipt is None or receipt['path'] != rollback_artifact:
+            raise ValueError('rollback trial artifact is missing')
+        if phase == 'promote':
+            if artifacts is None:
+                raise ValueError('promotion requires the staged candidate artifacts')
+            discovery.verify_artifacts(artifacts, draft)
+            if draft.kind == 'component':
+                discovery.verify_files(artifacts, weights)
+            paired = catalog.lifecycle_evidence(graph, candidate, incumbent, suite, cohort, now)
+            if any(paired['rollback'][key] != receipt[key] for key in ('path', 'sha256')):
+                raise ValueError('rollback trial artifact differs from the Suite baseline')
+        with (graph.root / rollback_artifact).open('rb') as stream:
+            raw = stream.read(discovery.MAX_METADATA + 1)
+        trial_pin = hashlib.sha256(raw).hexdigest()
+        if len(raw) > discovery.MAX_METADATA or trial_pin != receipt['sha256']:
+            raise ValueError('rollback trial artifact changed')
+        trial = json.loads(raw)
+        if (not isinstance(trial, dict) or trial.get('target') != previous or trial.get('pin') != rollback_pin
+                or trial.get('status') != 'verified' or not catalog.recent_lifecycle_reading(trial.get('tested_at'), now)):
+            raise ValueError('rollback trial failed, is stale, or names a different pin')
+    elif artifacts is not None:
+        discovery.verify_artifacts(artifacts, draft)
+
+    alias = discovery.identifier(graph.route.get('alias', 'local-coder'))
+    return LifecyclePlan(phase, destination_node, target, previous, backend, profile_id, suite, cohort,
+                         f'{alias}-{target}', f'{alias}-{previous}', rollback_artifact,
+                         draft.digest, draft.revision, candidate_pin, rollback_pin,
+                         digest({'baseline': baseline, 'cohort': paired, 'rollback_trial': trial_pin}),
+                         memory, disk, prepare_mode)

@@ -375,5 +375,29 @@ class ImageFilterTests(unittest.TestCase):
                     self.assertIsNone(re.search(pattern, tag))
 
 
+class ReverseReferenceTests(unittest.TestCase):
+    def test_shared_image_rollback_root_and_unknown_storage(self):
+        from types import SimpleNamespace
+
+        graph = SimpleNamespace(route={'targets': {}}, profiles={}, vars={},
+                                nodes={'worker-a': {}, 'worker-b': {'runtime_image': 'fixture/runtime:v1'}},
+                                backends={}, retention={'worker-b': {'rollback': [
+                                    {'backend': 'old', 'path': '/data/old', 'name': 'old'}]}})
+        index = storage.retention.reference_index(graph)
+        image = {'host': 'worker-a', 'image': 'fixture/runtime:v1'}
+        image_refs = storage.retention.reverse_references(image, index)
+        self.assertEqual(image_refs, ['inventory worker-b runtime_image'])
+        self.assertEqual(storage.retention.reference_status(image, image_refs), 'referenced')
+        root = {'host': 'worker-b', 'path': '/data/old/shards'}
+        refs = storage.retention.reverse_references(root, index)
+        self.assertEqual(refs, ['retention worker-b rollback old'])
+        self.assertEqual(storage.retention.reference_status(root, refs, present=True), 'referenced')
+        root['path'] = '/data/unreferenced'
+        self.assertEqual(storage.retention.reverse_references(root, index), [])
+        self.assertEqual(storage.retention.reference_status(root, [], present=True), 'orphan')
+        self.assertEqual(storage.retention.reference_status(root, []), 'unknown')
+        self.assertEqual(storage.retention.reference_status(image, [], present=True), 'unknown')
+
+
 if __name__ == '__main__':
     unittest.main()

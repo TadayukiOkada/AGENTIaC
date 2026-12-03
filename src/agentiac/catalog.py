@@ -606,3 +606,26 @@ def _conclude(candidates):
         # honest answer is that the records cannot settle it, not that the current route has been defended
         return 'insufficient-evidence'
     return 'incumbent' if len(compared) == len(survivors) else 'insufficient-evidence'
+
+
+def lifecycle_evidence(graph, candidate, incumbent, task, cohort, now):
+    """Read the exact Suite attempts selected by the recorded serving cohort."""
+    index = evidence.promotion_index(graph.root)
+    rows = index.get(cohort, ())
+    if not rows or any(not recent_lifecycle_reading(
+            (row['result'].get('load_receipt') or {}).get('readiness_at'), now) for row in rows):
+        raise ValueError('serving cohort is missing or stale')
+    comparison = compare(candidate, incumbent, graph.root, cohort_id=cohort, index=index)
+    paired = comparison['paired']
+    if (not comparison['passes'] or not paired['pairs']
+            or any(pair['task'] != task for pair in paired['pairs'])):
+        raise ValueError(f"serving cohort refused: {comparison['verdict']} ({comparison['note']})")
+    return paired
+
+
+def recent_lifecycle_reading(value, now):
+    try:
+        observed = _moment(value)
+        return observed is not None and 0 <= (now - observed).total_seconds() <= 24 * 60 * 60
+    except (TypeError, ValueError):
+        return False

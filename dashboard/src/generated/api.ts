@@ -384,7 +384,7 @@ export type PlanPreviewDTO = {
   "schema_version"?: number
   "digest": string
   "revision": string
-  "kind": "fixture" | "route" | "calibrate" | "adopt-profile"
+  "kind": "fixture" | "route" | "calibrate" | "adopt-profile" | "lifecycle-update"
   "state": string
   "previous"?: string | null
   "target"?: string | null

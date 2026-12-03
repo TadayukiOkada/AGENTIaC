@@ -421,7 +421,7 @@ class PlanPreviewDTO(BaseModel):
     schema_version: int = 1
     digest: str
     revision: str
-    kind: Literal['fixture', 'route', 'calibrate', 'adopt-profile']
+    kind: Literal['fixture', 'route', 'calibrate', 'adopt-profile', 'lifecycle-update']
     state: str
     previous: str | None = None
     target: str | None = None

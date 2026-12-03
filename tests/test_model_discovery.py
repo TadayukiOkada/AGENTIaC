@@ -60,3 +60,24 @@ class DiscoveryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     discover(self.policy, 'fixture', fetch=self.fetch)
                 self.item[key] = original
+
+    def test_changed_response_url_cannot_supply_approved_metadata(self):
+        def redirect(url, timeout):
+            stream = io.BytesIO(self.body)
+            stream.geturl = lambda: 'https://foreign.example.invalid/model.json'
+            return stream
+
+        with self.assertRaisesRegex(ValueError, 'redirect'):
+            discover(self.policy, 'fixture', fetch=redirect)
+
+    def test_same_revision_different_metadata_preserves_first_draft(self):
+        initial = discover(self.policy, 'fixture', fetch=self.fetch)
+        path = save_draft(self.root, initial)
+        original = path.read_bytes()
+        self.metadata['files'][0]['bytes'] += 1
+        self.body = json.dumps(self.metadata).encode()
+        self.item['metadata_sha256'] = hashlib.sha256(self.body).hexdigest()
+        changed = discover(self.policy, 'fixture', fetch=self.fetch)
+        with self.assertRaisesRegex(ValueError, 'different metadata'):
+            save_draft(self.root, changed)
+        self.assertEqual(path.read_bytes(), original)

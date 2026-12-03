@@ -494,3 +494,18 @@ def screen_plan(shown):
         lines.append(f"{'note':<11}{shown['note']}")
     lines.append('Nothing was changed, and nothing here applies these steps (ADR 0009).')
     return '\n'.join(lines)
+
+
+def lifecycle_component(graph, draft, node, backend, manifest):
+    """Bind a source draft to the component policy and the reviewed backend lock."""
+    try:
+        component = find(graph.components, draft.id)
+    except Refused as error:
+        raise ValueError(str(error)) from None
+    if component['policy'] == 'frozen':
+        raise ValueError(refusal(component))
+    if (node not in component.get('hosts', ()) or component['pin'].get('lock') != f'backends/{backend}.json'
+            or component['source'].get('repository') != draft.repository
+            or component['pin'].get('revision') != draft.revision
+            or (manifest.get('source_revision') or (manifest.get('engine') or {}).get('revision')) != draft.revision):
+        raise ValueError('component draft differs from the reviewed backend lock')

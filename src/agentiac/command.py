@@ -242,7 +242,8 @@ def ops(args):
         return script('evalimage.py', *([args.what] if args.what else []),
                       *(['--tag', args.tag] if args.tag else []))
     if action == 'storage':
-        return script('storage.py', *args.hosts, *['--json'] * args.json, *['--candidates'] * args.candidates)
+        return script('storage.py', *args.hosts, *['--json'] * args.json, *['--candidates'] * args.candidates,
+                      *['--references'] * args.references)
     if action == 'retire':
         stage = 'quarantine' if args.quarantine else 'purge' if args.purge else 'check'
         named = (['--backend', args.backend] if args.backend else
@@ -367,7 +368,7 @@ def run(argv):
 
 def run_operation_plan(args):
     from agentiac.operations.plan_store import PlanStore, SCHEMA
-    from agentiac.operations.plan import AdoptionPlan, CalibrationPlan
+    from agentiac.operations.plan import AdoptionPlan, CalibrationPlan, private_dir
     from sqlite3 import Error as DatabaseError
 
     if args.action == 'apply' and os.environ.get('AGENTIAC_OPERATION_PLAN') != '1':
@@ -376,6 +377,20 @@ def run_operation_plan(args):
     try:
         if args.action == 'plan' and args.plan_action == 'snapshot':
             result = {'schema_version': SCHEMA, 'snapshot': str(store.snapshot())}
+        elif args.action == 'plan' and args.plan_action == 'lifecycle':
+            from agentiac import discovery, upgrade
+            if args.phase != 'discover' and args.baseline is None:
+                raise ValueError('--baseline is required for a lifecycle proposal')
+            graph = declared.load(ROOT)
+            draft = discovery.discover(discovery.read_json(args.policy), args.candidate)
+            private_dir(store.directory.parent)
+            private_dir(store.directory)
+            path = discovery.save_draft(store.directory / 'lifecycle-drafts', draft)
+            result = {'draft': str(path), 'draft_digest': draft.digest}
+            if args.phase != 'discover':
+                plan = upgrade.lifecycle_proposal(graph, draft, discovery.read_json(args.baseline), args.phase,
+                                                  artifacts=args.artifacts, rollback_artifacts=args.rollback_artifacts)
+                result.update(store.prepare_lifecycle(plan))
         elif args.action == 'plan' and args.plan_action == 'route':
             route = operation_route()
             result = store.prepare_route(route.prepare_managed(args.target))
@@ -1328,6 +1343,15 @@ def build_parser(former=True):
     q.add_argument('evidence_digest')
     q.add_argument('profile_digest')
     q.add_argument('owner_review', type=Path)
+    q = operation.add_parser('lifecycle', help='record an immutable draft or a review-only lifecycle proposal')
+    q.add_argument('phase', choices=('discover', 'evaluate', 'promote', 'rollback'))
+    q.add_argument('candidate')
+    q.add_argument('--policy', type=Path, required=True)
+    q.add_argument('--baseline', type=Path, metavar='JSON',
+                   help='target, previous, suite (task ID), cohort, node, collected_at, rollback_artifact, '
+                        'free_disk_bytes and free_memory_bytes')
+    q.add_argument('--artifacts', type=Path, help='staged artifact directory')
+    q.add_argument('--rollback-artifacts', type=Path, help='staged rollback weight directory')
     operation.add_parser('snapshot', help='create a consistent local SQLite backup of the plan ledger')
     q = o.add_parser('approve', help='approve an exact fixture plan digest')
     q.add_argument('digest')
@@ -1399,7 +1423,9 @@ def build_parser(former=True):
     q.add_argument('hosts', nargs='*', choices=hosts,
                    help='nodes to measure (default: every node with a declared root)')
     q.add_argument('--json', action='store_true', help='one JSON document instead of the lines')
-    q.add_argument('--candidates', action='store_true',
+    modes = q.add_mutually_exclusive_group()
+    modes.add_argument('--references', action='store_true', help='read declared reverse references locally as JSON')
+    modes.add_argument('--candidates', action='store_true',
                    help='list what infra/retention.yml marks `retirement: candidate`, with its size, its last read '
                         'and what still names it (PA §11). Reads only')
     q = o.add_parser('retire', help='the two stages of a retirement: isolate what the ledger marks goable, then '

@@ -13,7 +13,7 @@ import time
 import uuid
 
 from agentiac.operations.plan import (AdoptionPlan, CalibrationPlan, EffectNotStarted, FixtureExecutor, FixtureStep,
-                                      Plan, RoutePlan, SCHEMA, canonical, private_dir)
+                                      LifecyclePlan, Plan, RoutePlan, SCHEMA, canonical, private_dir)
 
 STATE_PATH = Path('artifacts/operation-plans')
 DATABASE = 'plans.sqlite'
@@ -74,7 +74,8 @@ class PlanStore:
         if row is None:
             raise ValueError('operation plan digest was not found')
         document = json.loads(row['document'])
-        schemas = {'route': RoutePlan, 'calibrate': CalibrationPlan, 'adopt-profile': AdoptionPlan}
+        schemas = {'route': RoutePlan, 'calibrate': CalibrationPlan, 'adopt-profile': AdoptionPlan,
+                   'lifecycle-update': LifecyclePlan}
         plan = schemas.get(document.get('scope'), Plan).parse(document)
         if plan.digest != digest:
             raise ValueError('operation plan digest does not match its document')
@@ -193,6 +194,11 @@ class PlanStore:
         if not found or not found[0]:
             raise ValueError('registered evidence does not support the requested parallel profile')
 
+    def prepare_lifecycle(self, plan):
+        if not isinstance(plan, LifecyclePlan):
+            raise ValueError('expected a lifecycle update proposal')
+        return self._prepare(plan)
+
     def _prepare(self, plan):
         with self._locked(create=True) as db:
             digest = plan.digest
@@ -275,7 +281,9 @@ class PlanStore:
 
         request_key(request_id)
         with self._locked() as db, db:
-            row, _ = self._load(db, digest)
+            row, plan = self._load(db, digest)
+            if isinstance(plan, LifecyclePlan):
+                raise ValueError('lifecycle update plans are proposals only')
             db.execute("CREATE TABLE IF NOT EXISTS apply_requests (request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, "
                        "actor TEXT NOT NULL, revision TEXT NOT NULL, created_at REAL NOT NULL)")
             prior = db.execute('SELECT digest,actor,revision FROM apply_requests WHERE request_id=?',
@@ -309,6 +317,8 @@ class PlanStore:
     def apply(self, digest, *, route_executor=None):
         with self._locked() as db:
             row, plan = self._load(db, digest)
+            if isinstance(plan, LifecyclePlan):
+                raise ValueError('lifecycle update plans are proposals only')
             if row['receipt'] is not None:
                 return json.loads(row['receipt'])
             if row['state'] not in ('approved', 'applying', 'retryable'):
