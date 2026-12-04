@@ -307,6 +307,7 @@ class DockerTests(unittest.TestCase):
                 limits = agent_sandbox.Limits()
                 command = agent_sandbox.container_command(legacy, 'claude-code', name, layout, image, 20, limits,
                                                          'ANTHROPIC_API_KEY')
+                self.assertIn('PYTHONDONTWRITEBYTECODE=1', command)
                 invocation = adapters.Invocation(command, {'ANTHROPIC_API_KEY': session.token}, 20, PATHS,
                                                  agent_sandbox.BASE_URL, name)
                 result = agent_sandbox._bounded_run(invocation, layout, session, limits.output_bytes)
