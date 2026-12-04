@@ -126,11 +126,15 @@ class WorkspaceManager:
         return hash_id(data.decode().strip(), len(self.base))
 
     def prepare(self):
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.root.parent.is_symlink():
+            raise ValueError('candidate worktrees require a private directory')
+        self.root.parent.chmod(0o700)
+        self.root.mkdir(exist_ok=True, mode=0o700)
         info = self.root.lstat()
         if self.root.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('candidate worktrees require a private directory')
-        with (self.root / 'prepare.lock').open('a') as lock:
+        with os.fdopen(os.open(self.root / 'prepare.lock', os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self._prepare_git()
 

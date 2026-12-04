@@ -330,3 +330,48 @@ class WorkspacePlanOrderTests(unittest.TestCase):
         self.assertLess(ids.index('navigator-alpha'), ids.index('driver-alpha'))
         driver = next(task for task in plan.tasks if task.id == 'driver-alpha')
         self.assertIn('navigator-alpha', driver.depends_on)
+
+    def test_workspace_manager_prepare_enforces_private_modes(self):
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / 'repo'
+            repo.mkdir()
+            subprocess.run(['git', '-C', str(repo), 'init', '-q', '-b', 'main'], check=True)
+            (repo / 'f.txt').write_text('hello\n')
+            subprocess.run(['git', '-C', str(repo), 'add', 'f.txt'], check=True)
+            subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
+                            'commit', '-q', '-m', 'init'], check=True)
+            base = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+            old_umask = os.umask(0o002)
+            run_id = str(uuid4())
+            try:
+                manager = WorkspaceManager(root / 'workspaces' / run_id, repo, run_id, base)
+                manager.prepare()
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(stat.S_IMODE((root / 'workspaces').stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((root / 'workspaces' / run_id / 'prepare.lock').stat().st_mode), 0o600)
+
+    def test_workspace_prompt_scopes_navigator_and_forbids_extra_keys(self):
+        from types import SimpleNamespace
+        from agentiac.execution.service import WorkspaceStages
+        from agentiac.execution.workspaces import Change
+
+        stages = WorkspaceStages(
+            SimpleNamespace(),
+            SimpleNamespace(run_id='r1'),
+            {'profile': {'scope': ('src',)}, 'goal': 'goal'},
+            None,
+            manager=None,
+            changes=[Change('text', ('src/text.py', 'tests/test_text.py'), ())],
+            descriptions={'text': 'add reverse_words'},
+        )
+        nav = stages._workspace_prompt(SimpleNamespace(id='navigator-text', role='navigator'),
+                                       SimpleNamespace(graph_rev=1), 'a' * 40)
+        self.assertIn("['src/text.py', 'tests/test_text.py']", nav)
+        self.assertIn('no other keys', nav)
+        rev = stages._workspace_prompt(SimpleNamespace(id='workspace-review', role='reviewer'),
+                                       SimpleNamespace(graph_rev=1), 'a' * 40)
+        self.assertIn('no other keys', rev)

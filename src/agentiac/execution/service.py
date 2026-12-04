@@ -861,15 +861,18 @@ class WorkspaceStages(LocalStages):
     def _workspace_prompt(self, task, attempt, commit):
         if task.role == 'reviewer':
             return (f'Review the read-only candidate {commit} for this goal: {self.goal}. '
-                    'Return only JSON with keys candidate (the exact commit) and accepted (a boolean).')
+                    'Return ONLY a single JSON object with keys "candidate" (the exact commit) and '
+                    '"accepted" (a boolean), with no other keys.')
         identity = task.id.split('-', 1)[1]
         change = self.changes[identity]
         goal = f'{self.goal}. Partition {identity}: {self.descriptions[identity]}'
         if attempt.graph_rev > 1:
             goal += '. A prior candidate was rejected; produce a revised result.'
         if task.role == 'navigator':
-            return (f'Investigate the read-only snapshot for {goal}. Return JSON with kind '
-                    '(question, answer, proposal, objection, or review) and text (at most 1024 characters).')
+            return (f'Investigate the read-only snapshot for {goal}. Only inspect these mounted files: '
+                    f'{list(change.scope)}. After reading them once, stop immediately and return ONLY a single '
+                    'JSON object with keys "kind" (question, answer, proposal, objection, or review) and '
+                    '"text" (at most 1024 characters), with no other keys.')
         incoming = self.service.store.pair_messages(self.run.run_id, attempt.graph_rev, task.id)
         proposals = [json.loads(self._candidate(message['artifact_ref'])) for message in incoming]
         return (f'Implement {goal}. Modify only these prefixes: {change.scope}. '
