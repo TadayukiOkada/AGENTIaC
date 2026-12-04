@@ -566,6 +566,25 @@ def _snapshot_manifest(folder, data):
     fsync(folder.parent)
 
 
+def _native_quiescent(execution_root, snapshot_root, manifest_files, issues):
+    if _EXEC_DB not in manifest_files or _LAUNCH_DB not in manifest_files:
+        return False
+    if any(issue == 'source-inventory-changed'
+           or issue.startswith(('unquiesced:execution/', 'unquiesced-sidecars:execution/', 'source-database-changed:execution/'))
+           for issue in issues):
+        return False
+    with _readonly(snapshot_root / _LAUNCH_DB, immutable=True) as conn:
+        if conn.execute('SELECT 1 FROM launches WHERE container_id IS NULL LIMIT 1').fetchone():
+            return False
+        bound = {row[0] for row in conn.execute('SELECT launch_id FROM launches WHERE container_id IS NOT NULL')}
+    native_dir = execution_root / 'native'
+    if native_dir.is_dir():
+        for child in native_dir.iterdir():
+            if child.is_symlink() or not child.is_dir() or child.name not in bound:
+                return False
+    return True
+
+
 def execution_snapshot(root, destination, *, plan_root=None, operations=None):
     """Export an operator-selected local snapshot using a stable cut across ledgers and artifacts."""
     from agentiac.management.snapshots import fsync
@@ -643,6 +662,9 @@ def execution_snapshot(root, destination, *, plan_root=None, operations=None):
                     or _stamp(_private(files[name])) != stamp
                     or tuple(side.exists() or side.is_symlink() for side in sidecars) != present):
                 issues.append('source-database-changed:' + name)
+    if ('quiescence-unverified:execution/native' in issues
+            and _native_quiescent(roots['execution'], destination, manifest_files, issues)):
+        issues.remove('quiescence-unverified:execution/native')
 
     result = {'version': 1, 'scope': EXECUTION_SCOPE, 'status': 'incomplete' if issues else 'complete',
               'coverage': sorted(manifest_files), 'incomplete': sorted(set(issues)), 'files': manifest_files}
