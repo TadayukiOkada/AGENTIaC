@@ -449,6 +449,10 @@ def ondemand_config(name, host, idle_minutes, backend=None, context=None, engine
         # shown by the front's status, and what the gateway's identity comparison expects (IP-02, T4.1)
         config['backend'], config['context'] = backend, context
         config['manifest_file'] = f'{root}/backends/{backend}.json'
+        if 'managed_epoch' in host:
+            config['start'] += ['--receipt-file', f'{root}/load-receipt.json',
+                                '--deploy-epoch', host['managed_epoch']]
+            config['receipt_file'] = f'{root}/load-receipt.json'
     return root, config
 
 
@@ -551,6 +555,8 @@ def prepare_backend(name, host, config, backend=None):
                  'start_timeout_s': service['start_timeout_s'], 'secret_files': service['secret_files']}
         if service['worker'] == 'container-service-worker.py':
             facts.update(project_root=host['project_root'], context=config.get('context'))
+            if 'managed_epoch' in host:
+                facts['deploy_epoch'] = host['managed_epoch']
             if not failed:
                 failed = put(host, CODE / 'src/agentiac/load_receipt.py', f'{root}/load_receipt.py')
         facts = json.dumps(facts, indent=2) + '\n'
@@ -564,7 +570,9 @@ def prepare_backend(name, host, config, backend=None):
         root, key = strata_root(host, backend), api_key(name, host)
         on_host(host, ['mkdir', '-p', f'{root}/backends', f'{root}/watch'])
         pushed = on_host(host, [f'umask 077 && cat > {root}/api-key-claim.env'], input=f'LITELLM_MASTER_KEY={key}\n')
-        failed = pushed.returncode or put(host, CODE / 'scripts/strata-start-worker.py', f'{root}/start-worker.py')
+        failed = (pushed.returncode
+                  or put(host, CODE / 'scripts/strata-start-worker.py', f'{root}/start-worker.py')
+                  or put(host, CODE / 'src/agentiac/load_receipt.py', f'{root}/load_receipt.py'))
         if backend is not None and not failed:
             failed = put(host, ROOT / f'backends/{backend}.json', f'{root}/backends/{backend}.json')
         if failed:
@@ -619,8 +627,26 @@ def enable_ondemand(name, host, idle_minutes, backend=None, context=None, engine
     """Start (or reconfigure) the on-demand front; an always-on backend of ours is stopped first."""
     root, config = ondemand_config(name, host, idle_minutes, backend, context, engine_options)
     if 'managed_epoch' in host:
+        key_path = ROOT / 'secrets/nodes' / f'managed-{name}.key'
+        managed_key = key_path.read_text().strip() if key_path.is_file() else ''
+        if not managed_key:
+            env_name = host.get('managed_key_env') or f'MANAGED_{name.upper()}_API_KEY'
+            env_file = ROOT / 'secrets/gateway.env'
+            if env_file.is_file():
+                for line in env_file.read_text().splitlines():
+                    if line.startswith(env_name + '='):
+                        managed_key = line.split('=', 1)[1].strip().strip('\'"')
+                        break
+        if not managed_key:
+            raise SystemExit(f'missing managed key for {name}; run ops bootstrap-secrets')
+        remote_key = host['managed_key_file']
+        remote_dir = remote_key.rsplit('/', 1)[0] if '/' in remote_key else '.'
+        key_pushed = on_host(host, [f'umask 077 && mkdir -p {shlex.quote(remote_dir)} && cat > {shlex.quote(remote_key)}'],
+                             input=managed_key + '\n')
+        if key_pushed.returncode:
+            raise SystemExit(f'could not install managed key on {name}')
         config.update(managed_epoch=host['managed_epoch'], max_inflight=host.get('max_inflight', 1),
-                      managed_key_file=host['managed_key_file'])
+                      managed_key_file=remote_key)
     if on_host(host, ['systemctl', 'is-active', '--quiet', PROXY]).returncode:
         on_host(host, ['sudo', '-n', 'systemctl', 'stop', config['unit']])  # it holds the API port
     prepare_backend(name, host, config, backend)

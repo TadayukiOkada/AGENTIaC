@@ -55,9 +55,10 @@ class _Queued:
 
 
 class Capacity:
-    def __init__(self, policy, *, clock=time.monotonic):
+    def __init__(self, policy, *, clock=time.monotonic, max_history=4096):
         self.policy = policy
         self.clock = clock
+        self._max_history = max_history
         self._lock = RLock()
         self._queues = {}
         self._deficits = {}
@@ -65,7 +66,7 @@ class Capacity:
         self._bytes = 0
         self._history = {}
         self._active = set()
-        self._expired = set()
+        self._expired = {}
         self._usage = Counter()
         self._cold = {}
         self._cold_sequence = 0
@@ -86,12 +87,23 @@ class Capacity:
             del self._queues[request.principal]
             self._deficits.pop(request.principal, None)
 
+    def _prune_history(self):
+        if len(self._history) > self._max_history:
+            for key in list(self._history):
+                if len(self._history) <= self._max_history:
+                    break
+                if self._history[key][1].state not in ('active', 'uncertain'):
+                    del self._history[key]
+        while len(self._expired) > self._max_history:
+            self._expired.pop(next(iter(self._expired)))
+
     def _expire(self):
         now = self.clock()
         for item in tuple(self._queued.values()):
             if item.request.deadline <= now:
                 self._remove(item)
-                self._expired.add(item.request.request_id)
+                self._expired[item.request.request_id] = None
+        self._prune_history()
 
     def submit(self, request):
         """Validate estimates and enqueue without consuming serving capacity."""
@@ -190,6 +202,51 @@ class Capacity:
                         break
             return Decision('waiting', 'fifo-fence', 1.0)
 
+    def try_reserve(self, request, generations):
+        """Atomically validate and reserve capacity without leaving a queued entry on refusal."""
+        with self._lock:
+            self._expire()
+            for name in ('request_id', 'alias', 'principal', 'run', 'session'):
+                identifier(getattr(request, name))
+            if request.request_id in self._queued or request.request_id in self._history or request.request_id in self._expired:
+                return Decision('rejected', 'duplicate-id')
+            if (type(request.deadline) not in (int, float) or not math.isfinite(request.deadline)
+                    or request.deadline <= self.clock()):
+                return Decision('rejected', 'deadline')
+            profile_name = self.policy.aliases.get(request.alias)
+            if profile_name is None:
+                return Decision('rejected', 'unknown-alias')
+            profile = self.policy.profiles[profile_name]
+            endpoint = self.policy.endpoints[profile.endpoint]
+            if request.kv is None or request.prefill is None:
+                return Decision('rejected', 'missing-estimate')
+            if (type(request.kv) is not int or type(request.prefill) is not int
+                    or not 0 < request.prefill <= request.kv <= profile.context
+                    or request.prefill > endpoint.prefill):
+                return Decision('rejected', 'request-exceeds-profile')
+            if type(request.body_bytes) is not int or not 0 < request.body_bytes <= self.policy.queue_bytes:
+                return Decision('rejected', 'request-exceeds-queue')
+            generations = dict(generations)
+            for ep, gen in generations.items():
+                if ep not in self.policy.endpoints:
+                    raise ValueError('unknown endpoint generation')
+                identifier(gen)
+            gen = generations.get(profile.endpoint)
+            if not gen or profile.endpoint in self._cold:
+                return Decision('waiting', 'generation-or-capacity', 1.0)
+            live = {self._history[key][1].endpoint: self._history[key][1].generation for key in self._active}
+            if live.get(profile.endpoint, gen) != gen:
+                return Decision('waiting', 'generation-or-capacity', 1.0)
+            item = _Queued(request, profile.endpoint, endpoint.pool)
+            charges = item.charges()
+            if not all(self._usage[key] + units <= self._limit(key) for key, units in charges.items()):
+                return Decision('waiting', 'generation-or-capacity', 1.0)
+            reservation = Reservation(request.request_id, item.endpoint, gen)
+            self._usage.update(charges)
+            self._history[request.request_id] = item, reservation
+            self._active.add(request.request_id)
+            return reservation
+
     def _owned(self, request_id, generation):
         item, reservation = self._history[request_id]
         if reservation.generation != generation:
@@ -220,6 +277,7 @@ class Capacity:
         self._active.remove(reservation.request_id)
         result = replace(reservation, state=state, prefilling=False)
         self._history[reservation.request_id] = item, result
+        self._prune_history()
         return result
 
     def finalize(self, request_id, generation):

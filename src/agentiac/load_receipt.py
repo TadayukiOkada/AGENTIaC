@@ -25,6 +25,9 @@ OBSERVATION_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, Over
                       AttributeError, RuntimeError, subprocess.SubprocessError)
 PROVENANCE = {'launch': 'worker', 'process': 'docker-procfs', 'weights': 'verified-marker',
               'readiness': 'worker-probe', 'hardware': 'worker-host'}
+STRATA_PROVENANCE = {'launch': 'worker', 'process': 'systemd-procfs', 'weights': 'prepared-state',
+                     'readiness': 'worker-probe', 'hardware': 'worker-host'}
+PROVENANCES = (PROVENANCE, STRATA_PROVENANCE)
 
 
 def digest(value):
@@ -110,11 +113,22 @@ def _hardware():
     cpu_names = sorted({line.partition(':')[2].strip() for line in cpu
                         if line.partition(':')[0].strip() in ('model name', 'Hardware')})
     ram = next(line.split()[1] for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:'))
-    gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=uuid,name,driver_version,memory.total',
-                                   '--format=csv,noheader,nounits'], timeout=10, text=True)
-    rows = sorted(line.strip() for line in gpu.splitlines() if line.strip())
+    rows = []
+    try:
+        gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=uuid,name,driver_version,memory.total',
+                                       '--format=csv,noheader,nounits'], timeout=10, text=True)
+        rows = sorted(line.strip() for line in gpu.splitlines() if line.strip())
+    except (OSError, subprocess.SubprocessError):
+        rows = []
     if not rows or any(len(line.split(',')) != 4 for line in rows):
-        raise ValueError('hardware observation unavailable')
+        tegra = Path('/etc/nv_tegra_release')
+        model_path = Path('/proc/device-tree/model')
+        if tegra.is_file() or model_path.is_file():
+            model = model_path.read_bytes().replace(b'\x00', b'').decode(errors='replace').strip() if model_path.is_file() else ''
+            release = tegra.read_text(errors='replace').splitlines()[0].strip() if tegra.is_file() else ''
+            rows = [f'tegra,{model},{release}']
+        else:
+            raise ValueError('hardware observation unavailable')
     return digest({'cpu': [platform.machine(), cpu_names], 'memory_kib': int(ram), 'gpu': rows})
 
 
@@ -241,6 +255,90 @@ class Launch:
         return {'receipt': receipt, 'artifacts': self.artifacts}
 
 
+class StrataLaunch:
+    """Snapshot immutable Strata launch facts before starting a systemd-run serving process."""
+
+    def __init__(self, *, manifest_bytes, backend, prepared, prepared_path, root, runtime_config,
+                 serve_argv, server_argv, engine_argv, endpoint, port, context, epoch):
+        if not isinstance(epoch, str) or not epoch or not isinstance(endpoint, str) or not endpoint:
+            raise ValueError('launch epoch and endpoint are required')
+        if type(port) is not int or not 0 < port <= 65535:
+            raise ValueError('invalid backend port')
+        if not isinstance(prepared, dict) or prepared.get('stage') != 'prepared':
+            raise ValueError('prepared state is not complete')
+        root = Path(root).resolve(strict=True)
+        prepared_path = Path(prepared_path).resolve(strict=True)
+        runtime_config = Path(runtime_config).resolve(strict=True)
+        if not prepared_path.is_relative_to(root) or not runtime_config.is_relative_to(root):
+            raise ValueError('prepared or runtime config is outside root')
+        self.artifacts = {
+            str(prepared_path): _stamp(prepared_path),
+            str(runtime_config): _stamp(runtime_config),
+        }
+        pins = _pins(backend['files'])
+        prepared_weights = prepared.get('weights') or {}
+        models_dir = root / 'data/models'
+        for row in backend['files']:
+            name = Path(row['path']).name
+            size = row.get('bytes', row.get('size'))
+            matches = list(models_dir.rglob(name))
+            if len(matches) != 1:
+                raise ValueError('missing or ambiguous pinned model shard')
+            weight_path = matches[0]
+            if weight_path.resolve(strict=True) != weight_path:
+                raise ValueError('artifact path is not a direct file')
+            stamp = _stamp(weight_path)
+            if stamp[2] != size or prepared_weights.get(name) != row['sha256']:
+                raise ValueError('prepared weight pin mismatch')
+            self.artifacts[str(weight_path)] = stamp
+        engine = Path(prepared['engine']).resolve(strict=True)
+        if not engine.is_relative_to(root):
+            raise ValueError('prepared engine is outside root')
+        engine_stamp = _stamp(engine)
+        if file_digest(engine) != prepared['engine_sha256']:
+            raise ValueError('prepared engine digest mismatch')
+        self.artifacts[str(engine)] = engine_stamp
+        actual_context = command_context(engine_argv, context)
+        self.server_argv = list(server_argv)
+        self.engine_argv = list(engine_argv)
+        self.facts = {
+            'schema_version': 1,
+            'endpoint_id': endpoint,
+            'backend_port': port,
+            'claim_or_deploy_epoch': epoch,
+            'engine_build_digest': digest({'source_revision': backend['source_revision'],
+                                           'executable': prepared['engine_sha256']}),
+            'manifest_sha256': hashlib.sha256(manifest_bytes).hexdigest(),
+            'model_artifact_digest': digest(pins),
+            'launch_argv_digest': digest(serve_argv),
+            'context_per_request': actual_context,
+            'provenance': STRATA_PROVENANCE,
+        }
+
+    def observe(self, pid, *, proc=Path('/proc'), hardware=_hardware):
+        """Join established readiness with the running systemd-run process facts."""
+        boot, start, argv, executable = _process(pid, proc)
+        if argv != self.server_argv:
+            raise ValueError('engine process argv differs from launch command')
+        if any(_stamp(Path(path)) != stamp for path, stamp in self.artifacts.items()):
+            raise ValueError('verified artifacts changed during launch')
+        receipt = {
+            **self.facts,
+            'boot_id': boot,
+            'pid': pid,
+            'process_start_ticks': start,
+            'process_argv_digest': digest(argv),
+            'process_executable_digest': executable,
+            'actual_options_digest': digest({'engine_args': self.engine_argv}),
+            'hardware_fingerprint': hardware(),
+            'readiness_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        if _process(pid, proc) != (boot, start, argv, executable):
+            raise ValueError('engine generation changed during observation')
+        receipt['generation'] = generation(receipt)
+        return {'receipt': receipt, 'artifacts': self.artifacts}
+
+
 def generation(receipt):
     return digest({key: receipt[key] for key in sorted(FIELDS - {'generation', 'readiness_at', 'provenance'})})
 
@@ -255,7 +353,7 @@ def valid(receipt):
                 and receipt['backend_port'] <= 65535
                 and all(isinstance(receipt[name], str) and receipt[name]
                         for name in ('boot_id', 'endpoint_id', 'claim_or_deploy_epoch'))
-                and receipt['provenance'] == PROVENANCE
+                and receipt['provenance'] in PROVENANCES
                 and datetime.datetime.fromisoformat(receipt['readiness_at']).utcoffset() is not None
                 and receipt['generation'] == generation(receipt))
     except (KeyError, TypeError, ValueError):

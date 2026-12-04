@@ -175,3 +175,53 @@ class LaunchFixture(unittest.TestCase):
                                                              ENDPOINT, self.argv, launch), 0)
         observe.assert_called_once_with(self.inspect, (self.inspect['Id'],))
         self.assertEqual(self.live(), result['receipt'])
+
+    def test_strata_launch_publishes_and_validates_systemd_procfs_receipt(self):
+        strata_root = self.root / 'strata'
+        (strata_root / 'data/models/repo').mkdir(parents=True)
+        weight = strata_root / 'data/models/repo/model.gguf'
+        weight.write_bytes(b'strata-weight')
+        weight_sha = hashlib.sha256(b'strata-weight').hexdigest()
+        engine = strata_root / 'engine.bin'
+        engine.write_bytes(b'strata-engine')
+        engine_sha = hashlib.sha256(b'strata-engine').hexdigest()
+        prepared = {
+            'stage': 'prepared',
+            'weights': {'model.gguf': weight_sha},
+            'engine': str(engine),
+            'engine_sha256': engine_sha,
+        }
+        prepared_path = strata_root / 'prepare-b-state.json'
+        prepared_path.write_text(json.dumps(prepared))
+        runtime_config = strata_root / 'runtime-b-config.json'
+        runtime_config.write_text('{}')
+        backend = {
+            'id': 'b',
+            'source_revision': 'rev1',
+            'files': [{'path': 'sub/model.gguf', 'size': 13, 'sha256': weight_sha}],
+        }
+        server_argv = [str(strata_root / '.venv/bin/python'), 'serve/server.py', '--port', str(READY_PORT)]
+        engine_argv = ['--max-context', '262144']
+        self.process(server_argv)
+        launch = load_receipt.StrataLaunch(
+            manifest_bytes=b'{"id":"b"}',
+            backend=backend,
+            prepared=prepared,
+            prepared_path=prepared_path,
+            root=strata_root,
+            runtime_config=runtime_config,
+            serve_argv=['sudo', '-n', 'systemd-run', *server_argv],
+            server_argv=server_argv,
+            engine_argv=engine_argv,
+            endpoint=ENDPOINT,
+            port=READY_PORT,
+            context=262144,
+            epoch='static-deploy-epoch',
+        )
+        record = launch.observe(PROCESS, proc=self.proc, hardware=lambda: 'b' * 64)
+        self.assertEqual(record['receipt']['provenance'], load_receipt.STRATA_PROVENANCE)
+        self.assertEqual(record['receipt']['claim_or_deploy_epoch'], 'static-deploy-epoch')
+        load_receipt.publish(self.receipt_path, record)
+        self.assertEqual(self.live(), record['receipt'])
+        self.process([*server_argv, '--tamper'])
+        self.assertIsNone(self.live())
