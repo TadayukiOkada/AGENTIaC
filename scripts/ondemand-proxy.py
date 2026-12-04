@@ -101,15 +101,21 @@ class StreamTerminal:
             if len(line) > LIMIT:
                 self.valid = False
                 return
-            if line.startswith(b'event:') and line[6:].strip() in (
-                    b'error', b'response.failed', b'response.incomplete'):
+            if line.startswith(b'event:') and line[6:].strip() in (b'error', b'response.failed'):
                 self.valid = False
                 return
             if line.startswith(b'data:'):
-                if self.data is not None or self.done:
+                if self.done:
                     self.valid = False
                     return
-                self.data = line[5:].removeprefix(b' ')
+                chunk = line[5:].removeprefix(b' ')
+                if self.data is None:
+                    self.data = chunk
+                else:
+                    if len(self.data) + 1 + len(chunk) > LIMIT:
+                        self.valid = False
+                        return
+                    self.data = self.data + b'\n' + chunk
             elif not line and self.data is not None:
                 try:
                     self.event(self.data)
@@ -132,12 +138,12 @@ class StreamTerminal:
             return
         event = json.loads(data)
         kind = event.get('type')
-        if event.get('error') or kind in ('error', 'response.failed', 'response.incomplete'):
+        if event.get('error') or kind in ('error', 'response.failed'):
             self.valid = False
         elif self.path == b'/v1/messages':
             self.final = kind == 'message_stop'
         elif self.path == b'/v1/responses':
-            self.final = kind == 'response.completed'
+            self.final = kind in ('response.completed', 'response.incomplete')
         else:
             choices = event.get('choices') or ()
             self.finished |= any(choice.get('finish_reason') is not None for choice in choices)
@@ -357,6 +363,14 @@ class OnDemand:
                 if time.monotonic() > deadline:
                     raise LoadError('backend not ready before start timeout')
                 await asyncio.sleep(self.config.get('poll_s', 2))
+            if self.managed and self.config.get('receipt_file'):
+                while load_receipt.read_live(self.config['receipt_file'], self.config['unit'],
+                                             self.config['backend_port']) is None:
+                    if await self.unit_state() in ('failed', 'inactive'):
+                        raise LoadError(f"{self.config['unit']} stopped while loading")
+                    if time.monotonic() > deadline:
+                        raise LoadError('backend load receipt not ready before start timeout')
+                    await asyncio.sleep(min(0.25, self.config.get('poll_s', 2)))
         except LoadError as error:
             self.state, self.last_error, self.failed_at = 'unloaded', str(error), time.monotonic()
             log('load_failed', error=str(error), seconds=round(time.monotonic() - started, 1))
@@ -407,10 +421,19 @@ class OnDemand:
             if self.state != 'ready':
                 continue
             if await self.unit_state() not in ('active', 'reloading'):
-                self.state = 'unloaded'
-                if self.managed:
-                    self.managed.closed = True
-                log('backend_gone')
+                async with self.lock:
+                    if self.state != 'ready':
+                        continue
+                    state = await self.unit_state()
+                    self.state = 'unloaded'
+                    if self.managed:
+                        busy = any(r['state'] in ('active', 'uncertain') for r in self.managed.records.values())
+                        if state == 'inactive' and not busy:
+                            self.managed.rotate()
+                            self.managed.closed = False
+                        else:
+                            self.managed.closed = True
+                    log('backend_gone', unit_state=state)
             elif self.idle():
                 await self.unload('idle')
 
@@ -583,6 +606,7 @@ class OnDemand:
         status, *headers = raw[:-4].split(b'\r\n')
         if not re.fullmatch(rb'HTTP/1\.[01] [2-5][0-9]{2}(?: [^\r\n]*)?', status):
             raise ValueError('unsupported upstream response')
+        code = int(status.split(b' ', 2)[1])
         fields = field_map(headers)
         length = fields.get(b'content-length')
         encoding = fields.get(b'transfer-encoding')
@@ -592,8 +616,19 @@ class OnDemand:
             raise ValueError('invalid upstream content-length')
         mime = fields.get(b'content-type', b'').split(b';', 1)[0].strip().lower()
         terminal = StreamTerminal(path) if mime == b'text/event-stream' else None
-        writer.write(close_after_response(raw))
-        await writer.drain()
+        client_closed = False
+
+        async def send_client(chunk):
+            nonlocal client_closed
+            if client_closed:
+                return
+            try:
+                writer.write(chunk)
+                await writer.drain()
+            except ConnectionError:
+                client_closed = True
+
+        await send_client(close_after_response(raw))
 
         async def forward_bytes(count):
             while count:
@@ -602,8 +637,7 @@ class OnDemand:
                     raise ValueError('truncated upstream response')
                 if terminal:
                     terminal.feed(data)
-                writer.write(data)
-                await writer.drain()
+                await send_client(data)
                 self.touch()
                 count -= len(data)
 
@@ -613,29 +647,26 @@ class OnDemand:
                 if not re.fullmatch(rb'[a-fA-F0-9]{1,16}\r\n', line):
                     raise ValueError('invalid upstream chunk length')
                 size = int(line, 16)
-                writer.write(line)
+                await send_client(line)
                 if size == 0:
                     if await reader.readexactly(2) != b'\r\n':
                         raise ValueError('unsupported upstream trailers')
-                    writer.write(b'\r\n')
-                    await writer.drain()
+                    await send_client(b'\r\n')
                     break
                 await forward_bytes(size)
                 if await reader.readexactly(2) != b'\r\n':
                     raise ValueError('invalid upstream chunk terminator')
-                writer.write(b'\r\n')
-                await writer.drain()
+                await send_client(b'\r\n')
         elif length is not None:
             await forward_bytes(int(length))
         else:
             while data := await reader.read(65536):
                 if terminal:
                     terminal.feed(data)
-                writer.write(data)
-                await writer.drain()
+                await send_client(data)
                 self.touch()
             return terminal is not None and terminal.complete()
-        return terminal.complete() if terminal else mime == b'application/json'
+        return terminal.complete() if terminal else (mime == b'application/json' or code >= 400)
 
     async def forward(self, reader, writer, head, active):
         upstream = None

@@ -54,9 +54,14 @@ class MetadataLogger(CustomLogger):
             if alias in dispatch.capacity.policy.aliases:
                 from fastapi import HTTPException
                 if not isinstance(extra, dict) or any(key in data for key in (
-                        'api_base', 'api_key', 'custom_llm_provider', 'base_url', 'extra_body',
+                        'api_base', 'api_key', 'custom_llm_provider', 'base_url',
                         'fallbacks', 'model_list', 'router_settings')):
                     raise HTTPException(status_code=400, detail='Managed transport overrides are forbidden')
+                if 'extra_body' in data:
+                    eb = data['extra_body']
+                    if (not isinstance(eb, dict) or not set(eb) <= {'chat_template_kwargs'}
+                            or ('chat_template_kwargs' in eb and not isinstance(eb['chat_template_kwargs'], dict))):
+                        raise HTTPException(status_code=400, detail='Managed transport overrides are forbidden')
                 principal = user if user in task_policy.CODE_USERS or user == task_policy.TASK_USER else 'gateway-user'
                 ticket = dispatch.issue(alias, principal)
                 if ticket is None:
@@ -76,6 +81,18 @@ class MetadataLogger(CustomLogger):
                   output_tokens=getattr(usage, 'completion_tokens', None))
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        if os.environ.get('AGENTIAC_MANAGED_GATEWAY') == '1':
+            import serving_ingress
+            dispatch = serving_ingress.DISPATCH
+            if dispatch is not None:
+                for container in (
+                    kwargs.get('extra_headers'),
+                    (kwargs.get('litellm_params') or {}).get('extra_headers'),
+                    (kwargs.get('optional_params') or {}).get('extra_headers'),
+                    ((kwargs.get('additional_args') or {}).get('complete_input_dict') or {}).get('extra_headers'),
+                ):
+                    if isinstance(container, dict) and serving_ingress.BRIDGE_HEADER in container:
+                        dispatch.release(container[serving_ingress.BRIDGE_HEADER])
         # a failure has to say which host failed, or two hosts serving one model look identical
         self._log('error', kwargs, start_time, end_time)
 

@@ -103,8 +103,11 @@ def capture_launch(root, raw, profile, node, image, argv, container):
         return load_receipt.Launch(manifest_bytes=raw, model=profile,
                                    weights=root / 'models' / profile['id'] / profile['revision'],
                                    argv=argv, image=image, image_tag=None, endpoint=container, port=node['port'],
-                                   context=backend['context'], epoch=os.environ['INVOCATION_ID'], engine=engine)
-    except load_receipt.OBSERVATION_ERRORS:
+                                   context=backend['context'],
+                                   epoch=node.get('managed_epoch') or os.environ.get('AGENTIAC_DEPLOY_EPOCH') or os.environ['INVOCATION_ID'],
+                                   engine=engine)
+    except load_receipt.OBSERVATION_ERRORS as error:
+        print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
         return None
 
 
@@ -142,8 +145,8 @@ def serve_observed(root, node, container, argv, proof):
                         record = proof.observe(inspect_container(container), initial)
                         load_receipt.publish(root / load_receipt.NAME, record)
                         break
-                except load_receipt.OBSERVATION_ERRORS:
-                    pass
+                except load_receipt.OBSERVATION_ERRORS as error:
+                    print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
                 time.sleep(1)
             code = running.wait()
             return code if code >= 0 else 128 - code

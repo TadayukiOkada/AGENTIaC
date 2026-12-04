@@ -34,5 +34,13 @@ for node in [n for n,h in hosts.items() if h.get('backend')=='strata']:  # Strat
     dest=workers/('strata-'+node+'.key')
     if not dest.exists() or '--rotate' in sys.argv:dest.write_text(secrets.token_urlsafe(48)+'\n')
     dest.chmod(0o600);values['STRATA_'+node.upper()+'_API_KEY']=dest.read_text().strip()
+for node, h in hosts.items():
+    if 'managed_epoch' in h or 'managed_key_file' in h:
+        dest = workers / ('managed-' + node + '.key')
+        if not dest.exists() or '--rotate' in sys.argv:
+            dest.write_text(secrets.token_urlsafe(48) + '\n')
+        dest.chmod(0o600)
+        env_name = h.get('managed_key_env') or ('MANAGED_' + node.upper() + '_API_KEY')
+        values[env_name] = dest.read_text().strip()
 tmp=env.with_suffix('.tmp');tmp.write_text(''.join(k+'='+v+'\n' for k,v in values.items()));tmp.chmod(0o600);tmp.replace(env)
 print('Gateway and worker credentials ready (values suppressed).')

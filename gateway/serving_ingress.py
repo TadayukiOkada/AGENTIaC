@@ -112,6 +112,9 @@ class Dispatch:
             return ticket[1]
         return None
 
+    def release(self, key):
+        self.ticket.pop(key, None)
+
     def key(self, endpoint):
         import os
         return os.environ[self.workers[endpoint]['key_env']]
@@ -284,17 +287,12 @@ class Dispatch:
             request_id = secrets.token_hex(24)
             # Charge the full declared context without relying on a tokenizer estimate.
             # A profile whose worst case cannot fit is refused conservatively.
-            verdict = self.capacity.submit(Request(request_id, alias, principal, principal, principal,
-                                                   len(body), time.monotonic() + 0.001,
-                                                   profile.context, profile.context))
-            if verdict.state != 'queued':
-                return refuse(429, verdict.reason)
-            reservation = self.capacity.reserve({endpoint: epoch})
+            reservation = self.capacity.try_reserve(
+                Request(request_id, alias, principal, principal, principal,
+                        len(body), time.monotonic() + 60, profile.context, profile.context),
+                {endpoint: epoch},
+            )
             if not isinstance(reservation, Reservation):
-                reservation = None
-                return refuse(429, 'managed reservation is unavailable')
-            if reservation.request_id != request_id:
-                self.capacity.finalize(reservation.request_id, reservation.generation)
                 reservation = None
                 return refuse(429, 'managed reservation is unavailable')
             target = self.workers[endpoint]['base'] + path

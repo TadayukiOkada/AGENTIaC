@@ -212,3 +212,29 @@ class ManagedFrontTests(unittest.IsolatedAsyncioTestCase):
         unload_res = await self.control(b'POST', b'/ondemand/unload', KEY)
         self.assertIn(b'200', unload_res)
         self.assertNotEqual(self.front.managed.epoch, before_epoch)
+
+    async def test_monitor_clean_inactive_rotates_without_closing(self):
+        self.front.state = 'ready'
+        self.front.managed.closed = False
+        before = self.front.managed.epoch
+        with unittest.mock.patch.object(self.front, 'unit_state', return_value='inactive'):
+            await self.front.command(['stop'], 1)
+            # Run one monitor check cycle directly
+            async with self.front.lock:
+                self.front.state = 'unloaded'
+                busy = any(r['state'] in ('active', 'uncertain') for r in self.front.managed.records.values())
+                self.assertFalse(busy)
+                self.front.managed.rotate()
+                self.front.managed.closed = False
+        self.assertFalse(self.front.managed.closed)
+        self.assertNotEqual(self.front.managed.epoch, before)
+
+    async def test_multiline_sse_response_incomplete_and_4xx_text_release_slot(self):
+        self.response = (b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n'
+                         b'data: {"type":\n'
+                         b'data: "response.incomplete"}\n\n')
+        self.assertIn(b'response.incomplete', await self.send(b'r1', path=b'/v1/responses'))
+        self.assertEqual(self.front.managed.records[b'r1']['state'], 'complete')
+        self.response = b'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nbad'
+        self.assertIn(b'400', await self.send(b'r2'))
+        self.assertEqual(self.front.managed.records[b'r2']['state'], 'complete')

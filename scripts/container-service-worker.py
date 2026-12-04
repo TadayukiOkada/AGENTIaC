@@ -213,8 +213,9 @@ def capture_launch(argv):
                                    argv=argv, image=PIN, image_tag=MANIFEST['image'].get('tag'),
                                    endpoint=SERVICE['unit'], port=PORT,
                                    context=SERVICE.get('context') or MANIFEST['context'],
-                                   epoch=os.environ['INVOCATION_ID'])
-    except load_receipt.OBSERVATION_ERRORS:
+                                   epoch=SERVICE.get('deploy_epoch') or os.environ.get('AGENTIAC_DEPLOY_EPOCH') or os.environ['INVOCATION_ID'])
+    except load_receipt.OBSERVATION_ERRORS as error:
+        print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
         return None
 
 
@@ -265,7 +266,8 @@ try:
             initial = proof.process_identity(inspect_container())
             if launched.stdout.strip() != initial[0]:
                 raise ValueError('launch output did not identify the running container')
-        except load_receipt.OBSERVATION_ERRORS:
+        except load_receipt.OBSERVATION_ERRORS as error:
+            print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
             proof = None
     S['phase'] = 'loading'
     save()
@@ -283,8 +285,8 @@ try:
             record = proof.observe(inspect_container(), initial)
             load_receipt.publish(R / load_receipt.NAME, record)
             S['load_receipt_status'] = 'observed'
-        except load_receipt.OBSERVATION_ERRORS:
-            pass
+        except load_receipt.OBSERVATION_ERRORS as error:
+            print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
     S['phase'] = 'ready'
     save()
     while True:

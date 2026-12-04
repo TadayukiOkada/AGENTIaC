@@ -485,6 +485,10 @@ def main():
     parser.add_argument('--engine-option', action='append', metavar='NAME=VALUE',
                         help="one engine option this claim adds, NAME as the engine spells it without the dashes; "
                              "only names the manifest's engine_flags lists are accepted")
+    parser.add_argument('--receipt-file', type=Path, default=None,
+                        help='optional path to write readiness-bound load-receipt.json')
+    parser.add_argument('--deploy-epoch', default=None,
+                        help='static deploy/managed epoch to record in load-receipt.json')
     args = parser.parse_args()
     root = args.root.resolve()
     os.umask(0o077)
@@ -568,6 +572,35 @@ def main():
            runtime_public_sha256=hashlib.sha256((root / f'runtime-{prefix}-public.json').read_bytes()).hexdigest())
     properties = resource_properties(backend, args.node, claim) + (gpu_page_pool_properties() if unified else [])
     command = serve_command(root, runtime, args.port, properties, args.unit)
+    receipt_target = args.receipt_file or (root / 'load-receipt.json' if claim and (root / 'load_receipt.py').is_file() else None)
+    strata_proof = None
+    if receipt_target is not None:
+        try:
+            try:
+                import load_receipt
+            except ModuleNotFoundError:
+                from agentiac import load_receipt
+            epoch = (args.deploy_epoch or os.environ.get('AGENTIAC_DEPLOY_EPOCH')
+                     or os.environ.get('INVOCATION_ID') or 'unmanaged')
+            server_argv = command[command.index(str(root / '.venv/bin/python')):]
+            strata_proof = load_receipt.StrataLaunch(
+                manifest_bytes=require_backend(args.backend).read_bytes(),
+                backend=backend,
+                prepared=prepared,
+                prepared_path=root / f"prepare-{backend['id']}-state.json",
+                root=root,
+                runtime_config=runtime,
+                serve_argv=command,
+                server_argv=server_argv,
+                engine_argv=engine_args,
+                endpoint=args.unit,
+                port=args.port,
+                context=context,
+                epoch=epoch,
+            )
+        except Exception as error:
+            print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            strata_proof = None
     subprocess.run(['sudo', '-n', 'systemctl', 'reset-failed', args.unit], capture_output=True)
     subprocess.run(command, check=True)
     deadline = time.monotonic() + 1200
@@ -597,6 +630,14 @@ def main():
                         raise SystemExit(1)
                     time.sleep(5)
                     continue
+                if strata_proof is not None and receipt_target is not None:
+                    try:
+                        main_pid = int(subprocess.check_output(
+                            ['systemctl', 'show', args.unit, '-p', 'MainPID', '--value'], text=True).strip())
+                        receipt_record = strata_proof.observe(main_pid)
+                        load_receipt.publish(receipt_target, receipt_record)
+                    except Exception as error:
+                        print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
                 record('ready', health=health, owned_cuda_process=True)
                 print(json.dumps({'node': args.node, 'stage': 'ready', 'health': health}), flush=True)
                 return
