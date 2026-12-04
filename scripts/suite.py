@@ -368,6 +368,9 @@ def run(args):
             # Read per attempt: a bare `local-coder` run lasts hours and the route can move under it.
             identity = provenance(alias, agent_version, root=ROOT, agent=chosen.id)
             before = attempt_receipt(alias, identity) if cohort else None
+            if cohort and before is None:
+                print(json.dumps({'alias': alias, 'case': case, 'warning': 'cold_without_load_receipt',
+                                  'hint': 'warm the worker before running a promotion cohort'}), flush=True)
             try:
                 result = run_case(case, spec, task, key, folder)
             except Exception as error:  # infrastructure failure: recorded, not scored as a model result

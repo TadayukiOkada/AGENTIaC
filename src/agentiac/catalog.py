@@ -613,7 +613,7 @@ def lifecycle_evidence(graph, candidate, incumbent, task, cohort, now):
     index = evidence.promotion_index(graph.root)
     rows = index.get(cohort, ())
     if not rows or any(not recent_lifecycle_reading(
-            (row['result'].get('load_receipt') or {}).get('readiness_at'), now) for row in rows):
+            row.get('finished') or (row['result'].get('load_receipt') or {}).get('readiness_at'), now) for row in rows):
         raise ValueError('serving cohort is missing or stale')
     comparison = compare(candidate, incumbent, graph.root, cohort_id=cohort, index=index)
     paired = comparison['paired']

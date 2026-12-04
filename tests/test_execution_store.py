@@ -190,3 +190,14 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(ExecutionStore(self.location).integration_intent(other.run_id), intent)
         with self.assertRaisesRegex(Conflict, 'integration_committed'):
             self.store.cancel(other.run_id, other.revision + 1, actor='alice', request_id=key())
+
+    def test_v1_migration_creates_pre_migration_backup(self):
+        v1_path = self.location.with_name('v1.sqlite')
+        v1_store = ExecutionStore(v1_path)
+        with v1_store._connection(write=True) as db:
+            db.execute('DROP TABLE IF EXISTS route_decisions')
+            db.execute('DROP TABLE IF EXISTS cloud_charges')
+            db.execute('PRAGMA user_version=1')
+        with v1_store._connection(write=True) as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertTrue(v1_path.with_name('v1.sqlite.v1.bak').is_file())

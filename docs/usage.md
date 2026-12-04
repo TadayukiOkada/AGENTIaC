@@ -78,15 +78,15 @@ files, tracked changes in the original repository, and diverged histories, perfo
 fast-forward without committing or deleting the worktree.
 
 `pi` runs on the control host with read/edit/write/bash tools and no permission prompts.
-Daily `pi` state and sessions live in `artifacts/agents/pi-daily` (isolated from any
-personal `pi` configuration).
+Per-launch `pi` settings and sessions live in `artifacts/agents/runs/<id>` (isolated from any
+personal `pi` configuration); append-only logs remain in `artifacts/agents/pi-daily`.
 
 ### Long sessions and compaction
 
 Long sessions compact by asking the model to summarize prior conversation:
 
 - `agentiac code` computes `compaction.reserveTokens` in
-  `artifacts/agents/pi-daily/settings.json` from every model in the session so smaller-window
+  `artifacts/agents/runs/<id>/settings.json` from every model in the session so smaller-window
   models never inherit an oversized reserve.
 - `agents/pi/extensions/compaction-guard.ts` runs compaction with thinking off for models
   that have a chat-template thinking switch, preserving the answer budget for the summary
@@ -97,9 +97,9 @@ Long sessions compact by asking the model to summarize prior conversation:
 
 ### Resume a saved pi session
 
-`agentiac code --resume` resumes the most recently modified session under
-`artifacts/agents/pi-daily/sessions` in its saved worktree and branch (refusing if that
-worktree is missing). To resume an older session explicitly, use `--in-place` with `pi`'s
+`agentiac code --resume` resumes the most recently modified session for the same Git common dir
+in its saved worktree and branch (refusing if that worktree is missing); `--resume-id ID`
+selects a session by exact ID. To resume an older session explicitly, use `--in-place` with `pi`'s
 `--session` flag after `--`:
 
 ```sh
@@ -127,8 +127,8 @@ agentiac code -m router --allow-cloud  # no prompt (also supports print mode)
 
 `router/auto` (`agents/pi/extensions/router.ts`) routes messages to `local-coder` unless
 rules in `agents/pi/router.json` classify a turn as hard, in which case it routes to
-`cloud-gpt-sol`—only in repositories listed under `cloud_repos` and after per-session
-confirmation (unless `--allow-cloud` is set). Once a session switches to cloud, it stays
+`cloud-gpt-sol`—only in repositories with an active `cloud_grants` entry in `agents/execution.yml`
+and after per-session confirmation (requiring `--allow-cloud` in print mode). Once a session switches to cloud, it stays
 there; tool follow-ups and retries never switch models. Inside `pi`, use
 `/route low|high|auto|status`. Metadata-only routing decisions log to
 `artifacts/agents/pi-daily/router-log.jsonl`.

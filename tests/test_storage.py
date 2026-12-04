@@ -397,6 +397,8 @@ class ReverseReferenceTests(unittest.TestCase):
         self.assertEqual(storage.retention.reference_status(root, [], present=True), 'orphan')
         self.assertEqual(storage.retention.reference_status(root, []), 'unknown')
         self.assertEqual(storage.retention.reference_status(image, [], present=True), 'unknown')
+        other_host = {'host': 'worker-a', 'path': '/data/old/shards'}
+        self.assertEqual(storage.retention.reverse_references(other_host, index), [])
 
 
 if __name__ == '__main__':

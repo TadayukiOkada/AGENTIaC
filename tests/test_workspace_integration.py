@@ -264,7 +264,7 @@ print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant',
                                          '{{.Id}}', declared.resource('eval:baseline')], text=True).strip()
         (site / 'agents').mkdir()
         (site / 'secrets').mkdir()
-        (site / 'secrets/gateway.env').write_text('LITELLM_MASTER_KEY=fixture\n')
+        (site / 'secrets/gateway.env').write_text('LITELLM_CODE_KEY=fixture\n')
         actor = pwd.getpwuid(os.getuid()).pw_name
         (site / 'agents/execution.yml').write_text(yaml.safe_dump({'enabled': True, 'repos': [
             {'id': 'repo', 'checkout_root': str(self.repo), 'tool_profile': 'workspace_write',
@@ -315,3 +315,18 @@ print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant',
                 receipt = service.backend.inspect(path.name)
                 if receipt.container_id:
                     service.backend._docker('container', 'rm', '-f', receipt.container_id)
+
+
+class WorkspacePlanOrderTests(unittest.TestCase):
+    def test_workspace_plan_orders_navigator_before_driver(self):
+        from agentiac.execution.service import _workspace_plan
+
+        profile = {
+            'scope': ('src',),
+            'workspaces': {'max_live': 1, 'drivers': [{'id': 'alpha', 'scope': ['src/a'], 'depends_on': [], 'goal': 'alpha'}]},
+        }
+        plan, _, _ = _workspace_plan(profile, 60)
+        ids = [task.id for task in plan.tasks]
+        self.assertLess(ids.index('navigator-alpha'), ids.index('driver-alpha'))
+        driver = next(task for task in plan.tasks if task.id == 'driver-alpha')
+        self.assertIn('navigator-alpha', driver.depends_on)

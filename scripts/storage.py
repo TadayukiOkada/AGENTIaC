@@ -339,8 +339,6 @@ def candidates():
                  if image['tag'] == entry.get('image')), 0)
             present = row is not None or bool(size)
             status = retention.reference_status(entry, entry['references'], present=present)
-            if status == 'unknown':
-                continue
             out.append(dict(entry, reachable=rows is not None, present=present,
                             filesystem=(row or {}).get('filesystem'), free_gib=gib((row or {}).get('avail_bytes', 0)),
                             size_gib=gib(size), last_used=(row or {}).get('last_used'),

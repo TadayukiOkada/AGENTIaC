@@ -84,7 +84,7 @@ class DockerWorkflowCLITests(unittest.TestCase):
             install.mkdir()
             (site / 'agents').mkdir()
             (site / 'secrets').mkdir()
-            (site / 'secrets/gateway.env').write_text('LITELLM_MASTER_KEY=fixture\n')
+            (site / 'secrets/gateway.env').write_text('LITELLM_CODE_KEY=fixture\n')
             actor = pwd.getpwuid(os.getuid()).pw_name
             policy = {'enabled': True, 'repos': [{'id': 'repo', 'checkout_root': str(repo),
                       'tool_profile': 'workspace_write', 'allowed_principals': [actor]}]}

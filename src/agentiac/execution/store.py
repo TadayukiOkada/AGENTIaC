@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import time
 from uuid import uuid4
 
@@ -138,12 +139,28 @@ class ExecutionStore:
             self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             os.close(fd)
+            parent_info = self.path.parent.lstat()
+            file_info = self.path.lstat()
+            if (not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != os.getuid()
+                    or not stat.S_ISREG(file_info.st_mode) or file_info.st_uid != os.getuid()):
+                raise SchemaError('execution DB must be private and owned by the operator')
+            if file_info.st_mode & 0o077:
+                os.chmod(self.path, 0o600)
         uri = self.path.as_uri() + ('?mode=rw' if write else '?mode=ro')
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA foreign_keys=ON')
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if write and version in (0, 1):
+                if version == 1:
+                    backup_path = self.path.with_name(self.path.name + '.v1.bak')
+                    if not backup_path.exists() and not backup_path.is_symlink():
+                        try:
+                            os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+                            with closing(sqlite3.connect(backup_path)) as copy:
+                                db.backup(copy)
+                        except FileExistsError:
+                            pass
                 db.execute('BEGIN IMMEDIATE')
                 try:
                     version = db.execute('PRAGMA user_version').fetchone()[0]
