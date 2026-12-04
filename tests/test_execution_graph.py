@@ -380,6 +380,33 @@ class ServiceStageErrorAndFollowUpTests(unittest.TestCase):
                 res2 = stages.research(task, attempt, time.time() + 30)
             self.assertIsNone(res2.passed)
 
+    def test_research_uses_bounded_relay_and_strict_evidence_prompt(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = self._make_stages(tmp)
+            task = SimpleNamespace(id='t1', role='researcher')
+            attempt = SimpleNamespace(start_key='k3', graph_rev=1)
+            captured = []
+
+            def fake_start(spec, key):
+                captured.append(spec)
+                return None
+
+            with (patch.object(stages, '_research_scope', return_value=('src/a.py',)),
+                  patch.object(stages, '_native_settings', return_value={'alias': 'a', 'model': 'm', 'image': 'i', 'pin': 'p'}),
+                  patch.object(stages, '_base', return_value=b''),
+                  patch('agentiac.execution.service._archive', return_value={'src/a.py': ('h', 1)}),
+                  patch('agentiac.execution.service.secrets.read_key', return_value='tok'),
+                  patch.object(stages.service.runtime, 'start', side_effect=fake_start)):
+                stages.research(task, attempt, time.time() + 30)
+            self.assertEqual(len(captured), 1)
+            payload = captured[0].payload
+            self.assertEqual(payload.profile.max_requests, 24)
+            self.assertIn('no other top-level keys', payload.request.task['issue'])
+
     def test_run_stage_pre_launch_vs_post_launch_errors(self):
         import time
         from types import SimpleNamespace
@@ -402,3 +429,30 @@ class ServiceStageErrorAndFollowUpTests(unittest.TestCase):
                   patch.object(stages.service.runtime, 'start', side_effect=OSError('post-launch'))):
                 res2 = stages.run_stage('planner', attempt, None, time.time() + 30)
             self.assertIsNone(res2.passed)
+
+    def test_research_uses_bounded_relay_and_strict_evidence_prompt(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = self._make_stages(tmp)
+            task = SimpleNamespace(id='t1', role='researcher')
+            attempt = SimpleNamespace(start_key='k3', graph_rev=1)
+            captured = []
+
+            def fake_start(spec, key):
+                captured.append(spec)
+                return None
+
+            with (patch.object(stages, '_research_scope', return_value=('src/a.py',)),
+                  patch.object(stages, '_native_settings', return_value={'alias': 'a', 'model': 'm', 'image': 'i', 'pin': 'p'}),
+                  patch.object(stages, '_base', return_value=b''),
+                  patch('agentiac.execution.service._archive', return_value={'src/a.py': ('h', 1)}),
+                  patch('agentiac.execution.service.secrets.read_key', return_value='tok'),
+                  patch.object(stages.service.runtime, 'start', side_effect=fake_start)):
+                stages.research(task, attempt, time.time() + 30)
+            self.assertEqual(len(captured), 1)
+            payload = captured[0].payload
+            self.assertEqual(payload.profile.max_requests, 24)
+            self.assertIn('no other top-level keys', payload.request.task['issue'])

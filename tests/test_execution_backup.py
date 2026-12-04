@@ -231,3 +231,36 @@ class ExecutionBackupTests(unittest.TestCase):
         manifest = backup.execution_snapshot(self.site, self.archive)
         self.assertEqual(manifest['status'], 'incomplete')
         self.assertIn('unquiesced:execution/launches/launches.sqlite', manifest['incomplete'])
+
+    def test_quiescent_native_dir_matching_bound_launches_is_complete(self):
+        launches = self.execution / 'launches'
+        launches.mkdir(mode=0o700)
+        launch_db = launches / 'launches.sqlite'
+        os.close(os.open(launch_db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        with sqlite3.connect(launch_db) as conn:
+            conn.execute('CREATE TABLE launches (start_key TEXT PRIMARY KEY, launch_id TEXT NOT NULL UNIQUE, '
+                         'spec TEXT NOT NULL, resume_from TEXT, body_digest TEXT, container_id TEXT)')
+            conn.execute("INSERT INTO launches VALUES ('k1', 'l1', '[]', NULL, NULL, 'c' || hex(randomblob(31)))")
+        (self.execution / 'native').mkdir(mode=0o700)
+        native_dir = self.execution / 'native' / 'l1'
+        native_dir.mkdir(mode=0o700)
+        (native_dir / 'session.jsonl').write_text('{"type":"session"}\n')
+        manifest = backup.execution_snapshot(self.site, self.archive)
+        self.assertEqual(manifest['status'], 'complete')
+        report = backup.restore_execution(self.archive, self.root / 'with-native')
+        self.assertEqual(report['status'], 'verified')
+
+    def test_unknown_native_dir_stays_incomplete(self):
+        launches = self.execution / 'launches'
+        launches.mkdir(mode=0o700)
+        launch_db = launches / 'launches.sqlite'
+        os.close(os.open(launch_db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        with sqlite3.connect(launch_db) as conn:
+            conn.execute('CREATE TABLE launches (start_key TEXT PRIMARY KEY, launch_id TEXT NOT NULL UNIQUE, '
+                         'spec TEXT NOT NULL, resume_from TEXT, body_digest TEXT, container_id TEXT)')
+            conn.execute("INSERT INTO launches VALUES ('k1', 'l1', '[]', NULL, NULL, 'c' || hex(randomblob(31)))")
+        (self.execution / 'native').mkdir(mode=0o700)
+        (self.execution / 'native' / 'untracked').mkdir(mode=0o700)
+        manifest = backup.execution_snapshot(self.site, self.archive)
+        self.assertEqual(manifest['status'], 'incomplete')
+        self.assertIn('quiescence-unverified:execution/native', manifest['incomplete'])

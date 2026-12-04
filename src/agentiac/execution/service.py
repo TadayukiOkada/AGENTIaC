@@ -542,8 +542,10 @@ class LocalStages:
             request = adapters.RunRequest(key, {'alias': settings['alias'], 'model': settings['model'],
                 'image': settings['image'], 'timeout_s': limit}, {'issue': instruction}, root, '')
             credential = secrets.read_key(self.service.site / 'secrets/gateway.env', name='LITELLM_CODE_KEY')
+            relay_profile = (agent_relay.Profile(4096, max_requests=48) if role == 'executor'
+                             else agent_relay.Profile(1024, max_requests=24))
             spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
-                              self.run.profile_digest, PiPayload(request, agent_relay.Profile(1024), credential, True))
+                              self.run.profile_digest, PiPayload(request, relay_profile, credential, True))
             if started is not None:
                 started[0] = True
             receipt = self._watch(key, self.service.runtime.start(spec, key), deadline)
@@ -619,8 +621,9 @@ class LocalStages:
                     if claims:
                         focus += f' Independently recheck the conflicting evidence for claim {claims[0]}.'
                 instruction = (f'Investigate this goal as task {task.id}: {focus}. '
-                               'Only inspect the mounted snapshot. Return a single JSON object with key '
-                               'evidence. Its array contains claim_id, path, line_from, line_to, '
+                               'Only inspect the mounted snapshot. Return ONLY a single JSON object with the single '
+                               'top-level key "evidence" and no other top-level keys (do not include "task"). '
+                               'Its array contains claim_id, path, line_from, line_to, '
                                'artifact_sha256, and result (supports, refutes, or inconclusive). '
                                'Use the exact file hash below and null for an unspecified line range. '
                                'Do not assert a claim without evidence. Here are the allowed files and hashes: '
@@ -634,7 +637,8 @@ class LocalStages:
                 credential = secrets.read_key(self.service.site / 'secrets/gateway.env', name='LITELLM_CODE_KEY')
                 spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
                                   self.run.profile_digest,
-                                  PiPayload(request, agent_relay.Profile(1024), credential, read_only=True))
+                                  PiPayload(request, agent_relay.Profile(1024, max_requests=24), credential,
+                                            read_only=True))
                 started = True
                 receipt = self._watch(key, self.service.runtime.start(spec, key), deadline)
                 return self._research_result(attempt, receipt)
@@ -844,8 +848,10 @@ class WorkspaceStages(LocalStages):
                 'image': settings['image'], 'timeout_s': limit}, {'issue': instruction}, root, '')
             credential = secrets.read_key(self.service.site / 'secrets/gateway.env', name='LITELLM_CODE_KEY')
             write = task.role == 'executor'
+            relay_profile = (agent_relay.Profile(4096, max_requests=48) if write
+                             else agent_relay.Profile(1024, max_requests=24))
             spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
-                              self.run.profile_digest, PiPayload(request, agent_relay.Profile(1024),
+                              self.run.profile_digest, PiPayload(request, relay_profile,
                                                                 credential, capture=write, read_only=not write))
             if started is not None:
                 started[0] = True
