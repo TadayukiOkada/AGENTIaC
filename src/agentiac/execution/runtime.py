@@ -109,8 +109,10 @@ class NativeRuntime:
         if not self.root.is_dir() or self.root.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('runtime ledger requires a private directory')
         db_path = self.root / 'launches.sqlite'
-        if not db_path.exists() and not db_path.is_symlink():
+        try:
             os.close(os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        except FileExistsError:
+            pass
         db = sqlite3.connect(db_path)
         try:
             with db:
