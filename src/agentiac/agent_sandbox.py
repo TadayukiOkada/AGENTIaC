@@ -80,6 +80,8 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
         seen.add(key)
     if credential_env not in seen:
         raise SandboxError('adapter omitted the managed credential reference')
+    if 'PYTHONDONTWRITEBYTECODE' not in seen:
+        env += ['-e', 'PYTHONDONTWRITEBYTECODE=1']
 
     runtime = []
     destinations = set()
