@@ -54,8 +54,8 @@ RECORD = 'artifacts/backup.json'
 REPRODUCIBLE = ('frontends/', 'uv-cache/', 'corpora/', 'backends/', 'tmp/', 'backup/')
 # A view, not a record: the documented restore rebuilds it with `agentiac evidence import`.
 VIEWS = ('evidence/evidence.sqlite',)
-# Legacy dashboard prototypes stored credentials/cookies here; never export them in set B.
-PRIVATE = ('management/',)
+# Private state and credentials; never export them in set B.
+PRIVATE = ('management/', 'execution/', 'operation-plans/', 'locks/')
 # The live database and its side files are replaced by a snapshot taken with sqlite3's own backup API.
 DATABASE = 'suite/state.sqlite'
 SIDES = ('suite/state.sqlite-wal', 'suite/state.sqlite-shm')
@@ -346,10 +346,12 @@ def line(record, now=None):
 
 EXECUTION_SCOPE = 'execution-operations-v1'
 _EXEC_DB = 'execution/execution.sqlite'
+_LAUNCH_DB = 'execution/launches/launches.sqlite'
 _PLAN_DB = 'operation-plans/plans.sqlite'
 _JOB_DB = 'operations/operations.sqlite'
 _DATABASES = {
     _EXEC_DB: ({1, 2}, {'runs', 'sessions', 'attempts', 'events', 'writer_leases'}),
+    _LAUNCH_DB: ({0}, {'launches'}),
     _PLAN_DB: ({1}, {'plans', 'steps'}),
     _JOB_DB: ({0}, {'jobs', 'attempts', 'probe_workers'}),
 }
@@ -358,7 +360,7 @@ _ARTIFACTS = {
     'operation-plans': {'fixtures', 'lifecycle-drafts'},
 }
 _LOCKS = {'execution': {'coordinator.lock'}, 'operation-plans': {'apply.lock'}}
-_EXCLUSIONS = {'execution': {'workspaces', 'native', 'launches'}, 'operation-plans': {'snapshots'}}
+_EXCLUSIONS = {'execution': {'workspaces', 'native'}, 'operation-plans': {'snapshots'}}
 
 
 def _private(path, *, directory=False, control=False):
@@ -449,6 +451,16 @@ def _inventory(roots):
             entry = folder / name
             if name in _LOCKS.get(namespace, ()) or name in {db_name + s for s in ('-wal', '-shm', '-journal')}:
                 _private(entry, control=name in _LOCKS.get(namespace, ()))
+            elif namespace == 'execution' and name == 'launches':
+                _private(entry, directory=True)
+                for child in sorted(entry.iterdir()):
+                    if child.name == 'launches.sqlite':
+                        _private(child)
+                        files[_LAUNCH_DB] = child
+                    elif child.name in ('launches.sqlite-wal', 'launches.sqlite-shm', 'launches.sqlite-journal'):
+                        _private(child)
+                    else:
+                        missing.append(f'uncovered:execution/launches/{child.name}')
             elif name in _ARTIFACTS.get(namespace, ()):
                 for member in _private_tree(entry):
                     files[f'{namespace}/{member.relative_to(folder).as_posix()}'] = member
@@ -515,6 +527,9 @@ def _sqlite_snapshot_status(connection, name):
                   or connection.execute("SELECT 1 FROM runs WHERE state IN ('active','integrating','cancelling',"
                                         "'needs_attention') LIMIT 1").fetchone())
         handles = connection.execute('SELECT count(*) FROM sessions WHERE handle IS NOT NULL').fetchone()[0]
+    elif name == _LAUNCH_DB:
+        active = connection.execute('SELECT 1 FROM launches WHERE container_id IS NULL LIMIT 1').fetchone()
+        handles = connection.execute('SELECT count(*) FROM launches WHERE container_id IS NOT NULL').fetchone()[0]
     elif name == _PLAN_DB:
         active = connection.execute("SELECT 1 FROM plans WHERE state IN ('applying','retryable') LIMIT 1").fetchone()
         handles = 0

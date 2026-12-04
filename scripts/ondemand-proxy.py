@@ -447,15 +447,15 @@ class OnDemand:
         if self.managed and method == 'POST' and target == MANAGED_WARM.decode():
             return await self.handle_managed(head, reader, writer)
         if path.startswith('/ondemand/'):
-            if self.managed and method == 'GET' and path == '/ondemand/status':
-                auth = self.header(head, b'authorization') or b''
-                if hmac.compare_digest(auth, b'Bearer ' + self.managed.key):
-                    lookup = target.partition('?')[2]
-                    request_id = lookup.removeprefix('request_id=').encode('latin-1')
-                    if lookup and (not lookup.startswith('request_id=') or not MANAGED_ID.fullmatch(request_id)):
-                        return await self.reply(writer, 400, {'error': 'invalid request ID'})
-                    return await self.reply(writer, 200, {**self.status(), 'managed': self.managed.status(request_id)})
-            if not self.authorized(head):
+            auth = self.header(head, b'authorization') or b''
+            managed_auth = bool(self.managed) and hmac.compare_digest(auth, b'Bearer ' + self.managed.key)
+            if managed_auth and method == 'GET' and path == '/ondemand/status':
+                lookup = target.partition('?')[2]
+                request_id = lookup.removeprefix('request_id=').encode('latin-1')
+                if lookup and (not lookup.startswith('request_id=') or not MANAGED_ID.fullmatch(request_id)):
+                    return await self.reply(writer, 400, {'error': 'invalid request ID'})
+                return await self.reply(writer, 200, {**self.status(), 'managed': self.managed.status(request_id)})
+            if not (self.authorized(head) or (managed_auth and (method, path) == ('POST', '/ondemand/unload'))):
                 return await self.reply(writer, 401, {'error': 'unauthorized'})
             if (method, path) == ('GET', '/ondemand/status'):
                 return await self.reply(writer, 200, self.status())
@@ -494,6 +494,9 @@ class OnDemand:
             self.active_requests.pop(request, None)
 
     async def managed_probe(self, head, writer):
+        auth = self.header(head, b'authorization') or b''
+        if not (hmac.compare_digest(auth, b'Bearer ' + self.managed.key) or self.authorized(head)):
+            return await self.reply(writer, 401, {'error': 'unauthorized'})
         path = head.split(b' ', 2)[1]
         if path not in {b'/health', *(item.encode() for item in METADATA)}:
             return await self.reply(writer, 400, {'error': 'unsupported probe'})

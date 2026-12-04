@@ -238,6 +238,35 @@ class DeployLockTests(unittest.TestCase):
             self.assertEqual(command.main(['ops', 'reconcile-mutation', 'fixture-intent', '--confirmed']), 0)
             reconcile.assert_called_once_with(command.ROOT, 'fixture-intent')
 
+    def test_deploy_acquires_mutation_lock_before_managed_drain_and_writes_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            (site / 'artifacts/gateway').mkdir(parents=True)
+            (site / 'secrets').mkdir(parents=True)
+            (site / 'secrets/gateway.env').write_text("AGENTIAC_MANAGED_GATEWAY='1'\n")
+            order = []
+
+            @contextlib.contextmanager
+            def fake_drain(root):
+                order.append('drain')
+                yield {'ep1': 'epoch-1'}
+
+            parser, nodes = command.build_parser(), command.inventory()
+            with patch.object(command, 'ROOT', site), \
+                    patch.object(command, 'build_parser', return_value=parser), \
+                    patch.object(command, 'inventory', return_value=nodes), \
+                    patch.object(command, 'check_core_pin'), \
+                    patch.object(command, 'ops', return_value=[sys.executable, '-c', 'import sys; sys.exit(0)']), \
+                    patch('agentiac.recovery.managed_drain', side_effect=fake_drain), \
+                    patch('agentiac.recovery.worker_epochs', return_value={'ep1': 'epoch-1'}), \
+                    patch('agentiac.recovery.prepare_gateway_handoff',
+                          side_effect=lambda r, o, e: order.append(('handoff', o.record['id'], e))):
+                result = command.main(['ops', 'deploy'])
+            self.assertEqual(result, 0)
+            self.assertEqual(order[0], 'drain')
+            self.assertEqual(order[1][0], 'handoff')
+            self.assertEqual(order[1][2], {'ep1': 'epoch-1'})
+
 
 class CorePinDeployTests(unittest.TestCase):
     """`ops deploy` records both site and core revisions and refuses a dirty or unpinned `core/` submodule (T9.8, D6.3)."""
