@@ -965,7 +965,7 @@ def calibration_session(name, permit, credential, concurrency, local_port, claim
                         session.kill()
                         session.wait()
                 if session.returncode == 0:
-                    owner.settled()
+                    owner.succeeded()
                 else:
                     raise RuntimeError('remote calibration cleanup could not be confirmed')
 

@@ -2,6 +2,7 @@
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -85,13 +86,20 @@ def _persist(path, record):
 
 def _pending(root):
     try:
-        value = json.loads((root / INTENT).read_text())
+        raw = (root / INTENT).read_bytes()
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as error:
-        raise Unresolved({}) from error
+    except OSError:
+        return {'id': 'corrupt:unreadable', 'operation': 'invalid intent record',
+                'corrupt': True, 'corrupt_sha256': 'unreadable'}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
     if not isinstance(value, dict) or not isinstance(value.get('id'), str) or value.get('scope') != 'serving':
-        raise Unresolved({})
+        digest = hashlib.sha256(raw).hexdigest()
+        return {'id': f'corrupt:{digest[:16]}', 'operation': 'invalid intent record',
+                'corrupt': True, 'corrupt_sha256': digest}
     return value
 
 
@@ -166,6 +174,12 @@ class _Ownership:
         require(self.root, self)
         self.verified = True
 
+    def succeeded(self):
+        """Record that a guarded operation completed cleanly after verification."""
+        require(self.root, self)
+        self.returncode = 0
+        self.verified = True
+
 
 def require(root, owner):
     """Check the in-process capability used by nested route changes."""
@@ -206,6 +220,8 @@ def _hold(root, operation, wait_s, env, reconcile_id=None):
                 end['returncode'] = owner.returncode
             if reconcile_id is not None:
                 end['reconciled_intent'] = reconcile_id
+                if pending.get('corrupt'):
+                    end['corrupt_intent_sha256'] = pending['corrupt_sha256']
             _journal(root, end)
             if (owner.armed and not uncertain) or (ok and reconcile_id is not None):
                 _clear(root)
@@ -285,18 +301,21 @@ sys.exit(mutation._side_effect_child(sys.argv[1], int(sys.argv[2]), int(sys.argv
 '''
 
 
-def supervise(root, operation, argv, env):
+def supervise(root, operation, argv, env, *, guard=None):
     """Run an isolated mutation child and journal its exit from the monitoring parent."""
     env = clean_environment(env)
-    with hold(root, operation) as owner:
+    with hold(root, operation, env=env) as owner:
         if shutil.which(argv[0], path=env.get('PATH')) is None:
             raise FileNotFoundError(argv[0])
         with contextlib.ExitStack() as stack:
+            before_child = stack.enter_context(guard(owner)) if guard is not None else None
             reader, writer = os.pipe()
             stack.callback(os.close, reader)
             with os.fdopen(writer, 'w') as proof:
                 proof.write(owner.nonce)
             owner.begin()
+            if before_child is not None:
+                before_child()
             with subprocess.Popen([sys.executable, '-c', _CHILD_ENTRY, str(owner.root),
                                    str(owner.fd), str(reader), *argv],
                                   cwd=owner.root, env=env, pass_fds=(owner.fd, reader)) as child:

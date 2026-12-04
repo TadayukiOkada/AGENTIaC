@@ -237,10 +237,9 @@ def worker_epochs(root, settings=None, *, expected=None):
     import urllib.request
     from urllib.parse import urlsplit
     import yaml
-    from agentiac.secrets import read_env
 
     root = Path(root)
-    settings = read_env(root / 'secrets/gateway.env') if settings is None else settings
+    settings = managed_settings(root) if settings is None else settings
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None

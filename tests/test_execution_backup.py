@@ -195,3 +195,39 @@ class ExecutionBackupTests(unittest.TestCase):
         manifest.write_text(json.dumps(doc))
         with self.assertRaisesRegex(ValueError, 'SQLite'):
             backup.restore_execution(self.archive, self.root / 'unverified')
+
+    def test_set_b_excludes_execution_plans_and_locks(self):
+        self.assertTrue(backup.excluded('execution/execution.sqlite'))
+        self.assertTrue(backup.excluded('operation-plans/plans.sqlite'))
+        self.assertTrue(backup.excluded('locks/intent.json'))
+
+    def test_quiescent_launches_sqlite_snapshots_and_restores(self):
+        launches = self.execution / 'launches'
+        launches.mkdir(mode=0o700)
+        launch_db = launches / 'launches.sqlite'
+        os.close(os.open(launch_db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        with sqlite3.connect(launch_db) as conn:
+            conn.execute('CREATE TABLE launches (start_key TEXT PRIMARY KEY, launch_id TEXT NOT NULL UNIQUE, '
+                         'spec TEXT NOT NULL, resume_from TEXT, body_digest TEXT, container_id TEXT)')
+            conn.execute("INSERT INTO launches VALUES ('k1', 'l1', '[]', NULL, NULL, 'c' || hex(randomblob(31)))")
+        manifest = backup.execution_snapshot(self.site, self.archive)
+        self.assertEqual(manifest['status'], 'complete')
+        self.assertIn('execution/launches/launches.sqlite', manifest['coverage'])
+        into = self.root / 'with-launches'
+        report = backup.restore_execution(self.archive, into)
+        self.assertEqual(report['status'], 'verified')
+        self.assertGreaterEqual(report['execution_handles_quarantined'], 1)
+        self.assertTrue((into / 'quarantine/execution/launches/launches.sqlite').is_file())
+
+    def test_unbound_launch_row_marks_snapshot_incomplete(self):
+        launches = self.execution / 'launches'
+        launches.mkdir(mode=0o700)
+        launch_db = launches / 'launches.sqlite'
+        os.close(os.open(launch_db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        with sqlite3.connect(launch_db) as conn:
+            conn.execute('CREATE TABLE launches (start_key TEXT PRIMARY KEY, launch_id TEXT NOT NULL UNIQUE, '
+                         'spec TEXT NOT NULL, resume_from TEXT, body_digest TEXT, container_id TEXT)')
+            conn.execute("INSERT INTO launches VALUES ('k1', 'l1', '[]', NULL, NULL, NULL)")
+        manifest = backup.execution_snapshot(self.site, self.archive)
+        self.assertEqual(manifest['status'], 'incomplete')
+        self.assertIn('unquiesced:execution/launches/launches.sqlite', manifest['incomplete'])

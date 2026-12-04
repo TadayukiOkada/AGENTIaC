@@ -201,3 +201,14 @@ class ManagedFrontTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'[DONE]', await self.send())
         self.assertEqual(self.front.managed.records[b'one']['state'], 'complete')
         self.assertEqual((await self.send(b'two')).split()[1], b'200')
+
+    async def test_managed_probe_requires_auth_and_unload_accepts_managed_key(self):
+        for probe in (b'/v1/models', b'/health', b'/metrics'):
+            res = await self.exchange(b'GET ' + probe + b' HTTP/1.1\r\n\r\n')
+            self.assertIn(b'401', res)
+        self.assertFalse(self.forwarded)
+        self.assertEqual((await self.send(body=b'', path=b'/ondemand/managed-warm')).split()[1], b'200')
+        before_epoch = self.front.managed.epoch
+        unload_res = await self.control(b'POST', b'/ondemand/unload', KEY)
+        self.assertIn(b'200', unload_res)
+        self.assertNotEqual(self.front.managed.epoch, before_epoch)

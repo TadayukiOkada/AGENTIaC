@@ -199,9 +199,28 @@ class MutationTests(unittest.TestCase):
         with mutation.hold(self.root, 'setup'):
             pass
         (self.root / mutation.INTENT).write_text('{')
-        with self.assertRaises(mutation.Unresolved):
+        with self.assertRaises(mutation.Unresolved) as raised:
             with mutation.hold(self.root, 'recover'):
                 self.fail('a corrupt intent must fence mutations')
+        corrupt_id = raised.exception.holder['id']
+        self.assertTrue(corrupt_id.startswith('corrupt:'))
+        with self.assertRaises(ValueError):
+            mutation.reconcile(self.root, 'wrong-intent')
+        mutation.reconcile(self.root, corrupt_id)
+        end = self.journal()[-1]
+        self.assertEqual(end['reconciled_intent'], corrupt_id)
+        self.assertIn('corrupt_intent_sha256', end)
+        self.assertEqual(self.child(), 'held')
+
+    def test_owner_succeeded_journals_succeeded_after_failed(self):
+        with mutation.hold(self.root, 'calibrate') as owner:
+            owner.begin()
+            owner.failed()
+            owner.succeeded()
+        end = self.journal()[-1]
+        self.assertTrue(end['ok'])
+        self.assertEqual(end['outcome'], 'succeeded')
+        self.assertEqual(end['returncode'], 0)
 
     def test_legacy_claim_record_test_seam_retains_its_mapping(self):
         self.assertEqual(mutation.state_root('/x', {}), Path('/x'))

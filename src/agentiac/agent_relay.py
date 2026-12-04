@@ -186,6 +186,19 @@ def _interrupt(transport):
         transport.shutdown(socket.SHUT_RDWR)
 
 
+def _graceful_close(sock):
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_WR)
+    with suppress(OSError):
+        sock.settimeout(0.1)
+        remaining = 65536
+        while remaining > 0:
+            chunk = sock.recv(min(4096, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -199,6 +212,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             request.settimeout(1)
             with suppress(OSError):
                 request.sendall(b'HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            _graceful_close(request)
             self.shutdown_request(request)
             return
         try:
@@ -236,6 +250,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(content)
+        with suppress(OSError):
+            self.wfile.flush()
+        _graceful_close(self.request)
 
     def send_error(self, code, message=None, explain=None):
         self.close_connection = True

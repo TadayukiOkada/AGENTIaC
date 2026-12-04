@@ -136,8 +136,8 @@ class WorkerFixture(unittest.TestCase):
         Handler.body = body
         server = HTTPServer(('127.0.0.1', self.port), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         return server
 
 
@@ -276,8 +276,7 @@ class ServingTests(WorkerFixture):
     def test_readiness_waits_while_health_reports_loaded_false(self):
         self.start()
         self.wait_for_phase('loading')
-        self.serve()
-        Handler.body = b'{"loaded": false}'
+        self.serve(body=b'{"loaded": false}')
         time.sleep(1)
         self.assertEqual(self.status()['phase'], 'loading')
         Handler.body = b'{"loaded": true}'

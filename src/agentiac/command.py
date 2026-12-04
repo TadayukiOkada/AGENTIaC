@@ -448,11 +448,20 @@ def run_deploy(args):
     plan = ops(args)
     operation = 'ops deploy' if args.only is None else f'ops deploy {args.only}'
     try:
-        from agentiac.recovery import managed_drain, worker_epochs
-        with managed_drain(ROOT) as epochs:
-            if epochs is not None and worker_epochs(ROOT) != epochs:
-                raise SystemExit('managed worker epochs changed during drain')
-            return mutation.supervise(ROOT, operation, plan, command_environment())
+        import contextlib
+        from agentiac.recovery import managed_drain, prepare_gateway_handoff, worker_epochs
+
+        @contextlib.contextmanager
+        def deploy_guard(owner):
+            with managed_drain(ROOT) as epochs:
+                if epochs is None:
+                    yield None
+                    return
+                if worker_epochs(ROOT) != epochs:
+                    raise SystemExit('managed worker epochs changed during drain')
+                yield lambda: prepare_gateway_handoff(ROOT, owner, epochs)
+
+        return mutation.supervise(ROOT, operation, plan, command_environment(), guard=deploy_guard)
     except TimeoutError as error:
         raise SystemExit(str(error)) from None
     except mutation.Unresolved as error:
