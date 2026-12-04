@@ -291,7 +291,15 @@ class StrataLaunch:
             if stamp[2] != size or prepared_weights.get(name) != row['sha256']:
                 raise ValueError('prepared weight pin mismatch')
             self.artifacts[str(weight_path)] = stamp
-        engine = Path(prepared['engine']).resolve(strict=True)
+        engine_field = prepared.get('engine')
+        exe_field = prepared.get('exe')
+        engine_raw = engine_field or exe_field
+        if not isinstance(engine_raw, str) or not engine_raw:
+            raise ValueError('prepared state missing engine executable path')
+        engine = Path(engine_raw).resolve(strict=True)
+        if isinstance(engine_field, str) and engine_field and isinstance(exe_field, str) and exe_field:
+            if Path(exe_field).resolve(strict=True) != engine:
+                raise ValueError('prepared state engine and exe paths disagree')
         if not engine.is_relative_to(root):
             raise ValueError('prepared engine is outside root')
         engine_stamp = _stamp(engine)

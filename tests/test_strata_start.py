@@ -636,6 +636,49 @@ class ClaimEngineOptionTests(unittest.TestCase):
         self.assertIn("'engine_options': applied_options or None", source)
         self.assertIn("applied_options.update(apply_engine_options(", source)
 
+    def test_explicit_receipt_file_fails_fast_before_starting_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = write_manifest(root, 'gyro', GYRO_MANIFEST)
+            serve_dir = root / 'source/serve'
+            serve_dir.mkdir(parents=True)
+            (serve_dir / 'server.py').write_text(
+                'def clean_shared_defaults(_):\n    return None\n'
+            )
+            cfg_path = root / 'prepared-config.json'
+            cfg_path.write_text(json.dumps({
+                'args': ['--max-context', str(GYRO_MANIFEST['context']), '--vram-reserve-mib', '700', '--pool-workers', '7'],
+            }))
+            (root / f"prepare-{GYRO_MANIFEST['id']}-state.json").write_text(json.dumps({
+                'stage': 'prepared',
+                'config': str(cfg_path),
+            }))
+            receipt_file = root / 'load-receipt.json'
+            argv = [
+                'start', '--unit', 'agentiac-strata-inference', '--node', 'worker-b',
+                '--root', str(root), '--backend', str(manifest), '--attempt', 'v3',
+                '--port', '18099', '--receipt-file', str(receipt_file), '--deploy-epoch', 'e1',
+            ]
+            saved_modules = set(sys.modules)
+            saved_path = list(sys.path)
+            try:
+                with patch.object(sys, 'argv', argv), \
+                        patch.object(runner, 'admit_host_ram', return_value=(100 * 1024**3, 0)), \
+                        patch.object(runner.subprocess, 'check_output', return_value='0, 24000\n'), \
+                        patch.object(runner.subprocess, 'run') as run:
+                    with self.assertRaises(SystemExit) as caught:
+                        runner.main()
+                    self.assertEqual(caught.exception.code, 1)
+                    run.assert_not_called()
+            finally:
+                sys.path[:] = saved_path
+                for name in set(sys.modules) - saved_modules:
+                    sys.modules.pop(name, None)
+            ctx_k = GYRO_MANIFEST['context'] // 1024
+            state = json.loads((root / f"start-{GYRO_MANIFEST['id']}-{ctx_k}k-v3-state.json").read_text())
+            self.assertEqual(state['stage'], 'failed')
+            self.assertIn('load_receipt:', state['reason'])
+
 
 if __name__ == '__main__':
     unittest.main()

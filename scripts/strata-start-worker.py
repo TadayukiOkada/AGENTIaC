@@ -573,6 +573,7 @@ def main():
     properties = resource_properties(backend, args.node, claim) + (gpu_page_pool_properties() if unified else [])
     command = serve_command(root, runtime, args.port, properties, args.unit)
     receipt_target = args.receipt_file or (root / 'load-receipt.json' if claim and (root / 'load_receipt.py').is_file() else None)
+    receipt_required = args.receipt_file is not None
     strata_proof = None
     if receipt_target is not None:
         try:
@@ -600,6 +601,9 @@ def main():
             )
         except Exception as error:
             print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            if receipt_required:
+                record('failed', reason=f'load_receipt: {type(error).__name__}: {error}')
+                raise SystemExit(1)
             strata_proof = None
     subprocess.run(['sudo', '-n', 'systemctl', 'reset-failed', args.unit], capture_output=True)
     subprocess.run(command, check=True)
@@ -638,6 +642,9 @@ def main():
                         load_receipt.publish(receipt_target, receipt_record)
                     except Exception as error:
                         print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+                        if receipt_required:
+                            record('failed', reason=f'load_receipt: {type(error).__name__}: {error}')
+                            raise SystemExit(1)
                 record('ready', health=health, owned_cuda_process=True)
                 print(json.dumps({'node': args.node, 'stage': 'ready', 'health': health}), flush=True)
                 return

@@ -225,3 +225,74 @@ class LaunchFixture(unittest.TestCase):
         self.assertEqual(self.live(), record['receipt'])
         self.process([*server_argv, '--tamper'])
         self.assertIsNone(self.live())
+
+    def test_strata_launch_accepts_prepared_exe_key_and_rejects_missing_or_mismatched(self):
+        strata_root = self.root / 'strata-exe'
+        (strata_root / 'data/models/repo').mkdir(parents=True)
+        weight = strata_root / 'data/models/repo/model.gguf'
+        weight.write_bytes(b'strata-weight')
+        weight_sha = hashlib.sha256(b'strata-weight').hexdigest()
+        engine = strata_root / 'engine.bin'
+        engine.write_bytes(b'strata-engine')
+        engine_sha = hashlib.sha256(b'strata-engine').hexdigest()
+        other_engine = strata_root / 'other.bin'
+        other_engine.write_bytes(b'other-engine')
+        prepared_path = strata_root / 'prepare-b-state.json'
+        runtime_config = strata_root / 'runtime-b-config.json'
+        runtime_config.write_text('{}')
+        backend = {
+            'id': 'b',
+            'source_revision': 'rev1',
+            'files': [{'path': 'sub/model.gguf', 'size': 13, 'sha256': weight_sha}],
+        }
+        server_argv = [str(strata_root / '.venv/bin/python'), 'serve/server.py', '--port', str(READY_PORT)]
+        engine_argv = ['--max-context', '262144']
+        self.process(server_argv)
+
+        prepared_exe_only = {
+            'stage': 'prepared',
+            'weights': {'model.gguf': weight_sha},
+            'exe': str(engine),
+            'engine_sha256': engine_sha,
+        }
+        prepared_path.write_text(json.dumps(prepared_exe_only))
+        launch = load_receipt.StrataLaunch(
+            manifest_bytes=b'{"id":"b"}',
+            backend=backend,
+            prepared=prepared_exe_only,
+            prepared_path=prepared_path,
+            root=strata_root,
+            runtime_config=runtime_config,
+            serve_argv=['sudo', '-n', 'systemd-run', *server_argv],
+            server_argv=server_argv,
+            engine_argv=engine_argv,
+            endpoint=ENDPOINT,
+            port=READY_PORT,
+            context=262144,
+            epoch='managed-epoch',
+        )
+        record = launch.observe(PROCESS, proc=self.proc, hardware=lambda: 'b' * 64)
+        load_receipt.publish(self.receipt_path, record)
+        self.assertEqual(self.live(), record['receipt'])
+
+        for bad_prepared, pattern in (
+            ({'stage': 'prepared', 'weights': {'model.gguf': weight_sha}, 'engine_sha256': engine_sha},
+             'missing engine executable path'),
+            ({**prepared_exe_only, 'engine': str(other_engine)}, 'disagree'),
+        ):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, pattern):
+                load_receipt.StrataLaunch(
+                    manifest_bytes=b'{"id":"b"}',
+                    backend=backend,
+                    prepared=bad_prepared,
+                    prepared_path=prepared_path,
+                    root=strata_root,
+                    runtime_config=runtime_config,
+                    serve_argv=['sudo', '-n', 'systemd-run', *server_argv],
+                    server_argv=server_argv,
+                    engine_argv=engine_argv,
+                    endpoint=ENDPOINT,
+                    port=READY_PORT,
+                    context=262144,
+                    epoch='managed-epoch',
+                )
