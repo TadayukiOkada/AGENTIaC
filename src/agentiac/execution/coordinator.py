@@ -2,6 +2,7 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import fcntl
+import os
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
@@ -37,7 +38,7 @@ class Coordinator:
 
     def run(self, run_id, *, resume=False):
         self.lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self.lock.open('a') as lock:
+        with os.fdopen(os.open(self.lock, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
