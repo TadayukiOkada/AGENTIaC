@@ -300,6 +300,24 @@ class PlanStore:
                        (request_id, digest, actor, expected_revision, self.clock()))
             return request_id
 
+    def list_apply_requests(self, digest=None):
+        with self._reading() as db:
+            if db is None:
+                return ()
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='apply_requests'").fetchone()
+            if not has_table:
+                return ()
+            if digest is None:
+                rows = db.execute(
+                    'SELECT request_id, digest, actor, revision, created_at FROM apply_requests ORDER BY created_at')
+            else:
+                rows = db.execute(
+                    'SELECT request_id, digest, actor, revision, created_at FROM apply_requests '
+                    'WHERE digest=? ORDER BY created_at', (digest,))
+            return tuple({'request_id': r[0], 'digest': r[1], 'actor': r[2], 'revision': r[3], 'created_at': r[4]}
+                         for r in rows)
+
     def _result(self, db, digest, state, reason=None):
         row, plan = self._load(db, digest)
         result = self._view(db, row, plan)

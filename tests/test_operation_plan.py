@@ -221,3 +221,16 @@ class OperationPlanTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(receipt['state'], 'verified')
             self.assertTrue(Path(run('plan', 'snapshot')[1]['snapshot']).is_file())
+
+    def test_list_apply_requests_returns_recorded_intents(self):
+        store = PlanStore(self.root)
+        plan = store.prepare(['req-one'])
+        store.approve(plan['digest'], actor='alice', expires_at=time.time() + 60)
+        preview = store.read_preview(plan['digest'])
+        from uuid import uuid4
+        req_id = store.request_apply(plan['digest'], actor='bob',
+                                     expected_revision=preview['revision'], request_id=str(uuid4()))
+        items = store.list_apply_requests(plan['digest'])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['request_id'], req_id)
+        self.assertEqual(items[0]['actor'], 'bob')

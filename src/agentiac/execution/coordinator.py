@@ -440,7 +440,10 @@ class WorkspaceCoordinator(InvestigationCoordinator):
             key = str(uuid5(UUID(attempt.start_key), 'pair'))
             message = Message(key, run.run_id, revision, task.id, attempt.attempt_no, pair_peer(task.id),
                               result.pair_kind, result.artifact)
-            self.store.publish_pair_message(message, **owned)
+            try:
+                self.store.publish_pair_message(message, **owned)
+            except (Conflict, ValueError):
+                result = StageResult(False)
         super()._settle(run, revision, plan, task, attempt, session, result, owned)
 
     def _execute(self, run_id, owned):

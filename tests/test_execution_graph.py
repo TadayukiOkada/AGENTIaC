@@ -246,7 +246,7 @@ print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant',
             install.mkdir()
             (site / 'agents').mkdir()
             (site / 'secrets').mkdir()
-            (site / 'secrets/gateway.env').write_text('LITELLM_MASTER_KEY=fixture\n')
+            (site / 'secrets/gateway.env').write_text('LITELLM_CODE_KEY=fixture\n')
             actor = pwd.getpwuid(os.getuid()).pw_name
             policy = {'enabled': True, 'repos': [{'id': 'repo', 'checkout_root': str(repository),
                       'tool_profile': 'read_only', 'allowed_principals': [actor]}]}
@@ -296,3 +296,109 @@ print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant',
                     receipt = service.backend.inspect(path.name)
                     if receipt.container_id:
                         service.backend._docker('container', 'rm', '-f', receipt.container_id)
+
+
+class ServiceStageErrorAndFollowUpTests(unittest.TestCase):
+    def _make_stages(self, tmp):
+        from types import SimpleNamespace
+        from agentiac.execution.service import LocalStages
+
+        root = Path(tmp)
+        service = SimpleNamespace(
+            root=root,
+            site=root,
+            store=SimpleNamespace(
+                graph_revision=lambda run_id: 1,
+                investigation_plan=lambda run_id, rev: {
+                    'tasks': [
+                        {'id': 't1', 'depends_on': [], 'role': 'researcher', 'read_artifacts': [],
+                         'write_artifacts': ['evidence'], 'tool_profile': 'inspect', 'scope': [], 'timeout_s': 30},
+                        {'id': 't2', 'depends_on': [], 'role': 'researcher', 'read_artifacts': [],
+                         'write_artifacts': ['evidence'], 'tool_profile': 'inspect', 'scope': [], 'timeout_s': 30},
+                    ],
+                    'scopes': {'t1': ['src/a.py', 'src/b.py'], 't2': ['src/a.py', 'src/b.py']},
+                    'limits': {'max_tasks': 8, 'max_depth': 4, 'max_fanout': 4, 'max_live': 2, 'role_live': []},
+                },
+                investigation_messages=lambda run_id: [],
+            ),
+            runtime=SimpleNamespace(start=lambda spec, key: None),
+        )
+        run = SimpleNamespace(
+            run_id='run-1',
+            policy_rev='p1',
+            profile_digest='d1',
+            spec=SimpleNamespace(repo_id='repo', base_commit='a' * 40, deadline_s=60, mode='read_only'),
+        )
+        return LocalStages(service, run, {'profile': {'scope': ('src',), 'verify': ['true'], 'image': 'img'}, 'goal': 'goal'}, None)
+
+    def test_follow_up_skips_first_unschedulable_contradiction_and_schedules_second(self):
+        from agentiac.execution.graph import GraphLimits, TaskSpecV1, validate_graph
+        from agentiac.execution.service import digest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = self._make_stages(tmp)
+            claim1, claim2 = 'claim-one', 'claim-two'
+            messages = [
+                ({'from_task': 't1'}, {'claim_id': claim1, 'path': 'outside/x.py', 'result': 'supports'}),
+                ({'from_task': 't2'}, {'claim_id': claim1, 'path': 'outside/x.py', 'result': 'refutes'}),
+                ({'from_task': 't1'}, {'claim_id': claim2, 'path': 'src/a.py', 'result': 'supports'}),
+                ({'from_task': 't2'}, {'claim_id': claim2, 'path': 'src/a.py', 'result': 'refutes'}),
+            ]
+            t1 = TaskSpecV1('t1', (), 'researcher', (), ('evidence',), 'inspect', (), 30)
+            t2 = TaskSpecV1('t2', (), 'researcher', (), ('evidence',), 'inspect', (), 30)
+            base_plan = validate_graph((t1, t2), stages.run.spec, GraphLimits(),
+                                       {'t1': ('src/a.py', 'src/b.py'), 't2': ('src/a.py', 'src/b.py')},
+                                       parent_scope=stages.profile['scope'])
+            plan = stages.follow_up(base_plan, 1, (claim1, claim2), messages)
+            self.assertIsNotNone(plan)
+            expected_id = 'followup-' + digest(claim2)[:20]
+            self.assertIn(expected_id, [task.id for task in plan.tasks])
+
+    def test_research_pre_launch_vs_post_launch_errors(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from agentiac import adapters, agent_sandbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = self._make_stages(tmp)
+            task = SimpleNamespace(id='t1', role='researcher')
+            attempt = SimpleNamespace(start_key='k1', graph_rev=1)
+
+            with patch.object(stages, '_research_scope', side_effect=agent_sandbox.SandboxError('bad')):
+                res = stages.research(task, attempt, time.time() + 30)
+            self.assertIs(res.passed, False)
+            self.assertEqual(res.proof, 'never-started')
+
+            with (patch.object(stages, '_research_scope', return_value=('src/a.py',)),
+                  patch.object(stages, '_native_settings', return_value={'alias': 'a', 'model': 'm', 'image': 'i', 'pin': 'p'}),
+                  patch.object(stages, '_base', return_value=b''),
+                  patch('agentiac.execution.service._archive', return_value={'src/a.py': ('h', 1)}),
+                  patch('agentiac.execution.service.secrets.read_key', return_value='tok'),
+                  patch.object(adapters, 'RunRequest', return_value=object()),
+                  patch.object(stages.service.runtime, 'start', side_effect=OSError('post-launch'))):
+                res2 = stages.research(task, attempt, time.time() + 30)
+            self.assertIsNone(res2.passed)
+
+    def test_run_stage_pre_launch_vs_post_launch_errors(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from agentiac import agent_sandbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = self._make_stages(tmp)
+            attempt = SimpleNamespace(start_key='k2')
+
+            with patch.object(stages, '_native_settings', side_effect=agent_sandbox.SandboxError('bad')):
+                res = stages.run_stage('planner', attempt, None, time.time() + 30)
+            self.assertIs(res.passed, False)
+            self.assertEqual(res.proof, 'never-started')
+
+            with (patch.object(stages, '_native_settings', return_value={'alias': 'a', 'model': 'm', 'image': 'i', 'pin': 'p'}),
+                  patch.object(stages, '_base', return_value=b''),
+                  patch('agentiac.execution.service._archive', return_value={}),
+                  patch('agentiac.execution.service.secrets.read_key', return_value='tok'),
+                  patch.object(stages.service.runtime, 'start', side_effect=OSError('post-launch'))):
+                res2 = stages.run_stage('planner', attempt, None, time.time() + 30)
+            self.assertIsNone(res2.passed)

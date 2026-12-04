@@ -16,7 +16,7 @@ PROVIDER = 'openai'
 KIND = 'interactive_session'
 MANAGED_PURPOSE = 'managed_artifact'
 MANAGED_KINDS = frozenset(('evidence', 'review'))
-ROLES = ('planner', 'executor', 'verifier', 'reviewer', 'researcher')
+ROLES = ('planner', 'executor', 'verifier', 'reviewer', 'researcher', 'navigator')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 
 

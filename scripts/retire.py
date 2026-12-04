@@ -234,7 +234,15 @@ def plan(host, handle, stage, graph):
         return out
 
     want = target['backend'] or handle
-    refs = retire.references(graph.nodes, graph.route, route.current(), host, want)
+    refs = list(retire.references(graph.nodes, graph.route, route.current(), host, want))
+    if hasattr(graph, 'retention') and hasattr(graph, 'backends') and hasattr(graph, 'profiles'):
+        extra = retention.reverse_references(
+            {'host': host, 'backend': target.get('backend'), 'path': target.get('path'), 'image': target.get('image')},
+            retention.reference_index(graph),
+        )
+        for item in extra:
+            if item not in refs:
+                refs.append(item)
     out['ledger'], out['references'] = ledger_host, refs
     paths = [target['path']] if target['path'] else []
     staging = out['staging'][0] if out['staging'] else None

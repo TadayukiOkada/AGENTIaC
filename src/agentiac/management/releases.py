@@ -244,7 +244,8 @@ def render_units(release, root, state, port, targets=(), cert=None, key=None, *,
         worker = (prefix + f'ExecStart={release}/.venv/bin/python -m agentiac.operations.worker --serve '
                   + ' '.join('--target ' + target for target in sorted(set(targets)))
                   + '\nRestart=no\nKillSignal=SIGINT\n\n[Install]\nWantedBy=default.target\n')
-    return dict(zip(units(), (api, worker)))
+    unit_root = root if (Path(root) / 'infra/inventory.yml').is_file() else None
+    return dict(zip(units(unit_root), (api, worker)))
 
 
 def check_state(release, state):

@@ -152,7 +152,10 @@ class WorkspaceManager:
         if path.is_symlink():
             raise ValueError('workspace checkout is a symlink')
         if not path.exists():
-            self._git(self.private, 'worktree', 'add', '--quiet', '--detach', str(path), base)
+            with (self.root / 'prepare.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not path.exists():
+                    self._git(self.private, 'worktree', 'add', '--quiet', '--detach', str(path), base)
         else:
             # Only reuse a worktree registered in the private repository.
             common = self._git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout

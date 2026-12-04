@@ -283,7 +283,7 @@ def reverse_references(entry, index):
             found.update(sources)
         if kind == 'image' and image and value.split('@', 1)[0] == image.split('@', 1)[0]:
             found.update(sources)
-        if kind == 'path' and path:
+        if kind == 'path' and node == host and path:
             left, right = Path(value), Path(path)
             if left.is_relative_to(right) or right.is_relative_to(left):
                 found.update(sources)

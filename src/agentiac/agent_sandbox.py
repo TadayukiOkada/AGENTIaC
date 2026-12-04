@@ -122,7 +122,10 @@ def container_command(legacy, adapter_id, name, layout, image, timeout_s, limits
             raise SandboxError('unsupported session output mount path')
         command += ['--mount', f'type=bind,src={destination},dst=/session-output.jsonl']
         if (layout / 'candidate.tar').exists():
-            command += ['--mount', f'type=bind,src={layout}/candidate.tar,dst=/candidate-output.tar']
+            candidate_path = (layout / 'candidate.tar').resolve(strict=True)
+            if any(character in str(candidate_path) for character in (',', '\n', '\r')):
+                raise SandboxError('unsupported candidate output mount path')
+            command += ['--mount', f'type=bind,src={candidate_path},dst=/candidate-output.tar']
     command += ['-w', '/work', '--entrypoint', '/usr/bin/python3', image,
                 '-I', '-B', '/input/bootstrap.py', str(timeout_s), executable, *_agent_argv(legacy.argv, image)]
     return tuple(command)

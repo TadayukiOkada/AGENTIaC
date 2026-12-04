@@ -25,7 +25,8 @@ TASK_USER = 'agent-task'  # the user_id custom_auth stamps on the task key
 CODE_USER = 'agent-code'              # the daily agent's key: every local alias
 CODE_CLOUD_USER = 'agent-code-cloud'
 CODE_USERS = frozenset({CODE_USER, CODE_CLOUD_USER})
-INFERENCE_ROUTES = frozenset({'/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/completions'})
+INFERENCE_ROUTES = frozenset({'/v1/chat/completions', '/v1/responses', '/v1/messages',
+                              '/v1/messages/count_tokens', '/v1/completions'})
 
 
 def is_task_key(api_key, task_key):

@@ -1011,6 +1011,7 @@ class LifecycleProposalTests(unittest.TestCase):
         from agentiac import catalog
 
         rows = [{'result': {'load_receipt': {'readiness_at': '2025-12-25T00:00:00+00:00'}}}]
+        import agentiac.catalog as catalog
         with mock.patch.object(catalog.evidence, 'promotion_index', return_value={'test-cohort': rows}), \
                 mock.patch.object(catalog, 'compare') as compare:
             with self.assertRaisesRegex(ValueError, 'cohort is missing or stale'):
@@ -1042,6 +1043,16 @@ class LifecycleProposalTests(unittest.TestCase):
         (self.root / 'incumbent' / 'weights.bin').write_bytes(b'corrupt!')
         with self.assertRaisesRegex(ValueError, 'artifact changed'):
             self.proposal('rollback', rollback_artifacts=self.root / 'incumbent')
+
+    def test_lifecycle_evidence_accepts_fresh_finished_with_old_readiness_at(self):
+        rows = [{'finished': self.now.isoformat(),
+                 'result': {'load_receipt': {'readiness_at': '2025-12-25T00:00:00+00:00'}}}]
+        paired = {'pairs': [{'task': 'coding-fixture'}], 'passes': True}
+        import agentiac.catalog as catalog
+        with mock.patch.object(catalog.evidence, 'promotion_index', return_value={'test-cohort': rows}), \
+                mock.patch.object(catalog, 'compare', return_value={'passes': True, 'paired': paired}):
+            out = catalog.lifecycle_evidence(self.graph, {}, {}, 'coding-fixture', 'test-cohort', self.now)
+        self.assertEqual(out, paired)
 
 
 if __name__ == '__main__':

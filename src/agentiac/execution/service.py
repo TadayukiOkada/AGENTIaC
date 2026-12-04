@@ -133,9 +133,11 @@ def _workspace_plan(profile, deadline):
     tasks = []
     for change in changes:
         dependencies = tuple('driver-' + parent for parent in change.depends_on)
-        for prefix, role, scope in (('driver-', 'executor', change.scope), ('navigator-', 'navigator', ())):
-            tasks.append(TaskSpecV1(prefix + change.id, dependencies, role, (), ('result',),
-                                    'workspace', scope, deadline))
+        nav_id = 'navigator-' + change.id
+        drv_id = 'driver-' + change.id
+        tasks.append(TaskSpecV1(nav_id, dependencies, 'navigator', (), ('result',), 'workspace', (), deadline))
+        tasks.append(TaskSpecV1(drv_id, (*dependencies, nav_id), 'executor', (), ('result',),
+                                'workspace', change.scope, deadline))
     tasks.extend((TaskSpecV1('workspace-verify', tuple(task.id for task in tasks), 'verifier', (), ('result',),
                              'workspace', (), deadline),
                   TaskSpecV1('workspace-review', ('workspace-verify',), 'reviewer', (), ('result',),
@@ -501,12 +503,16 @@ class LocalStages:
         return self._native_result(role, receipt, candidate, key)
 
     def run_stage(self, role, attempt, candidate, deadline):
+        started = [False]
         try:
-            return self._run_stage(role, attempt.start_key, candidate, deadline)
-        except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError):
+            return self._run_stage(role, attempt.start_key, candidate, deadline, started=started)
+        except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError,
+                agent_sandbox.SandboxError, adapters.AdapterError):
+            if not started[0]:
+                return self._record(attempt.start_key, StageResult(False, proof='never-started'))
             return StageResult(None)
 
-    def _run_stage(self, role, key, candidate, deadline):
+    def _run_stage(self, role, key, candidate, deadline, started=None):
         settings = self._native_settings(role, key)
         with tempfile.TemporaryDirectory(dir=self.service.root) as folder:
             root = Path(folder)
@@ -518,7 +524,7 @@ class LocalStages:
                 for directory in work.rglob('*'):
                     if directory.is_dir():
                         directory.chmod(0o755)
-                return self._verify(key, work, candidate, deadline)
+                return self._verify(key, work, candidate, deadline, started=started)
             goal = self.goal
             if self.service.store.graph_revision(self.run.run_id) == 2:
                 goal += ' A prior candidate was rejected in review. Produce a different candidate and verify it.'
@@ -535,9 +541,11 @@ class LocalStages:
                 return self._record(key, StageResult(False))
             request = adapters.RunRequest(key, {'alias': settings['alias'], 'model': settings['model'],
                 'image': settings['image'], 'timeout_s': limit}, {'issue': instruction}, root, '')
-            credential = secrets.read_key(self.service.site / 'secrets/gateway.env')
+            credential = secrets.read_key(self.service.site / 'secrets/gateway.env', name='LITELLM_CODE_KEY')
             spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
                               self.run.profile_digest, PiPayload(request, agent_relay.Profile(1024), credential, True))
+            if started is not None:
+                started[0] = True
             receipt = self._watch(key, self.service.runtime.start(spec, key), deadline)
             return self._native_result(role, receipt, candidate, key)
 
@@ -591,6 +599,7 @@ class LocalStages:
             return self._record(attempt.start_key, StageResult(False))
 
     def research(self, task, attempt, deadline):
+        started = False
         try:
             scope = self._research_scope(attempt)
             settings = self._native_settings(task.role, attempt.start_key)
@@ -622,13 +631,17 @@ class LocalStages:
                 key = attempt.start_key
                 request = adapters.RunRequest(key, {'alias': settings['alias'], 'model': settings['model'],
                     'image': settings['image'], 'timeout_s': limit}, {'issue': instruction}, root, '')
-                credential = secrets.read_key(self.service.site / 'secrets/gateway.env')
+                credential = secrets.read_key(self.service.site / 'secrets/gateway.env', name='LITELLM_CODE_KEY')
                 spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
                                   self.run.profile_digest,
                                   PiPayload(request, agent_relay.Profile(1024), credential, read_only=True))
+                started = True
                 receipt = self._watch(key, self.service.runtime.start(spec, key), deadline)
                 return self._research_result(attempt, receipt)
-        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError,
+                agent_sandbox.SandboxError, adapters.AdapterError):
+            if not started:
+                return self._record(attempt.start_key, StageResult(False, proof='never-started'))
             return StageResult(None)
 
     def reconcile_research(self, key):
@@ -651,27 +664,28 @@ class LocalStages:
         if not contradictions or len(plan.tasks) >= plan.limits.max_tasks:
             return None
         # A follow-up receives only a file its source workers were all allowed to read.
-        claim = contradictions[0]
-        reports = [(envelope, report) for envelope, report in messages if report and report['claim_id'] == claim]
-        identifier = 'followup-' + digest(claim)[:20]
-        if any(task.id == identifier for task in plan.tasks):
-            return None
-        sources = tuple(dict.fromkeys(envelope['from_task'] for envelope, _ in reports))
-        path = next((report['path'] for _, report in reports if
-                     all(covered(report['path'], plan.scope(source)) for source in sources)), None)
-        if path is None:
-            return None
-        scopes = dict(plan.scopes)
-        scopes[identifier] = (path,)
-        task = TaskSpecV1(identifier, sources, 'researcher', (), ('evidence',), 'inspect', (),
-                          min(self.run.spec.deadline_s, 60))
-        try:
-            return validate_graph((*plan.tasks, task), self.run.spec, plan.limits, scopes,
-                                  parent_scope=self.profile['scope'])
-        except ValueError:
-            return None
+        for claim in contradictions:
+            reports = [(envelope, report) for envelope, report in messages if report and report['claim_id'] == claim]
+            identifier = 'followup-' + digest(claim)[:20]
+            if any(task.id == identifier for task in plan.tasks):
+                continue
+            sources = tuple(dict.fromkeys(envelope['from_task'] for envelope, _ in reports))
+            path = next((report['path'] for _, report in reports if
+                         all(covered(report['path'], plan.scope(source)) for source in sources)), None)
+            if path is None:
+                continue
+            scopes = dict(plan.scopes)
+            scopes[identifier] = (path,)
+            task = TaskSpecV1(identifier, sources, 'researcher', (), ('evidence',), 'inspect', (),
+                              min(self.run.spec.deadline_s, 60))
+            try:
+                return validate_graph((*plan.tasks, task), self.run.spec, plan.limits, scopes,
+                                      parent_scope=self.profile['scope'])
+            except ValueError:
+                continue
+        return None
 
-    def _verify(self, key, work, candidate, deadline):
+    def _verify(self, key, work, candidate, deadline, started=None):
         remaining = deadline - time.time()
         if remaining <= 0:
             return self._record(key, StageResult(False))
@@ -685,6 +699,8 @@ class LocalStages:
                    '--cpus=2', '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m,mode=1777',
                    *agent_sandbox._bind(work, '/work'), '-w', '/work', '--entrypoint', '/usr/bin/timeout',
                    self.profile['image'], '--kill-after=2s', f'{remaining:.3f}s', *self.profile['verify']]
+        if started is not None:
+            started[0] = True
         with subprocess.Popen(command, env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
             while process.poll() is None and not self._cancelling() and time.time() < deadline:
@@ -796,12 +812,16 @@ class WorkspaceStages(LocalStages):
             commit, manifest = self._prepare_job(task, attempt)
         except (ValueError, OSError, tarfile.TarError, subprocess.SubprocessError):
             return self._record(key, StageResult(False, proof='never-started'))
+        started = [False]
         try:
-            return self._launch_workspace(task, attempt, deadline, commit, manifest)
-        except (ValueError, OSError, tarfile.TarError, subprocess.SubprocessError):
+            return self._launch_workspace(task, attempt, deadline, commit, manifest, started=started)
+        except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.SubprocessError,
+                agent_sandbox.SandboxError, adapters.AdapterError):
+            if not started[0]:
+                return self._record(key, StageResult(False, proof='never-started'))
             return StageResult(None)
 
-    def _launch_workspace(self, task, attempt, deadline, commit, manifest):
+    def _launch_workspace(self, task, attempt, deadline, commit, manifest, started=None):
         key = attempt.start_key
         settings = self._native_settings(task.role, key)
         with tempfile.TemporaryDirectory(dir=self.service.root) as directory:
@@ -815,18 +835,20 @@ class WorkspaceStages(LocalStages):
                 for path in work.rglob('*'):
                     if path.is_dir():
                         path.chmod(0o755)
-                return self._verify(key, work, manifest, deadline)
+                return self._verify(key, work, manifest, deadline, started=started)
             instruction = self._workspace_prompt(task, attempt, commit)
             limit = min(3590, int(deadline - time.time()))
             if limit < 1 or self._cancelling():
                 return self._record(key, StageResult(False, proof='never-started'))
             request = adapters.RunRequest(key, {'alias': settings['alias'], 'model': settings['model'],
                 'image': settings['image'], 'timeout_s': limit}, {'issue': instruction}, root, '')
-            credential = secrets.read_key(self.service.site / 'secrets/gateway.env')
+            credential = secrets.read_key(self.service.site / 'secrets/gateway.env', name='LITELLM_CODE_KEY')
             write = task.role == 'executor'
             spec = LaunchSpec('pi', settings['pin'], self.run.policy_rev, self.run.spec.repo_id,
                               self.run.profile_digest, PiPayload(request, agent_relay.Profile(1024),
                                                                 credential, capture=write, read_only=not write))
+            if started is not None:
+                started[0] = True
             receipt = self._watch(key, self.service.runtime.start(spec, key), deadline)
             return self._workspace_result(task, attempt, receipt)
 
