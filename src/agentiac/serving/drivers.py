@@ -30,10 +30,11 @@ class Observation:
     active: tuple[tuple[tuple[int, int], int], ...] | None
     ram_bytes: int | None
     vram_bytes: int | None
+    infernix: tuple[int, int, int, int] | None = None
 
 
 def parse_observation(engine, payload):
-    """Only llama.cpp slot counters provide sequence-level evidence in v1."""
+    """Read llama.cpp sequence counters or Infernix decode batch counters."""
     timestamp = finite(payload['time_s'])
     generation = sha256(payload['generation'])
     loads = natural(payload['loads'])
@@ -43,6 +44,14 @@ def parse_observation(engine, payload):
         natural(ram)
     if vram is not None:
         natural(vram)
+    if engine == 'infernix':
+        engine_metrics = payload['metrics']
+        cap, running, rounds, row_rounds = (
+            natural(engine_metrics[key]) for key in
+            ('max_concurrency', 'requests_running', 'decode_rounds_total', 'decode_row_rounds_total'))
+        if not 1 <= cap <= 8 or running > cap or not rounds <= row_rounds <= cap * rounds:
+            raise ValueError('invalid Infernix decode batch counters')
+        return Observation(timestamp, generation, loads, None, ram, vram, (cap, running, rounds, row_rounds))
     if engine != 'llama.cpp':
         # Engine-wide gauge totals or HTTP streams cannot identify concurrent sequences.
         return Observation(timestamp, generation, loads, None, ram, vram)
@@ -76,10 +85,27 @@ def parallel_evidence(observations):
     reasons = []
     if len(rows) < 2:
         reasons.append('insufficient observation samples')
-    elif any(row.active is None for row in rows):
-        reasons.append('engine sequence-level observations unavailable')
     elif len({row.generation for row in rows}) != 1 or len({row.loads for row in rows}) != 1:
         reasons.append('loaded instance changed during observation')
+    elif any(row.infernix is not None for row in rows):
+        if any(row.infernix is None for row in rows):
+            reasons.append('incomplete Infernix observations')
+        else:
+            peak = max(row.infernix[1] for row in rows)
+            for before, after in zip(rows, rows[1:]):
+                cap, _, rounds, row_rounds = before.infernix
+                next_cap, _, next_rounds, next_row_rounds = after.infernix
+                rounds_delta = next_rounds - rounds
+                rows_delta = next_row_rounds - row_rounds
+                if before.time_s >= after.time_s or cap != next_cap or not 0 <= rounds_delta <= rows_delta <= cap * rounds_delta:
+                    reasons.append('invalid Infernix decode counter interval')
+                    break
+                if rows_delta > rounds_delta:
+                    # At least one actual decode batch had this many rows.
+                    sequences = (rows_delta + rounds_delta - 1) // rounds_delta
+                    intervals.append({'start_s': before.time_s, 'end_s': after.time_s, 'sequences': sequences})
+    elif any(row.active is None for row in rows):
+        reasons.append('engine sequence-level observations unavailable')
     else:
         peak = max(len(row.active) for row in rows)
         for before, after in zip(rows, rows[1:]):

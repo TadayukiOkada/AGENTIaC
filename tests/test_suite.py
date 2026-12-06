@@ -105,6 +105,16 @@ class ReportTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_one_shot_provider_key_requires_loopback_and_an_environment_reference(self):
+        provider = {'baseUrl': 'http://127.0.0.1:18884/v1', 'apiKey': '${LITELLM_TASK_KEY}'}
+        env = {'AGENTIAC_SUITE_PROVIDER_KEY': 'fixture-ephemeral-key'}
+        self.assertEqual(cli.evaluation_key(provider, {}), 'evaluation-only')
+        self.assertEqual(cli.evaluation_key(provider, env), 'fixture-ephemeral-key')
+        for override in ({'baseUrl': 'http://203.0.113.5:18884/v1'},
+                         {'baseUrl': 'http://127.0.0.1/v1'}, {'apiKey': 'raw-key'}):
+            with self.assertRaisesRegex(ValueError, 'requires a loopback provider'):
+                cli.evaluation_key({**provider, **override}, env)
+
     def test_private_provider_overrides_endpoint_without_changing_tracked_config(self):
         model = {'id': 'private-eval', 'contextWindow': 131072, 'maxTokens': 16384, 'reasoning': True}
         provider = {'baseUrl': 'http://127.0.0.1:18884/v1', 'api': 'openai-completions',

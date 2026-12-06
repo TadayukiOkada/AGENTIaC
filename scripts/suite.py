@@ -26,6 +26,7 @@ import statistics
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / 'src'))
@@ -134,6 +135,18 @@ def provider_config(spec):
 
 def evaluation_model(alias, thinking, provider=None, agent_id=None):
     return adapters.adapter(agent_id).model_for(alias, thinking=thinking, provider=provider)
+
+
+def evaluation_key(provider, environ):
+    """Supply an optional one-shot key without putting it in the case specification."""
+    key = environ.get('AGENTIAC_SUITE_PROVIDER_KEY') or 'evaluation-only'
+    if key == 'evaluation-only':
+        return key
+    base = urlsplit(provider.get('baseUrl', ''))
+    if (base.scheme != 'http' or base.port is None or base.netloc != f'127.0.0.1:{base.port}'
+            or provider.get('apiKey') != '${LITELLM_TASK_KEY}'):
+        raise ValueError('the evaluation credential requires a loopback provider and an environment key reference')
+    return key
 
 
 def revision(root=ROOT):
@@ -290,7 +303,13 @@ def run(args):
         raise SystemExit(str(error))
     tasks = {name: load_task(name) for name in args.task}
     provider = json.loads(args.provider_config.read_text()) if args.provider_config else None
-    key = 'evaluation-only' if provider is not None else read_key(ROOT / 'secrets/gateway.env', 'LITELLM_TASK_KEY')
+    if provider is None:
+        key = read_key(ROOT / 'secrets/gateway.env', 'LITELLM_TASK_KEY')
+    else:
+        try:
+            key = evaluation_key(provider, os.environ)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     cohort = None
     initial = {alias: provenance(alias, agent_version, root=ROOT, agent=chosen.id)
                for alias in args.alias}

@@ -43,6 +43,34 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(result['state'], 'unknown')
                 self.assertIsNone(result['peak_active_sequences'])
 
+    def test_infernix_parallel_evidence_requires_multi_row_decode_batches(self):
+        def sample(time_s, running, rounds, row_rounds):
+            return {**observation(time_s), 'metrics': {
+                'max_concurrency': 2, 'requests_running': running,
+                'decode_rounds_total': rounds, 'decode_row_rounds_total': row_rounds}}
+
+        before = sample(1, 2, 10, 10)
+        serial = sample(2, 2, 13, 13)
+        self.assertEqual(self.prove(before, serial, engine='infernix')['state'], 'not-observed')
+        concurrent = sample(3, 1, 15, 17)
+        result = self.prove(before, serial, concurrent, engine='infernix')
+        self.assertEqual(result['state'], 'observed')
+        self.assertEqual(result['peak_active_sequences'], 2)
+        self.assertEqual(result['decode_overlap_intervals'], [{'start_s': 2, 'end_s': 3, 'sequences': 2}])
+
+        restarted = {**concurrent, 'generation': 'b'*64}
+        rollback = sample(4, 2, 11, 14)
+        invalid_delta = sample(4, 2, 16, 21)
+        for last in (restarted, rollback, invalid_delta):
+            self.assertEqual(self.prove(before, serial, last, engine='infernix')['state'], 'unknown')
+
+    def test_infernix_rejects_an_impossible_batch_counter(self):
+        sample = {**observation(1), 'metrics': {
+            'max_concurrency': 2, 'requests_running': 2,
+            'decode_rounds_total': 3, 'decode_row_rounds_total': 7}}
+        with self.assertRaisesRegex(ValueError, 'invalid Infernix'):
+            parse_observation('infernix', sample)
+
     def test_pinned_server_wraps_the_decode_counter_in_a_single_item_list(self):
         last = observation(2, 4, 6)
         for slot in last['slots']:
