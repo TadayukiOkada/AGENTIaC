@@ -724,7 +724,7 @@ def promotion_index(root):
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         # One snapshot, including pending cases and the exact first or latest attempt.
-        rows = db.execute("""SELECT c.spec, c.id, a.number, a.status, a.result
+        rows = db.execute("""SELECT c.spec, c.id, a.number, a.status, a.result, a.finished
                              FROM cases c LEFT JOIN attempts a ON a.case_id = c.id
                                AND a.number = CASE json_extract(c.spec, '$.promotion.attempt_policy')
                                                   WHEN 'first' THEN 1 ELSE c.attempts END
@@ -735,7 +735,11 @@ def promotion_index(root):
         manifest = spec['promotion']
         name, arms = manifest.get('id'), manifest.get('arms')
         if isinstance(name, str) and name and isinstance(arms, dict):
-            cohorts[name].append({**dict(row), 'spec': spec, 'result': json.loads(row['result'] or '{}')})
+            finished = row['finished']
+            if finished is not None:
+                finished = datetime.datetime.fromtimestamp(finished, datetime.timezone.utc).isoformat()
+            cohorts[name].append({**dict(row), 'spec': spec, 'result': json.loads(row['result'] or '{}'),
+                                  'finished': finished})
     return cohorts
 
 
