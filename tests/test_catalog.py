@@ -785,6 +785,20 @@ class RecommendTests(Fixture):
         report, entries = self.review(candidate, context=131072, storage=self.free())
         return entries[candidate]['comparison']
 
+    def test_lifecycle_freshness_uses_suite_completion_for_an_existing_model_load(self):
+        target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
+        now = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc)
+        with patch.object(state.time, 'time', return_value=now.timestamp()):
+            self.paired(target)
+        graph = self.checkout.graph()
+        candidate = catalog.target_row(graph, target)
+        incumbent = catalog.target_row(graph, graph.route['default'])
+        reading = catalog.lifecycle_evidence(graph, candidate, incumbent, 'ogs-m6-strict-config', 'paired', now)
+        self.assertEqual(len(reading['pairs']), 2)
+        with self.assertRaisesRegex(ValueError, 'cohort is missing or stale'):
+            catalog.lifecycle_evidence(
+                graph, candidate, incumbent, 'ogs-m6-strict-config', 'paired', now + datetime.timedelta(days=2))
+
     def test_equal_pass_rates_do_not_hide_a_new_test_failure(self):
         target = 'workerc-strata-0.2.8-qfn-gyro-m-tq2_0-128k'
         comparison = self.compare_pair(target, candidate_failures=['new::test'], incumbent_failures=['old::test'])
