@@ -32,7 +32,7 @@ from agentiac.serving.drivers import finite, natural, parallel_evidence, parse_o
 SCHEMA = 1
 MAX_PAYLOAD = 2**20
 MAX_COHORT_SECONDS = 3600
-ENGINES = {'llama.cpp', 'vllm', 'ollama', 'strata'}
+ENGINES = {'llama.cpp', 'vllm', 'ollama', 'strata', 'infernix'}
 
 
 def digest(value):

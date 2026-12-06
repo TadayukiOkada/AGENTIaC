@@ -105,6 +105,22 @@ class ReportTests(unittest.TestCase):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_one_shot_provider_key_requires_loopback_and_an_environment_reference(self):
+        provider = {'baseUrl': 'http://127.0.0.1:18884/v1', 'apiKey': '${LITELLM_TASK_KEY}'}
+        env = {'AGENTIAC_SUITE_PROVIDER_KEY': 'fixture-ephemeral-key'}
+        self.assertEqual(cli.evaluation_key(provider, {}), 'evaluation-only')
+        self.assertEqual(cli.evaluation_key(provider, env), 'fixture-ephemeral-key')
+        for override in ({'baseUrl': 'http://203.0.113.5:18884/v1'},
+                         {'baseUrl': 'http://127.0.0.1/v1'}, {'apiKey': 'raw-key'},
+                         {'baseUrl': 'https://127.0.0.1:18884/v1'}, {'baseUrl': 'http://localhost:18884/v1'},
+                         {'baseUrl': 'http://[::1]:18884/v1'}, {'baseUrl': 'http://u@127.0.0.1:18884/v1'},
+                         {'baseUrl': 'http://127.0.0.1:18884@203.0.113.5/v1'},
+                         {'baseUrl': 'http://127.0.0.1:0/v1'}, {'baseUrl': 'http://127.0.0.1:99999/v1'},
+                         {'baseUrl': 'http://127.0.0.1:abc/v1'}, {'baseUrl': None}, {'baseUrl': 18884},
+                         {'baseUrl': 'http://127.0.0.1:18884/v1\r\nX-Inject: 1'}, {'apiKey': None}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, 'requires a loopback provider'):
+                cli.evaluation_key({**provider, **override}, env)
+
     def test_private_provider_overrides_endpoint_without_changing_tracked_config(self):
         model = {'id': 'private-eval', 'contextWindow': 131072, 'maxTokens': 16384, 'reasoning': True}
         provider = {'baseUrl': 'http://127.0.0.1:18884/v1', 'api': 'openai-completions',
@@ -166,6 +182,38 @@ class RunHarness(unittest.TestCase):
     def cases(self):
         return {json.loads(row['spec'])['trial']: row
                 for row in cli.Store(self.data / 'state.sqlite').summary()}
+
+
+class OneShotKeyTests(RunHarness):
+    """A one-shot provider key reaches the agent and nothing else: not children, specs or results."""
+
+    def test_the_key_reaches_the_case_and_is_kept_out_of_children_and_stored_errors(self):
+        self.provider.write_text(json.dumps({
+            'baseUrl': 'http://127.0.0.1:18884/v1', 'api': 'openai-completions',
+            'apiKey': '${LITELLM_TASK_KEY}', 'models': [{'id': 'eval', 'reasoning': True}]}))
+        seen = []
+
+        def case_result(case, spec, task, key, folder):
+            seen.append((key, 'AGENTIAC_SUITE_PROVIDER_KEY' in cli.os.environ))
+            raise RuntimeError(f'endpoint refused {key}')
+
+        with patch.dict(cli.os.environ, {'AGENTIAC_SUITE_PROVIDER_KEY': 'fixture-ephemeral-key'}), \
+                patch.object(cli, 'run_case', side_effect=case_result):
+            self.invoke('--trial', '1')
+            self.assertNotIn('AGENTIAC_SUITE_PROVIDER_KEY', cli.os.environ)
+        self.assertEqual(seen, [('fixture-ephemeral-key', False)])
+        stored = (self.data / 'state.sqlite').read_bytes()
+        self.assertNotIn(b'fixture-ephemeral-key', stored)
+        self.assertIn(b'endpoint refused', stored)
+
+    def test_a_remote_provider_with_an_environment_key_stops_before_any_case(self):
+        self.provider.write_text(json.dumps({
+            'baseUrl': 'http://203.0.113.5:18884/v1', 'api': 'openai-completions',
+            'apiKey': '${LITELLM_TASK_KEY}', 'models': [{'id': 'eval', 'reasoning': True}]}))
+        with patch.dict(cli.os.environ, {'AGENTIAC_SUITE_PROVIDER_KEY': 'fixture-ephemeral-key'}), \
+                self.assertRaisesRegex(SystemExit, 'requires a loopback provider'):
+            self.invoke('--trial', '1')
+        self.assertEqual(self.calls, [])
 
 
 class TrialSelectionTests(RunHarness):

@@ -43,6 +43,68 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual(result['state'], 'unknown')
                 self.assertIsNone(result['peak_active_sequences'])
 
+    def test_infernix_parallel_evidence_requires_multi_row_decode_batches(self):
+        def sample(time_s, running, rounds, row_rounds):
+            return {**observation(time_s), 'metrics': {
+                'max_concurrency': 2, 'requests_running': running,
+                'decode_rounds_total': rounds, 'decode_row_rounds_total': row_rounds}}
+
+        before = sample(1, 2, 10, 10)
+        serial = sample(2, 2, 13, 13)
+        self.assertEqual(self.prove(before, serial, engine='infernix')['state'], 'not-observed')
+        concurrent = sample(3, 1, 15, 17)
+        result = self.prove(before, serial, concurrent, engine='infernix')
+        self.assertEqual(result['state'], 'observed')
+        self.assertEqual(result['peak_active_sequences'], 2)
+        self.assertEqual(result['decode_overlap_intervals'], [{'start_s': 2, 'end_s': 3, 'sequences': 2}])
+
+        restarted = {**concurrent, 'generation': 'b'*64}
+        rollback = sample(4, 2, 11, 14)
+        invalid_delta = sample(4, 2, 16, 21)
+        for last in (restarted, rollback, invalid_delta):
+            self.assertEqual(self.prove(before, serial, last, engine='infernix')['state'], 'unknown')
+
+    def test_infernix_interval_rules(self):
+        def sample(time_s, rounds, row_rounds, running=0, cap=4):
+            return {**observation(time_s), 'metrics': {
+                'max_concurrency': cap, 'requests_running': running,
+                'decode_rounds_total': rounds, 'decode_row_rounds_total': row_rounds}}
+
+        # A batch between two polls proves its size even when the running gauge read zero both times.
+        missed = self.prove(sample(1, 10, 10), sample(2, 12, 14), engine='infernix')
+        self.assertEqual(missed['state'], 'observed')
+        self.assertEqual(missed['decode_overlap_intervals'][0]['sequences'], 2)
+        self.assertEqual(missed['peak_active_sequences'], 2)
+        # Two rounds and five rows: one of the two rounds held at least three rows.
+        self.assertEqual(self.prove(sample(1, 0, 0), sample(2, 2, 5), engine='infernix')
+                         ['decode_overlap_intervals'][0]['sequences'], 3)
+        # Batches before the first sample are not evidence, and an idle interval is not a failure.
+        self.assertEqual(self.prove(sample(1, 10, 15), sample(2, 13, 18), sample(3, 13, 18),
+                                    engine='infernix')['state'], 'not-observed')
+        # A larger server cap is accepted.
+        self.assertEqual(self.prove(sample(1, 0, 0, cap=16), sample(2, 2, 20, cap=16),
+                                    engine='infernix')['decode_overlap_intervals'][0]['sequences'], 10)
+        for later in (sample(2, 12, 15, cap=2), sample(1, 12, 15), sample(0.5, 12, 15),
+                      sample(2, 9, 9), sample(2, 11, 16)):
+            with self.subTest(later=later):
+                result = self.prove(sample(1, 10, 10), later, engine='infernix')
+                self.assertEqual(result['state'], 'unknown')
+                self.assertEqual(result['decode_overlap_intervals'], [])
+        # Each snapshot is possible, but rows grew more slowly than rounds.
+        self.assertEqual(self.prove(sample(1, 10, 20), sample(2, 14, 22), engine='infernix')['state'], 'unknown')
+        # An invalid interval after a valid one discards the block.
+        result = self.prove(sample(1, 10, 10), sample(2, 12, 15), sample(3, 11, 15), engine='infernix')
+        self.assertEqual((result['state'], result['decode_overlap_intervals']), ('unknown', []))
+        mixed = [parse_observation('infernix', sample(1, 10, 10)), parse_observation('vllm', observation(2))]
+        self.assertEqual(parallel_evidence(mixed)['reason'], 'incomplete Infernix observations')
+
+    def test_infernix_rejects_an_impossible_batch_counter(self):
+        sample = {**observation(1), 'metrics': {
+            'max_concurrency': 2, 'requests_running': 2,
+            'decode_rounds_total': 3, 'decode_row_rounds_total': 7}}
+        with self.assertRaisesRegex(ValueError, 'invalid Infernix'):
+            parse_observation('infernix', sample)
+
     def test_pinned_server_wraps_the_decode_counter_in_a_single_item_list(self):
         last = observation(2, 4, 6)
         for slot in last['slots']:

@@ -111,8 +111,10 @@ from ranking. Rows whose declaration keys moved retain their measurements with a
 For a private evaluation endpoint, `eval suite run --provider-config PATH` loads a pi provider
 object (`baseUrl`, `api`, `apiKey`, `models`) for that run only; model IDs must match
 `--alias`. It is recorded in case provenance and does not modify gateway or daily-use
-configuration. Use a dummy key for private unauthenticated endpoints and never store real
-credentials in this file.
+configuration. Use a dummy key for unauthenticated endpoints. For a temporary authenticated
+endpoint at `http://127.0.0.1:PORT`, set `apiKey` to the literal `${LITELLM_TASK_KEY}` in the
+provider file and supply the one-shot credential through `AGENTIAC_SUITE_PROVIDER_KEY`.
+Real credentials belong in the process environment.
 
 `eval suite run --deadline-epoch EPOCH` avoids starting a case unless its 1800-second agent
 timeout plus 900-second grading allowance fits. Pending cases remain resumable; this option
@@ -125,6 +127,14 @@ git—never passed by the caller—and stored on the result rather than the case
 case IDs stay stable. Unreadable parts appear in `unknowns` without blocking the rest. The
 same provenance block is emitted as one JSON line per alias before its first attempt so an
 early-failing run still records its identity.
+
+The serving benchmark accepts `infernix` observations from its isolated fixture interface.
+Each observation carries the server generation and the integer metrics `max_concurrency`,
+`requests_running`, `decode_rounds_total` and `decode_row_rounds_total`. A greater increase
+in row-rounds than in rounds on one generation proves a multi-request decode batch. Waiting
+requests and simultaneous HTTP connections provide no such evidence. The fixture must read
+both decode counters from one metrics snapshot: a torn read of a serial decoder can look like a
+two-row batch.
 
 ## A24 isolated integration and soak
 

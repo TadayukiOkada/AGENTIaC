@@ -26,6 +26,7 @@ import statistics
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / 'src'))
@@ -134,6 +135,27 @@ def provider_config(spec):
 
 def evaluation_model(alias, thinking, provider=None, agent_id=None):
     return adapters.adapter(agent_id).model_for(alias, thinking=thinking, provider=provider)
+
+
+def evaluation_key(provider, environ):
+    """Supply an optional one-shot key without putting it in the case specification."""
+    key = environ.get('AGENTIAC_SUITE_PROVIDER_KEY') or 'evaluation-only'
+    if key == 'evaluation-only':
+        return key
+    refusal = 'the evaluation credential requires a loopback provider and an environment key reference'
+    url = provider.get('baseUrl')
+    # urlsplit drops tab/CR/LF before parsing, so the raw text is checked first.
+    if not isinstance(url, str) or any(c.isspace() or not c.isprintable() for c in url):
+        raise ValueError(refusal)
+    base = urlsplit(url)
+    try:
+        port = base.port
+    except ValueError:
+        raise ValueError(refusal) from None
+    if (base.scheme != 'http' or not port or base.netloc != f'127.0.0.1:{port}'
+            or provider.get('apiKey') != '${LITELLM_TASK_KEY}'):
+        raise ValueError(refusal)
+    return key
 
 
 def revision(root=ROOT):
@@ -290,7 +312,15 @@ def run(args):
         raise SystemExit(str(error))
     tasks = {name: load_task(name) for name in args.task}
     provider = json.loads(args.provider_config.read_text()) if args.provider_config else None
-    key = 'evaluation-only' if provider is not None else read_key(ROOT / 'secrets/gateway.env', 'LITELLM_TASK_KEY')
+    if provider is None:
+        key = read_key(ROOT / 'secrets/gateway.env', 'LITELLM_TASK_KEY')
+    else:
+        try:
+            key = evaluation_key(provider, os.environ)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        # The agent receives the key through its invocation; no other child process inherits it.
+        os.environ.pop('AGENTIAC_SUITE_PROVIDER_KEY', None)
     cohort = None
     initial = {alias: provenance(alias, agent_version, root=ROOT, agent=chosen.id)
                for alias in args.alias}
@@ -374,7 +404,7 @@ def run(args):
             try:
                 result = run_case(case, spec, task, key, folder)
             except Exception as error:  # infrastructure failure: recorded, not scored as a model result
-                result = {'passed': False, 'infrastructure_error': f'{type(error).__name__}: {headline(error)}'}
+                result = {'passed': False, 'infrastructure_error': f'{type(error).__name__}: {redact(headline(error), [key])}'}
             if cohort:
                 final = provenance(alias, agent_version, root=ROOT, agent=chosen.id)
                 after = attempt_receipt(alias, final)
