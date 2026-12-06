@@ -735,7 +735,9 @@ def promotion_index(root):
         manifest = spec['promotion']
         name, arms = manifest.get('id'), manifest.get('arms')
         if isinstance(name, str) and name and isinstance(arms, dict):
-            finished = _iso(row['finished']) if row['finished'] is not None else None
+            finished = row['finished']
+            if finished is not None:
+                finished = datetime.datetime.fromtimestamp(finished, datetime.timezone.utc).isoformat()
             cohorts[name].append({**dict(row), 'spec': spec, 'result': json.loads(row['result'] or '{}'),
                                   'finished': finished})
     return cohorts
