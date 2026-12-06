@@ -58,6 +58,24 @@ class BenchmarkTests(unittest.TestCase):
         evidence = first.pop('evidence_digest')
         self.assertEqual(evidence, bench.digest(first))
 
+    def test_prompt_seeds_match_across_caps_and_identify_the_cohort_policy(self):
+        with patch.object(bench, 'measure', side_effect=lambda _, e, c, block, **kw: block):
+            report = bench.benchmark(FixtureAPI(), cohort(), (1, 2, 4))
+            baseline = bench.benchmark(FixtureAPI(), cohort(), (1,))
+
+        def seeds(rows):
+            return {(row['repetition'], row['context'], row['temperature'], row['workload']): row['seed']
+                    for row in rows}
+
+        expected = seeds(baseline['results'])
+        self.assertEqual(len(set(expected.values())), len(expected))
+        for cap in (1, 2, 4):
+            self.assertEqual(seeds(row for row in report['results'] if row['concurrency'] == cap), expected)
+        parameters = report['cohort']
+        self.assertEqual(report['cohort_digest'], bench.digest(parameters))
+        self.assertNotEqual(report['cohort_digest'], bench.digest(
+            {key: value for key, value in parameters.items() if key != 'prompt_seed_policy'}))
+
     def test_fake_clock_and_missing_values_are_preserved(self):
         api = FixtureAPI()
         block = {'concurrency': 2, 'seed': 42, 'context': 512, 'workload': 'mixed'}

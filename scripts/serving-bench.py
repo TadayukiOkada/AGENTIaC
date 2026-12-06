@@ -409,15 +409,15 @@ def benchmark(fixture, cohort, concurrency, *, clock=time.monotonic):
         raise ValueError('duplicate concurrency level')
     info = fixture.describe()
     rng = random.Random(cohort.seed)
-    blocks = [{'concurrency': n, 'context': c, 'temperature': t, 'workload': w,
-               'repetition': repetition, 'seed': rng.randrange(2**32)}
-              for repetition in range(cohort.repetitions)
-              for c in cohort.contexts for t in cohort.temperatures for w in cohort.workloads
-              for n in sorted(concurrency)]
+    workloads = [{'context': c, 'temperature': t, 'workload': w,
+                  'repetition': repetition, 'seed': rng.randrange(2**32)}
+                 for repetition in range(cohort.repetitions)
+                 for c in cohort.contexts for t in cohort.temperatures for w in cohort.workloads]
+    blocks = [dict(workload, concurrency=n) for workload in workloads for n in sorted(concurrency)]
     if len(blocks) * cohort.duration_s > MAX_COHORT_SECONDS:
         raise ValueError('cohort upper duration exceeds one hour')
     rng.shuffle(blocks)
-    params = {**cohort.__dict__, 'concurrency': sorted(concurrency)}
+    params = {**cohort.__dict__, 'concurrency': sorted(concurrency), 'prompt_seed_policy': 'matched-workload-v1'}
     report = {'schema_version': SCHEMA, 'capability': info, 'cohort_digest': digest(params),
               'cohort': params,
               'results': [measure(fixture, info['engine'], cohort, block, clock=clock) for block in blocks]}
