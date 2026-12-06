@@ -142,10 +142,19 @@ def evaluation_key(provider, environ):
     key = environ.get('AGENTIAC_SUITE_PROVIDER_KEY') or 'evaluation-only'
     if key == 'evaluation-only':
         return key
-    base = urlsplit(provider.get('baseUrl', ''))
-    if (base.scheme != 'http' or base.port is None or base.netloc != f'127.0.0.1:{base.port}'
+    refusal = 'the evaluation credential requires a loopback provider and an environment key reference'
+    url = provider.get('baseUrl')
+    # urlsplit drops tab/CR/LF before parsing, so the raw text is checked first.
+    if not isinstance(url, str) or any(c.isspace() or not c.isprintable() for c in url):
+        raise ValueError(refusal)
+    base = urlsplit(url)
+    try:
+        port = base.port
+    except ValueError:
+        raise ValueError(refusal) from None
+    if (base.scheme != 'http' or not port or base.netloc != f'127.0.0.1:{port}'
             or provider.get('apiKey') != '${LITELLM_TASK_KEY}'):
-        raise ValueError('the evaluation credential requires a loopback provider and an environment key reference')
+        raise ValueError(refusal)
     return key
 
 
@@ -310,6 +319,8 @@ def run(args):
             key = evaluation_key(provider, os.environ)
         except ValueError as error:
             raise SystemExit(str(error)) from None
+        # The agent receives the key through its invocation; no other child process inherits it.
+        os.environ.pop('AGENTIAC_SUITE_PROVIDER_KEY', None)
     cohort = None
     initial = {alias: provenance(alias, agent_version, root=ROOT, agent=chosen.id)
                for alias in args.alias}
@@ -393,7 +404,7 @@ def run(args):
             try:
                 result = run_case(case, spec, task, key, folder)
             except Exception as error:  # infrastructure failure: recorded, not scored as a model result
-                result = {'passed': False, 'infrastructure_error': f'{type(error).__name__}: {headline(error)}'}
+                result = {'passed': False, 'infrastructure_error': f'{type(error).__name__}: {redact(headline(error), [key])}'}
             if cohort:
                 final = provenance(alias, agent_version, root=ROOT, agent=chosen.id)
                 after = attempt_receipt(alias, final)

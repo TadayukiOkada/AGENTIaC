@@ -49,7 +49,7 @@ def parse_observation(engine, payload):
         cap, running, rounds, row_rounds = (
             natural(engine_metrics[key]) for key in
             ('max_concurrency', 'requests_running', 'decode_rounds_total', 'decode_row_rounds_total'))
-        if not 1 <= cap <= 8 or running > cap or not rounds <= row_rounds <= cap * rounds:
+        if cap < 1 or running > cap or not rounds <= row_rounds <= cap * rounds:
             raise ValueError('invalid Infernix decode batch counters')
         return Observation(timestamp, generation, loads, None, ram, vram, (cap, running, rounds, row_rounds))
     if engine != 'llama.cpp':
@@ -104,6 +104,8 @@ def parallel_evidence(observations):
                     # At least one actual decode batch had this many rows.
                     sequences = (rows_delta + rounds_delta - 1) // rounds_delta
                     intervals.append({'start_s': before.time_s, 'end_s': after.time_s, 'sequences': sequences})
+                    # A batch between two polls can be missed by the running gauge.
+                    peak = max(peak, sequences)
     elif any(row.active is None for row in rows):
         reasons.append('engine sequence-level observations unavailable')
     else:

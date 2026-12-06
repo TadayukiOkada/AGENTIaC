@@ -132,7 +132,9 @@ The serving benchmark accepts `infernix` observations from its isolated fixture 
 Each observation carries the server generation and the integer metrics `max_concurrency`,
 `requests_running`, `decode_rounds_total` and `decode_row_rounds_total`. A greater increase
 in row-rounds than in rounds on one generation proves a multi-request decode batch. Waiting
-requests and simultaneous HTTP connections provide no such evidence.
+requests and simultaneous HTTP connections provide no such evidence. The fixture must read
+both decode counters from one metrics snapshot: a torn read of a serial decoder can look like a
+two-row batch.
 
 ## A24 isolated integration and soak
 
