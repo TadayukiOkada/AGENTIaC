@@ -17,12 +17,61 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 try:
     import load_receipt
 except ModuleNotFoundError:
     from agentiac import load_receipt
+
+_CALIBRATION_STATE = {'secret': None, 'started': False, 'last_error': None}
+
+
+def _scrub_secret(text, secret):
+    cleaned = str(text or '')
+    if secret:
+        for token in sorted({secret, json.dumps(secret), urllib.parse.quote(secret, safe='')}, key=len, reverse=True):
+            if token:
+                cleaned = cleaned.replace(token, '[redacted]')
+    return cleaned.strip()
+
+
+def _emit_calibration_event(event, detail=None, *, secret=None):
+    record = {'calibration_event': event}
+    if detail:
+        scrubbed = _scrub_secret(detail, secret)
+        if scrubbed:
+            record['detail'] = scrubbed[:512]
+    print(json.dumps(record, separators=(',', ':')), flush=True)
+
+
+@contextmanager
+def _calibration_guard():
+    _CALIBRATION_STATE['secret'] = None
+    _CALIBRATION_STATE['started'] = False
+    _CALIBRATION_STATE['last_error'] = None
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        secret = _CALIBRATION_STATE['secret']
+        event = 'failed' if _CALIBRATION_STATE['started'] else 'rejected'
+        _CALIBRATION_STATE['last_error'] = _scrub_secret(f'{type(error).__name__}: {error}', secret)
+        _emit_calibration_event(event, str(error), secret=secret)
+        raise
+    finally:
+        _CALIBRATION_STATE['secret'] = None
+        _CALIBRATION_STATE['started'] = False
+
+
+def _read_calibration_payload():
+    try:
+        payload = json.loads(sys.stdin.readline(16384))
+    except ValueError:
+        raise ValueError('invalid calibration envelope') from None
+    if isinstance(payload, dict) and isinstance(payload.get('credential'), str):
+        _CALIBRATION_STATE['secret'] = payload['credential']
+    return payload
 
 
 def gpu_used_mib():
@@ -193,24 +242,25 @@ def calibration_lease(root):
 def serve_calibration(root, raw, profile, node):
     import uuid
 
-    payload = calibration_request(json.loads(sys.stdin.readline(16384)), raw, node, time.time())
-    if hmac.compare_digest(payload['credential'], (root / 'api.key').read_text().strip()):
-        raise ValueError('calibration requires a key distinct from normal serving')
-    backend = profile['backend']
-    engine = root / 'backends' / ('llama-' + backend['revision']) / ('runtime-sm' + node['cuda_arch']) / 'llama-server'
-    if load_receipt.file_digest(engine) != payload.get('engine_digest'):
-        raise ValueError('calibration engine differs from the pinned artifact')
-    if backend.get('extra_args') or profile.get('local_model_path'):
-        raise ValueError('calibration requires a verified profile without engine flag overrides')
-    with calibration_lease(root) as directory:
-        key_path = directory / 'api.key'
-        key_path.write_text(payload['credential'])
-        key_path.chmod(0o600)
-        container = 'agentiac-calibration-' + uuid.uuid4().hex
-        isolated = dict(node, port=payload['port'])
-        argv, image = command(root, profile, isolated, node['image'], container=container,
-                              calibration={**payload, 'key_path': key_path})
-        return timed_calibration(argv, image, container, payload['expires_at'])
+    with _calibration_guard():
+        payload = calibration_request(_read_calibration_payload(), raw, node, time.time())
+        if hmac.compare_digest(payload['credential'], (root / 'api.key').read_text().strip()):
+            raise ValueError('calibration requires a key distinct from normal serving')
+        backend = profile['backend']
+        engine = root / 'backends' / ('llama-' + backend['revision']) / ('runtime-sm' + node['cuda_arch']) / 'llama-server'
+        if load_receipt.file_digest(engine) != payload.get('engine_digest'):
+            raise ValueError('calibration engine differs from the pinned artifact')
+        if backend.get('extra_args') or profile.get('local_model_path'):
+            raise ValueError('calibration requires a verified profile without engine flag overrides')
+        with calibration_lease(root) as directory:
+            key_path = directory / 'api.key'
+            key_path.write_text(payload['credential'])
+            key_path.chmod(0o600)
+            container = 'agentiac-calibration-' + uuid.uuid4().hex
+            isolated = dict(node, port=payload['port'])
+            argv, image = command(root, profile, isolated, node['image'], container=container,
+                                  calibration={**payload, 'key_path': key_path})
+            return timed_calibration(argv, image, container, payload['expires_at'])
 
 
 def calibration_memory():
@@ -242,27 +292,36 @@ def timed_calibration(argv, image, container, expires_at, *, memory_floor=None):
         departed.set()
 
     threading.Thread(target=wait_for_controller, daemon=True).start()
+    process = None
+    _CALIBRATION_STATE['started'] = True
+    _emit_calibration_event('starting')
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            while not departed.wait(0.1) and process.poll() is None and time.time() < expires_at:
-                if memory_floor is not None and calibration_memory() < memory_floor:
-                    raise RuntimeError('calibration crossed the worker memory floor')
-            if process.poll() is None:
-                subprocess.run(['docker', 'stop', '-t', '1', container], capture_output=True, timeout=5)
-            code = process.wait(timeout=5)
-            if not departed.is_set() and code:
-                raise RuntimeError(f'disposable calibration process exited ({code})')
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
+        with tempfile.TemporaryFile(mode='w+b') as stderr_stream:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_stream)
+            try:
+                while not departed.wait(0.1) and process.poll() is None and time.time() < expires_at:
+                    if memory_floor is not None and calibration_memory() < memory_floor:
+                        raise RuntimeError('calibration crossed the worker memory floor')
+                if process.poll() is None:
+                    subprocess.run(['docker', 'stop', '-t', '1', container], capture_output=True, timeout=5)
+                code = process.wait(timeout=5)
+                if not departed.is_set() and code:
+                    stderr_stream.seek(0, os.SEEK_END)
+                    stderr_stream.seek(max(0, stderr_stream.tell() - 4096))
+                    detail = _scrub_secret(stderr_stream.read(4096).decode(errors='replace'), _CALIBRATION_STATE['secret'])
+                    suffix = f': {detail[-400:]}' if detail else ''
+                    raise RuntimeError(f'disposable calibration process exited ({code}){suffix}')
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
     finally:
         subprocess.run(['docker', 'rm', '-f', container], capture_output=True, timeout=5)
         remaining = subprocess.run(['docker', 'ps', '-a', '--filter', f'name=^/{container}$', '-q'],
                                    capture_output=True, timeout=5, check=True)
         if remaining.stdout.strip():
             raise RuntimeError('disposable calibration container did not stop')
+        _emit_calibration_event('cleaned')
     return 0
 
 
@@ -329,38 +388,43 @@ def infernix_command(root, launch, manifest, payload, container, key_path):
 def serve_infernix_calibration(root):
     import uuid
 
-    raw = (root / 'backend-manifest.json').read_bytes()
-    launch = (root / 'launch-args.json').read_bytes()
-    service = json.loads((root / 'service.json').read_bytes())
-    payload = calibration_request(json.loads(sys.stdin.readline(16384)), raw, service, time.time(), launch=launch)
-    start_floor = payload.get('start_memory_bytes')
-    if (payload['max_concurrency'] != 2 or payload.get('normal_port') != service['port']
-            or type(start_floor) is not int or start_floor < payload['memory_floor_bytes']):
-        raise ValueError('invalid Infernix calibration cap, normal port or startup memory floor')
-    key = payload['credential']
-    if (not re.fullmatch(r'[A-Za-z0-9._~+/=-]{32,256}', key)
-            or hmac.compare_digest(key, (root / 'api.key').read_text().strip())):
-        raise ValueError('Infernix calibration requires a distinct TOML-safe credential')
-    with calibration_lease(root) as directory:
-        if calibration_memory() < start_floor:
-            raise RuntimeError('Infernix calibration startup memory floor is unavailable')
-        gpu = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'],
-                                      text=True, timeout=5)
-        if any(line.strip().isdigit() for line in gpu.splitlines()):
-            raise RuntimeError('Infernix calibration requires an idle GPU')
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', payload['port']))
-        key_path = directory / 'engine.toml'
-        with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
-            stream.write(f'[serve]\napi-key = "{key}"\n')
-        container = 'agentiac-calibration-' + uuid.uuid4().hex
-        argv, image = infernix_command(root, json.loads(launch), json.loads(raw), payload, container, key_path)
-        actual = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
-                                         text=True, timeout=5)
-        if actual.strip() != image:
-            raise ValueError('local Infernix image does not match the permit pin')
-        return timed_calibration(argv, image, container, payload['expires_at'],
-                                 memory_floor=payload['memory_floor_bytes'])
+    with _calibration_guard():
+        raw = (root / 'backend-manifest.json').read_bytes()
+        launch = (root / 'launch-args.json').read_bytes()
+        service = json.loads((root / 'service.json').read_bytes())
+        payload = calibration_request(_read_calibration_payload(), raw, service, time.time(), launch=launch)
+        start_floor = payload.get('start_memory_bytes')
+        if (payload['max_concurrency'] != 2 or payload.get('normal_port') != service['port']
+                or type(start_floor) is not int or start_floor < payload['memory_floor_bytes']):
+            raise ValueError('invalid Infernix calibration cap, normal port or startup memory floor')
+        key = payload['credential']
+        if (not re.fullmatch(r'[A-Za-z0-9._~+/=-]{32,256}', key)
+                or hmac.compare_digest(key, (root / 'api.key').read_text().strip())):
+            raise ValueError('Infernix calibration requires a distinct TOML-safe credential')
+        with calibration_lease(root) as directory:
+            if calibration_memory() < start_floor:
+                raise RuntimeError('Infernix calibration startup memory floor is unavailable')
+            gpu = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'],
+                                          text=True, timeout=5)
+            if any(line.strip().isdigit() for line in gpu.splitlines()):
+                raise RuntimeError('Infernix calibration requires an idle GPU')
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    probe.bind(('127.0.0.1', payload['port']))
+                except OSError as error:
+                    raise RuntimeError(f"Infernix calibration port {payload['port']} is already in use") from error
+            key_path = directory / 'engine.toml'
+            with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+                stream.write(f'[serve]\napi-key = "{key}"\n')
+            container = 'agentiac-calibration-' + uuid.uuid4().hex
+            argv, image = infernix_command(root, json.loads(launch), json.loads(raw), payload, container, key_path)
+            actual = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                                             text=True, timeout=5)
+            if actual.strip() != image:
+                raise ValueError('local Infernix image does not match the permit pin')
+            return timed_calibration(argv, image, container, payload['expires_at'],
+                                     memory_floor=payload['memory_floor_bytes'])
 
 
 def main():
@@ -375,15 +439,31 @@ def main():
                                               'http://127.0.0.1:<gateway_port> (D8.2)')
     args = parser.parse_args()
     if args.calibrate_infernix:
-        return serve_infernix_calibration(args.root)
+        _CALIBRATION_STATE['last_error'] = None
+        try:
+            return serve_infernix_calibration(args.root)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(_CALIBRATION_STATE['last_error'] or f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            return 1
     if not (args.check or args.calibrate) and not (args.cors_origin and args.container):
         parser.error('--cors-origin and --container are required to serve (infra/templates/inference.service.j2 passes them)')
+    if args.calibrate:
+        _CALIBRATION_STATE['last_error'] = None
+        try:
+            root = args.root
+            manifest_bytes = (root / 'active-profile.json').read_bytes()
+            p = json.loads(manifest_bytes)
+            node = json.loads((root / 'node.json').read_text())
+            return serve_calibration(root, manifest_bytes, p, node)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            if not _CALIBRATION_STATE['last_error']:
+                _emit_calibration_event('rejected', str(error))
+            print(_CALIBRATION_STATE['last_error'] or f'{type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            return 1
     root = args.root
     manifest_bytes = (root / 'active-profile.json').read_bytes()
     p = json.loads(manifest_bytes)
     node = json.loads((root / 'node.json').read_text())
-    if args.calibrate:
-        return serve_calibration(root, manifest_bytes, p, node)
     try:
         argv, image = command(root, p, node, node['image'], cors_origin=args.cors_origin, container=args.container)
     except (RuntimeError, ValueError) as error:

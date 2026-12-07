@@ -36,8 +36,10 @@ import shutil
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import yaml
@@ -989,6 +991,44 @@ def calibration_target(name, host, claim, permit):
             'model': backend, 'normal_port': service['port'], 'start_memory_bytes': floor * 1024**3}
 
 
+def _scrub_calibration_text(text, credential, *, tail=False):
+    cleaned = str(text or '')
+    if credential:
+        for token in sorted({credential, json.dumps(credential), urllib.parse.quote(credential, safe='')},
+                            key=len, reverse=True):
+            if token:
+                cleaned = cleaned.replace(token, '[redacted]')
+    normalized = ' '.join(cleaned.split())
+    return normalized[-512:] if tail else normalized[:512]
+
+
+def _parse_calibration_events(stdout_text, credential):
+    started = False
+    cleaned = False
+    rejected = False
+    detail = ''
+    for line in stdout_text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get('calibration_event'), str):
+            continue
+        kind = event['calibration_event']
+        message = _scrub_calibration_text(event.get('detail', ''), credential)
+        if kind == 'starting':
+            started = True
+            cleaned = False
+        elif kind == 'cleaned' and started:
+            cleaned = True
+        elif kind == 'rejected' and not started:
+            rejected = True
+            detail = message or detail
+        elif kind == 'failed':
+            detail = message or detail
+    return {'started': started, 'cleaned': cleaned, 'rejected': rejected, 'detail': detail}
+
+
 @contextlib.contextmanager
 def calibration_session(name, permit, credential, concurrency, local_port, claim_revision):
     """Hold the remote one-shot process open through the SSH input channel."""
@@ -1019,8 +1059,10 @@ def calibration_session(name, permit, credential, concurrency, local_port, claim
                    shlex.join(['/usr/bin/python3', script, target['mode'], target['root']])]
         owner.begin()
         owner.failed()
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, text=True) as session:
+        with (tempfile.TemporaryFile(mode='w+b') as stdout_file,
+              tempfile.TemporaryFile(mode='w+b') as stderr_file,
+              subprocess.Popen(command, stdin=subprocess.PIPE, stdout=stdout_file,
+                               stderr=stderr_file, text=True) as session):
             try:
                 session.stdin.write(json.dumps(payload) + '\n')
                 session.stdin.flush()
@@ -1037,10 +1079,28 @@ def calibration_session(name, permit, credential, concurrency, local_port, claim
                     except subprocess.TimeoutExpired:
                         session.kill()
                         session.wait()
+                stdout_file.seek(0)
+                stderr_file.seek(0, os.SEEK_END)
+                stderr_file.seek(max(0, stderr_file.tell() - 16384))
+                stdout_text = stdout_file.read(16384).decode(errors='replace')
+                stderr_text = _scrub_calibration_text(
+                    stderr_file.read(16384).decode(errors='replace'), credential, tail=True)
+                events = _parse_calibration_events(stdout_text, credential)
+                detail = events['detail'] or stderr_text
+                suffix = f': {detail}' if detail else ''
                 if session.returncode == 0:
                     owner.succeeded()
+                elif events['rejected'] and not events['started']:
+                    owner.failed(session.returncode)
+                    owner.settled()
+                    raise RuntimeError(f'remote calibration startup rejected{suffix}')
+                elif events['started'] and events['cleaned']:
+                    owner.failed(session.returncode)
+                    owner.settled()
+                    raise RuntimeError(f'remote calibration failed after container start (cleanup confirmed){suffix}')
                 else:
-                    raise RuntimeError('remote calibration cleanup could not be confirmed')
+                    owner.failed(session.returncode)
+                    raise RuntimeError(f'remote calibration cleanup could not be confirmed{suffix}')
 
 
 def main():

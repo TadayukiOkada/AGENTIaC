@@ -492,3 +492,287 @@ class InfernixCalibrationTests(unittest.TestCase):
         self.assertEqual(sorted(row['completed'] for row in report['results']), [1, 2])
         self.assertEqual(len(calls), 3)
         self.assertEqual(len({call['messages'][0]['content'] for call in calls}), 2)
+
+
+class CalibrationSessionDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('calibration_launcher', bench.CODE / 'scripts/serve-profile.py')
+        self.launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.launcher)
+        spec_borrow = importlib.util.spec_from_file_location('borrow_diag', bench.CODE / 'scripts/borrow.py')
+        self.borrow = importlib.util.module_from_spec(spec_borrow)
+        spec_borrow.loader.exec_module(self.borrow)
+        self.image = 'sha256:' + 'a' * 64
+        self.model = 'infernix-test-model'
+        self.manifest = {'id': self.model, 'image': {'id': self.image}, 'context': 4096,
+                         'engine': {'repository': 'https://example.invalid/Infernix-dgx-spark-gb10'},
+                         'workers': {'dedicated': {'slots': 1, 'service': {
+                             'unit': f'{self.borrow.PREFIX}-fixture', 'root': '/srv/fixture-service',
+                             'port': 18091, 'worker': 'container-service-worker.py'}}}}
+        self.config = '/run/fixture/engine.toml'
+        self.launch = ['docker', 'run', '-d', '--rm', '--name', 'normal-service', '--network', 'host',
+                       '--cap-drop', 'ALL', '--mount',
+                       f'type=bind,source=/srv/fixture-service/engine.toml,target={self.config},readonly',
+                       self.image, 'infernix-serve', '/model/weights', '--host', '127.0.0.1', '--port', '18091',
+                       '--config', self.config, '--max-concurrency', '1', '--model-id', self.model,
+                       '--max-context', '4096']
+
+    def test_infernix_port_probe_allows_time_wait_and_rejects_active_listeners(self):
+        import http.server
+        import socket
+        import threading
+        import urllib.request
+
+        class QuietHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), QuietHandler)
+        time_wait_port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f'http://127.0.0.1:{time_wait_port}/metrics', timeout=2) as response:
+                self.assertEqual(response.read(), b'ok')
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = json.dumps(self.manifest).encode()
+            launch = json.dumps([arg.replace('/srv/fixture-service', str(root)) for arg in self.launch]).encode()
+            (root / 'backend-manifest.json').write_bytes(raw)
+            (root / 'launch-args.json').write_bytes(launch)
+            (root / 'service.json').write_text('{"port": 18091}')
+            (root / 'api.key').write_text('normal-serving-key')
+
+            def make_payload(port):
+                return json.dumps({
+                    'normal_port': 18091, 'port': port, 'concurrency': 2, 'engine_digest': self.image[7:],
+                    'credential': KEY, 'credential_digest': hashlib.sha256(KEY.encode()).hexdigest(),
+                    'profile_digest': hashlib.sha256(raw + b'\0' + launch).hexdigest(), 'issued_at': 100,
+                    'expires_at': 120, 'max_concurrency': 2, 'memory_floor_bytes': 1, 'start_memory_bytes': 2,
+                }) + '\n'
+
+            with patch.object(self.launcher.time, 'time', return_value=101), \
+                    patch.object(self.launcher, 'calibration_memory', return_value=2), \
+                    patch.object(self.launcher, 'timed_calibration', return_value=0) as timed, \
+                    patch.object(self.launcher.subprocess, 'check_output', side_effect=['', self.image]):
+                with patch.object(self.launcher.sys, 'stdin', io.StringIO(make_payload(time_wait_port))):
+                    self.assertEqual(self.launcher.serve_infernix_calibration(root), 0)
+                timed.assert_called_once()
+
+            for bind_addr in ('127.0.0.1', '0.0.0.0'):
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((bind_addr, 0))
+                listener.listen(1)
+                busy_port = listener.getsockname()[1]
+                try:
+                    with patch.object(self.launcher.time, 'time', return_value=101), \
+                            patch.object(self.launcher, 'calibration_memory', return_value=2), \
+                            patch.object(self.launcher, 'timed_calibration', return_value=0) as timed, \
+                            patch.object(self.launcher.subprocess, 'check_output', return_value=''):
+                        with patch.object(self.launcher.sys, 'stdin', io.StringIO(make_payload(busy_port))):
+                            with self.assertRaisesRegex(RuntimeError, 'already in use'):
+                                self.launcher.serve_infernix_calibration(root)
+                        timed.assert_not_called()
+                finally:
+                    listener.close()
+
+    def _build_session_fixture(self, base_dir, calibration_port):
+        import os
+        import subprocess
+        import sys
+
+        site = base_dir / 'site'
+        worker = base_dir / 'worker'
+        bin_dir = base_dir / 'bin'
+        for sub in ('backends', 'gateway', 'infra', 'artifacts/locks'):
+            (site / sub).mkdir(parents=True, exist_ok=True)
+        worker.mkdir(parents=True, exist_ok=True)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+
+        manifest = json.loads(json.dumps(self.manifest))
+        manifest['workers']['dedicated']['service']['root'] = str(worker)
+        launch = [arg.replace('/srv/fixture-service', str(worker)) for arg in self.launch]
+        raw = json.dumps(manifest).encode()
+        launch_bytes = json.dumps(launch).encode()
+
+        (site / 'backends' / f'{self.model}.json').write_bytes(raw)
+        (site / 'backends' / f'{self.model}.launch.json').write_bytes(launch_bytes)
+        (site / 'gateway/targets.json').write_text('{"targets":{}}')
+        (site / 'gateway/config.yaml').write_text('model_list: []\n')
+        (site / 'infra/inventory.yml').write_text('all:\n  vars:\n    ansible_user: fixture\n  children:\n    workers:\n      hosts: {}\n')
+
+        (worker / 'backend-manifest.json').write_bytes(raw)
+        (worker / 'launch-args.json').write_bytes(launch_bytes)
+        (worker / 'service.json').write_text('{"port": 18091}')
+        (worker / 'api.key').write_text('normal-serving-key')
+
+        docker_log = base_dir / 'docker.log'
+        nvidia_smi = bin_dir / 'nvidia-smi'
+        nvidia_smi.write_text('#!/usr/bin/env bash\nexit 0\n')
+        nvidia_smi.chmod(0o755)
+
+        docker = bin_dir / 'docker'
+        docker.write_text(
+            f'#!{sys.executable}\n'
+            'import json, os, sys\n'
+            'log_path = os.environ["FIXTURE_DOCKER_LOG"]\n'
+            'with open(log_path, "a") as fh:\n'
+            '    fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            'mode = os.environ.get("FIXTURE_DOCKER_MODE", "ok")\n'
+            'args = sys.argv[1:]\n'
+            'if args[:2] == ["image", "inspect"]:\n'
+            f'    print("{self.image}")\n'
+            '    sys.exit(0)\n'
+            'if args and args[0] == "run":\n'
+            '    if mode in ("fail_cleaned", "fail_unconfirmed"):\n'
+            '        secret = os.environ["FIXTURE_SECRET"]\n'
+            '        sys.stderr.write("startup-filler-line\\n" * 260)\n'
+            '        sys.stderr.write(f"container error secret={secret} json={json.dumps(secret)}\\n")\n'
+            '        sys.stderr.flush()\n'
+            '        sys.exit(17)\n'
+            '    sys.stdin.read()\n'
+            '    sys.exit(0)\n'
+            'if args[:2] == ["ps", "-a"] and mode == "fail_unconfirmed":\n'
+            '    print("deadbeef1234")\n'
+            'sys.exit(0)\n'
+        )
+        docker.chmod(0o755)
+
+        host = {'borrowed': True, 'calibration_dedicated': True, 'calibration_backend': self.model,
+                'ansible_host': 'dedicated.invalid', 'ansible_user': 'fixture',
+                'calibration_port': calibration_port, 'backend_port': 18091, 'tunnel_port': 18092,
+                'calibration_start_memory_gib': 1}
+        claim = {'backend': self.model, 'claimed_at': 'claim-revision', 'context': 4096}
+        permit = SimpleNamespace(
+            endpoint='dedicated', max_concurrency=2,
+            profile_digest=hashlib.sha256(raw + b'\0' + launch_bytes).hexdigest(),
+            credential_digest=hashlib.sha256(KEY.encode()).hexdigest(),
+            issued_at=bench.time.time() - 5, expires_at=bench.time.time() + 120,
+            memory_floor_bytes=1,
+        )
+        real_popen = subprocess.Popen
+        real_check_output = self.launcher.subprocess.check_output
+
+        def fake_on_host(_host, argv, **_kwargs):
+            if argv and argv[0] == 'sha256sum':
+                digest = hashlib.sha256((bench.CODE / 'scripts/serve-profile.py').read_bytes()).hexdigest()
+                return SimpleNamespace(returncode=0, stdout=f'{digest}  {worker}/calibration-launcher.py\n', stderr='')
+            if argv and argv[0] == 'systemctl':
+                return SimpleNamespace(returncode=0, stdout='inactive\n', stderr='')
+            raise AssertionError(f'unexpected on_host call: {argv}')
+
+        def popen_local(command, **kwargs):
+            self.assertEqual(command[0], 'ssh')
+            env = {**os.environ,
+                   'PATH': f'{bin_dir}:' + os.environ.get('PATH', ''),
+                   'FIXTURE_DOCKER_LOG': str(docker_log),
+                   'FIXTURE_SECRET': KEY}
+            return real_popen(
+                [sys.executable, str(bench.CODE / 'scripts/serve-profile.py'), '--calibrate-infernix', str(worker)],
+                env=env, **kwargs,
+            )
+
+        return site, host, claim, permit, docker_log, fake_on_host, popen_local, real_check_output
+
+    def test_calibration_session_distinguishes_startup_rejection_confirmed_cleanup_and_uncertain(self):
+        import os
+        import socket
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+            probe.close()
+
+            site, host, claim, permit, docker_log, fake_on_host, popen_local, _ = self._build_session_fixture(base, port)
+            journal = site / 'artifacts/locks/journal.jsonl'
+            intent = site / 'artifacts/locks/intent.json'
+
+            with patch.object(self.borrow, 'ROOT', site), \
+                    patch.object(self.borrow, 'hosts', return_value={'dedicated': host}), \
+                    patch.object(self.borrow.claims, 'read', return_value=claim), \
+                    patch.object(self.borrow, 'on_host', side_effect=fake_on_host), \
+                    patch.object(self.borrow.subprocess, 'Popen', side_effect=popen_local):
+                # (a) Two-block handoff: Block 1 succeeds, Block 2 is rejected pre-launch (occupied port).
+                with patch.dict(os.environ, {'FIXTURE_DOCKER_MODE': 'ok'}):
+                    with self.borrow.calibration_session('dedicated', permit, KEY, 1, 18999, 'claim-revision'):
+                        pass
+                block1_calls = [json.loads(line) for line in docker_log.read_text().splitlines()]
+                self.assertEqual(sum(1 for args in block1_calls if args[0] == 'run'), 1)
+                self.assertFalse(intent.exists())
+                self.assertEqual(json.loads(journal.read_text().splitlines()[-1])['outcome'], 'succeeded')
+
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.bind(('127.0.0.1', port))
+                listener.listen(1)
+                try:
+                    with patch.dict(os.environ, {'FIXTURE_DOCKER_MODE': 'ok'}):
+                        with self.assertRaises(RuntimeError) as rejected_ctx:
+                            with self.borrow.calibration_session('dedicated', permit, KEY, 2, 18999, 'claim-revision'):
+                                pass
+                    self.assertRegex(str(rejected_ctx.exception), r'remote calibration startup rejected: .*already in use')
+                    self.assertNotIn(KEY, str(rejected_ctx.exception))
+                    all_calls = [json.loads(line) for line in docker_log.read_text().splitlines()]
+                    self.assertEqual(sum(1 for args in all_calls if args[0] == 'run'), 1)
+                    self.assertEqual(json.loads(journal.read_text().splitlines()[-1])['outcome'], 'failed')
+                    self.assertFalse(intent.exists())
+                finally:
+                    listener.close()
+
+                # (b) Post-start container failure with confirmed cleanup and credential scrubbing.
+                with patch.dict(os.environ, {'FIXTURE_DOCKER_MODE': 'fail_cleaned'}):
+                    with self.assertRaises(RuntimeError) as cleaned_ctx:
+                        with self.borrow.calibration_session('dedicated', permit, KEY, 2, 18999, 'claim-revision') as session:
+                            session.wait(timeout=5)
+                self.assertRegex(
+                    str(cleaned_ctx.exception),
+                    r'remote calibration failed after container start \(cleanup confirmed\): .*disposable calibration process exited \(17\)',
+                )
+                self.assertIn('[redacted]', str(cleaned_ctx.exception))
+                self.assertNotIn(KEY, str(cleaned_ctx.exception))
+                self.assertEqual(json.loads(journal.read_text().splitlines()[-1])['outcome'], 'failed')
+                self.assertFalse(intent.exists())
+
+                # (c) Post-start unconfirmed cleanup preserves intent.json with outcome=uncertain.
+                with patch.dict(os.environ, {'FIXTURE_DOCKER_MODE': 'fail_unconfirmed'}):
+                    with self.assertRaises(RuntimeError) as uncertain_ctx:
+                        with self.borrow.calibration_session('dedicated', permit, KEY, 2, 18999, 'claim-revision') as session:
+                            session.wait(timeout=5)
+                self.assertRegex(str(uncertain_ctx.exception), r'remote calibration cleanup could not be confirmed')
+                self.assertNotIn(KEY, str(uncertain_ctx.exception))
+                self.assertEqual(json.loads(journal.read_text().splitlines()[-1])['outcome'], 'uncertain')
+                self.assertTrue(intent.exists())
+                self.assertNotIn(KEY, intent.read_text())
+                self.assertNotIn(KEY, journal.read_text())
+
+    def test_malformed_calibration_stdin_never_echoes_credential(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'backend-manifest.json').write_text('{}')
+            (root / 'launch-args.json').write_text('[]')
+            (root / 'service.json').write_text('{"port": 18091}')
+            result = subprocess.run(
+                [sys.executable, str(bench.CODE / 'scripts/serve-profile.py'), '--calibrate-infernix', str(root)],
+                input=f'{{"credential": "{KEY}", bad json\n',
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(KEY, result.stdout)
+            self.assertNotIn(KEY, result.stderr)
+            self.assertIn('"calibration_event":"rejected"', result.stdout)
