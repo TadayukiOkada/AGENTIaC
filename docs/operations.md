@@ -355,7 +355,9 @@ memory minimum at or above the permit's ongoing worker memory floor.
 With the exact permit approved and issued, set `AGENTIAC_CALIBRATION_REMOTE=1`
 and run `scripts/serving-bench.py --remote-worker WORKER --permit-digest DIGEST
 --concurrency 1,2 --config COHORT --out REPORT` using the Site's Core Python
-environment. Leave time for startup and teardown within the permit. Both caps
+environment. Set the optional cohort `startup_s` (up to 300 seconds) separately
+from the measured request budget `duration_s`. The runner checks that all
+blocks, including startup and teardown, fit the remaining permit. Both caps
 use the same pinned launch and matched synthetic chat inputs. The report
 contains streaming latency and Infernix decode-batch observations. The worker
 enforces its memory floor, and host memory telemetry can be collected separately

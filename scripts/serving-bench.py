@@ -49,18 +49,20 @@ class Cohort:
     workloads: tuple[str, ...]
     sample_s: float
     duration_s: float
+    startup_s: float | None = None
 
     @classmethod
     def parse(cls, value):
         configuration = cls(value['seed'], value['repetitions'], tuple(value['contexts']),
                             tuple(value['temperatures']), tuple(value['workloads']),
-                            value.get('sample_s', 0.05), value.get('duration_s', 60))
+                            value.get('sample_s', 0.05), value.get('duration_s', 60), value.get('startup_s'))
         if (not 0 <= natural(configuration.seed) <= 2**32 - 1
                 or not 1 <= natural(configuration.repetitions) <= 10
                 or not configuration.contexts or len(configuration.contexts) > 8
                 or any(not 1 <= natural(n) <= 131072 for n in configuration.contexts)
                 or not configuration.temperatures or set(configuration.temperatures) - {'cold', 'warm'}
                 or not configuration.workloads or set(configuration.workloads) - {'uniform', 'mixed'}
+                or (configuration.startup_s is not None and not 0 < finite(configuration.startup_s) <= 300)
                 or not 0.01 <= finite(configuration.sample_s) <= finite(configuration.duration_s) <= 120):
             raise ValueError('invalid fixture cohort bounds')
         for values in (configuration.contexts, configuration.temperatures, configuration.workloads):
@@ -347,7 +349,7 @@ def _metrics(cases, observations, elapsed):
 
 
 def measure(fixture, engine, cohort, block, *, clock=time.monotonic):
-    fixture.reset(block, cohort.duration_s)
+    fixture.reset(block, cohort.startup_s if cohort.startup_s is not None else cohort.duration_s)
     stop = Event()
     start_requests = Event()
     observations = []
@@ -414,10 +416,13 @@ def benchmark(fixture, cohort, concurrency, *, clock=time.monotonic):
                  for repetition in range(cohort.repetitions)
                  for c in cohort.contexts for t in cohort.temperatures for w in cohort.workloads]
     blocks = [dict(workload, concurrency=n) for workload in workloads for n in sorted(concurrency)]
-    if len(blocks) * cohort.duration_s > MAX_COHORT_SECONDS:
+    block_budget = cohort.duration_s + (cohort.startup_s or 0)
+    if len(blocks) * block_budget > MAX_COHORT_SECONDS:
         raise ValueError('cohort upper duration exceeds one hour')
     rng.shuffle(blocks)
     params = {**cohort.__dict__, 'concurrency': sorted(concurrency), 'prompt_seed_policy': 'matched-workload-v1'}
+    if params['startup_s'] is None:
+        del params['startup_s']
     report = {'schema_version': SCHEMA, 'capability': info, 'cohort_digest': digest(params),
               'cohort': params,
               'results': [measure(fixture, info['engine'], cohort, block, clock=clock) for block in blocks]}
@@ -582,6 +587,13 @@ def run_permitted(reference, permit, credential, store, cohort, concurrency):
     with calibration_lock(store, local.endpoint) as lock:
         reference.permit_lock_fd = lock
         started = time.time()
+        if reference.describe()['engine'] == 'infernix':
+            blocks = (len(cohort.contexts) * len(cohort.temperatures) * len(cohort.workloads)
+                      * cohort.repetitions * len(concurrency))
+            # Allow the SSH cleanup waits after each block as well as startup and measurement.
+            block_budget = (cohort.startup_s or cohort.duration_s) + cohort.duration_s + 10
+            if blocks * block_budget >= permit.expires_at - started:
+                raise ValueError('Infernix cohort does not fit the remaining permit window')
         try:
             report = benchmark(local, cohort, concurrency)
             local.check(max(concurrency))

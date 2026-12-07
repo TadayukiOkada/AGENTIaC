@@ -444,6 +444,10 @@ class InfernixCalibrationTests(unittest.TestCase):
             with patch.object(reference, 'reset', side_effect=reset), patch.object(reference, 'close') as close, \
                     patch.object(reference, 'infernix_metrics', side_effect=metrics), \
                     patch.object(reference, '_open', side_effect=open_chat):
+                oversized = bench.Cohort.parse({**cohort.__dict__, 'startup_s': 120})
+                with self.assertRaisesRegex(ValueError, 'remaining permit window'):
+                    bench.run_permitted(reference, permit, KEY, store, oversized, (1, 2))
+                self.assertFalse(calls)
                 report = bench.run_permitted(reference, permit, KEY, store, cohort, (1, 2))
             close.assert_called_once()
             registered = store.register_calibration(plan.digest, report, credential=KEY)

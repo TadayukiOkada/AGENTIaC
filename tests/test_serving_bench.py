@@ -88,6 +88,19 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(report['stats']['prefill_tok_s']['p95'], 0.0)
         self.assertIsNone(report['stats']['vram_peak_bytes'])
 
+    def test_startup_budget_is_separate_from_the_request_budget(self):
+        fixture = FixtureAPI()
+        paired = cohort(contexts=[256], temperatures=['cold'], workloads=['uniform'],
+                        repetitions=1, startup_s=220, duration_s=1)
+        with patch.object(fixture, 'reset', wraps=fixture.reset) as reset, \
+                patch.object(fixture, 'request', wraps=fixture.request) as request:
+            report = bench.benchmark(fixture, paired, (1, 2))
+        self.assertEqual([call.args[1] for call in reset.call_args_list], [220, 220])
+        self.assertEqual([call.args[1] for call in request.call_args_list], [1, 1, 1])
+        self.assertEqual(report['cohort']['startup_s'], 220)
+        with self.assertRaisesRegex(ValueError, 'cohort bounds'):
+            cohort(startup_s=301)
+
     def test_request_error_invalidates_evidence(self):
         api = FixtureAPI()
         with patch.object(api, 'request', side_effect=TimeoutError):
