@@ -315,7 +315,8 @@ def infernix_command(root, launch, manifest, payload, container, key_path):
     old_mount = f'type=bind,source={root / Path(config).name},target={config},readonly'
     if options.count(('--mount', old_mount)) != 1:
         raise ValueError('expected a read-only Infernix credential mount')
-    runtime = ['docker', 'run', '--rm', '--name', container, '--label', 'io.agent-infra.calibration=infernix']
+    runtime = ['docker', 'run', '--rm', '--pull', 'never', '--name', container,
+               '--label', 'io.agent-infra.calibration=infernix']
     for option, value in options:
         if option in {'--name', '--label'}:
             continue
@@ -354,6 +355,10 @@ def serve_infernix_calibration(root):
             stream.write(f'[serve]\napi-key = "{key}"\n')
         container = 'agentiac-calibration-' + uuid.uuid4().hex
         argv, image = infernix_command(root, json.loads(launch), json.loads(raw), payload, container, key_path)
+        actual = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                                         text=True, timeout=5)
+        if actual.strip() != image:
+            raise ValueError('local Infernix image does not match the permit pin')
         return timed_calibration(argv, image, container, payload['expires_at'],
                                  memory_floor=payload['memory_floor_bytes'])
 

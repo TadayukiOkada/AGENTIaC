@@ -280,6 +280,7 @@ class InfernixCalibrationTests(unittest.TestCase):
             self.assertEqual(image, self.image)
             self.assertNotIn('-d', command)
             self.assertNotIn('normal-service', command)
+            self.assertEqual(command[command.index('--pull') + 1], 'never')
             self.assertIn(f'type=bind,source={key_path},target={self.config},readonly', command)
             self.assertEqual(command[command.index('--port') + 1], '18090')
             self.assertEqual(command[command.index('--max-concurrency') + 1], str(cap))
@@ -304,6 +305,42 @@ class InfernixCalibrationTests(unittest.TestCase):
         for now, arguments in ((101, launch + b' '), (120, launch)):
             with self.assertRaisesRegex(ValueError, 'outside the approved envelope'):
                 self.launcher.calibration_request(payload, raw, {'port': 18091}, now, launch=arguments)
+
+    def test_worker_uses_a_private_one_shot_config_and_requires_the_local_image_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = json.dumps(self.manifest).encode()
+            launch = json.dumps([arg.replace(str(self.root), str(root)) for arg in self.launch]).encode()
+            (root / 'backend-manifest.json').write_bytes(raw)
+            (root / 'launch-args.json').write_bytes(launch)
+            (root / 'service.json').write_text('{"port": 18091}')
+            (root / 'api.key').write_text('normal-serving-key')
+            payload = {**self.payload, 'credential': KEY, 'credential_digest': hashlib.sha256(KEY.encode()).hexdigest(),
+                       'profile_digest': hashlib.sha256(raw + b'\0' + launch).hexdigest(), 'issued_at': 100,
+                       'expires_at': 120, 'max_concurrency': 2, 'memory_floor_bytes': 1, 'start_memory_bytes': 2}
+
+            def run(argv, image, container, expires_at, *, memory_floor):
+                key_path, = root.glob('.calibration-*/engine.toml')
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(key_path.read_text(), f'[serve]\napi-key = "{KEY}"\n')
+                self.assertNotIn(KEY, ' '.join(argv))
+                self.assertEqual((image, expires_at, memory_floor), (self.image, 120, 1))
+                return 0
+
+            with patch.object(self.launcher.time, 'time', return_value=101), \
+                    patch.object(self.launcher, 'calibration_memory', return_value=2), \
+                    patch.object(self.launcher.socket, 'socket'), \
+                    patch.object(self.launcher, 'timed_calibration', side_effect=run) as timed, \
+                    patch.object(self.launcher.subprocess, 'check_output',
+                                 side_effect=['', 'sha256:' + 'b' * 64, '', self.image]):
+                with patch.object(self.launcher.sys, 'stdin', io.StringIO(json.dumps(payload) + '\n')):
+                    with self.assertRaisesRegex(ValueError, 'does not match the permit pin'):
+                        self.launcher.serve_infernix_calibration(root)
+                timed.assert_not_called()
+                with patch.object(self.launcher.sys, 'stdin', io.StringIO(json.dumps(payload) + '\n')):
+                    self.assertEqual(self.launcher.serve_infernix_calibration(root), 0)
+            self.assertEqual(list(root.glob('.calibration-*/engine.toml')), [])
+            self.assertEqual((root / 'api.key').read_text(), 'normal-serving-key')
 
     def test_worker_selection_pins_the_claim_and_rejects_normal_gateway_transport(self):
         spec = importlib.util.spec_from_file_location('borrow_calibration', bench.CODE / 'scripts/borrow.py')
