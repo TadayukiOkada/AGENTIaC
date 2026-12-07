@@ -334,3 +334,32 @@ workload.
 The A21 discovery, evaluation, promotion and rollback plans are review-only records.
 A Dashboard apply request records an intent and needs a separately authorized CLI apply.
 See [the isolated rehearsal](testing.md#a24-isolated-integration-and-soak) for fixture commands.
+
+### Dedicated Infernix calibration
+
+Set `calibration_dedicated: true`, a separate `calibration_port`, the exact
+`calibration_backend` manifest name and `calibration_start_memory_gib` in the
+dedicated borrowed worker's inventory. Use a worker with no normal gateway
+transport or route target. Prepare and claim the cap-1 container service with
+its full manifest context so the claim installs the launcher. Before measuring,
+verify the normal front and backend unit are inactive in the approved window.
+Keep the claim record and cap-1 launch files for restoration.
+
+The permit profile digest is SHA-256 of the exact backend manifest bytes, one
+NUL byte and the exact launch-argument file bytes in that order. The image must
+be pinned by local image ID, and the image needs `/bin/sh`, `date` and
+`/usr/bin/timeout` for its in-container expiry. The permit uses cap 2 and a
+distinct one-shot key supplied through `AGENTIAC_CALIBRATION_KEY`. Set the startup
+memory minimum at or above the permit's ongoing worker memory floor.
+
+With the exact permit approved and issued, set `AGENTIAC_CALIBRATION_REMOTE=1`
+and run `scripts/serving-bench.py --remote-worker WORKER --permit-digest DIGEST
+--concurrency 1,2 --config COHORT --out REPORT` using the Site's Core Python
+environment. Leave time for startup and teardown within the permit. Both caps
+use the same pinned launch and matched synthetic chat inputs. The report
+contains streaming latency and Infernix decode-batch observations. The worker
+enforces its memory floor, and host memory telemetry can be collected separately
+for review. Confirm the disposable container and SSH forward have stopped.
+Register the signed report with `agentiac ops plan register-calibration DIGEST
+REPORT`. Restore the approved cap-1 front using the retained claim. Run the
+scored workload and evaluate SLOs before preparing a separate adoption decision.

@@ -117,7 +117,8 @@ def other_serving_units(host, unit, name=None):
 
 # What a claim writes into a declared service's root: a secret file may not take one of these names.
 SERVICE_FILES = {'api.key', 'service.json', 'launch-args.json', 'backend-manifest.json', 'worker.py', 'status.json',
-                 'status.json.tmp', 'load_receipt.py', 'load-receipt.json', 'memory.jsonl', 'trial-watch.py', 'watch', 'manifest.json', 'ondemand'}
+                 'status.json.tmp', 'load_receipt.py', 'load-receipt.json', 'memory.jsonl', 'trial-watch.py', 'watch',
+                 'manifest.json', 'ondemand', 'calibration-launcher.py'}
 
 
 def service_spec(manifest, name):
@@ -559,6 +560,8 @@ def prepare_backend(name, host, config, backend=None):
                 facts['deploy_epoch'] = host['managed_epoch']
             if not failed:
                 failed = put(host, CODE / 'src/agentiac/load_receipt.py', f'{root}/load_receipt.py')
+            if not failed and host.get('calibration_dedicated') is True and host.get('calibration_backend') == backend:
+                failed = put(host, CODE / 'scripts/serve-profile.py', f'{root}/calibration-launcher.py')
         facts = json.dumps(facts, indent=2) + '\n'
         if not failed:
             failed = on_host(host, [f'umask 077 && cat > {root}/service.json'], input=facts).returncode
@@ -927,38 +930,79 @@ def calibration_host(name, permit):
     host = hosts().get(name)
     claim = claims.read(ROOT, name) if host and host.get('borrowed') else None
     if (not host or host.get('calibration_dedicated') is not True or not host.get('borrowed') or not claim
-            or host.get('ansible_connection') == 'local' or serves_strata(host) or serves_tensorfold(name, host, None)
+            or host.get('ansible_connection') == 'local'
             or permit.endpoint != name or not claim.get('claimed_at')
-            or claim.get('backend') != host.get('default_profile')):
-        raise ValueError('calibration requires an explicitly dedicated llama.cpp worker and a matching claim')
+            or not claim.get('backend')
+            or claim['backend'] != host.get('calibration_backend', host.get('default_profile'))):
+        raise ValueError('calibration requires an explicitly dedicated worker and a matching claim')
+    if ('calibration_backend' not in host and
+            (serves_strata(host) or serves_tensorfold(name, host, None))):
+        raise ValueError('llama.cpp calibration requires a matching llama.cpp worker')
     routes = json.loads(route.ROUTES.read_text())
     if any(spec.get('node') == name for spec in routes['targets'].values()):
         raise ValueError('dedicated calibration worker is still declared as a normal route target')
+    if 'calibration_backend' in host:
+        base = yaml.safe_load((ROOT / 'gateway/config.yaml').read_text())
+        if name in route.node_tables(base, {name: host})['host_by_key'].values():
+            raise ValueError('dedicated calibration worker still has a normal gateway transport')
     port = host.get('calibration_port')
     if type(port) is not int or not 1024 <= port <= 65535 or port in (
-            host.get('backend_port'), host.get('ondemand_backend_port')):
+            host.get('backend_port'), host.get('ondemand_backend_port'), host.get('strata_api_port')):
         raise ValueError('calibration requires a separate loopback port')
     return host, claim
+
+
+def calibration_target(name, host, claim, permit):
+    """Resolve the launcher and the exact engine artifacts authorized by a permit."""
+    from agentiac.serving.drivers import sha256
+
+    if 'calibration_backend' not in host:
+        root = host['project_root']
+        return {'engine': 'llama.cpp', 'root': root, 'script': f'{root}/scripts/serve-profile.py',
+                'build_digest': sha256(host.get('calibration_engine_sha256')),
+                'unit': f'{PREFIX}-inference', 'mode': '--calibrate'}
+
+    backend = claim['backend']
+    if not backend_names.NAME.fullmatch(backend):
+        raise ValueError('invalid calibration backend name')
+    path = ROOT / 'backends'
+    raw = (path / f'{backend}.json').read_bytes()
+    manifest = json.loads(raw)
+    if not isinstance(manifest, dict):
+        raise ValueError('invalid Infernix calibration manifest')
+    launch = (path / f'{backend}.launch.json').read_bytes()
+    service = service_spec(manifest, name)
+    image = (manifest.get('image') or {}).get('id', '')
+    floor = host.get('calibration_start_memory_gib')
+    if (not service or service['worker'] != 'container-service-worker.py'
+            or service['port'] == host['calibration_port'] or manifest.get('id') != backend
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}', image)
+            or backend_names.parts(manifest)[0] != 'infernix'
+            or manifest['workers'][name].get('slots') != 1
+            or type(manifest.get('context')) is not int or claim.get('context') != manifest['context']
+            or permit.max_concurrency != 2 or type(floor) is not int or floor <= 0):
+        raise ValueError('expected a dedicated cap-1 Infernix manifest and startup memory floor')
+    if hashlib.sha256(raw + b'\0' + launch).hexdigest() != permit.profile_digest:
+        raise ValueError('Infernix manifest or launch arguments differ from the permitted profile')
+    return {'engine': 'infernix', 'root': service['root'], 'script': f"{service['root']}/calibration-launcher.py",
+            'build_digest': image[7:], 'unit': service['unit'], 'mode': '--calibrate-infernix',
+            'model': backend, 'normal_port': service['port'], 'start_memory_bytes': floor * 1024**3}
 
 
 @contextlib.contextmanager
 def calibration_session(name, permit, credential, concurrency, local_port, claim_revision):
     """Hold the remote one-shot process open through the SSH input channel."""
-    from agentiac.serving.drivers import sha256
-
     with mutation.hold(ROOT, f'calibrate {name}') as owner:
         host, claim = calibration_host(name, permit)
         if claim['claimed_at'] != claim_revision:
             raise ValueError('worker claim changed after calibration was selected')
-        engine = sha256(host.get('calibration_engine_sha256'))
-        root = host['project_root']
-        script = f'{root}/scripts/serve-profile.py'
+        target = calibration_target(name, host, claim, permit)
+        script = target['script']
         probe = on_host(host, ['sha256sum', '--', shlex.quote(script)], timeout=10)
         expected = hashlib.sha256((CODE / 'scripts/serve-profile.py').read_bytes()).hexdigest()
         if probe.returncode or not probe.stdout.startswith(expected + ' '):
             raise ValueError('the worker launcher does not match this checkout')
-        unit = f'{PREFIX}-inference'
-        for serving in (unit, PROXY):
+        for serving in (target['unit'], PROXY):
             status = on_host(host, ['systemctl', 'show', '-p', 'ActiveState', '--value', serving], timeout=10)
             if status.returncode or status.stdout.strip() != 'inactive':
                 raise ValueError('dedicated worker still has a normal serving process')
@@ -966,11 +1010,13 @@ def calibration_session(name, permit, credential, concurrency, local_port, claim
                 or type(concurrency) is not int or not 1 <= concurrency <= permit.max_concurrency):
             raise ValueError('calibration launch is outside the permit')
         payload = {**permit.__dict__, 'credential': credential, 'concurrency': concurrency,
-                   'port': host['calibration_port'], 'engine_digest': engine}
+                   'port': host['calibration_port'], 'engine_digest': target['build_digest']}
+        if target['engine'] == 'infernix':
+            payload.update(normal_port=target['normal_port'], start_memory_bytes=target['start_memory_bytes'])
         command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
                    '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=2',
                    '-L', f"127.0.0.1:{local_port}:127.0.0.1:{host['calibration_port']}", login(host),
-                   shlex.join(['/usr/bin/python3', script, '--calibrate', root])]
+                   shlex.join(['/usr/bin/python3', script, target['mode'], target['root']])]
         owner.begin()
         owner.failed()
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -980,7 +1026,8 @@ def calibration_session(name, permit, credential, concurrency, local_port, claim
                 session.stdin.flush()
                 yield session
             finally:
-                session.stdin.close()
+                with contextlib.suppress(BrokenPipeError):
+                    session.stdin.close()
                 try:
                     session.wait(timeout=8)
                 except subprocess.TimeoutExpired:

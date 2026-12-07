@@ -449,16 +449,33 @@ class RemoteReference(Reference):
         self.permit = permit
         self.credential = credential
         host, claim = borrow.calibration_host(endpoint, permit)
+        target = borrow.calibration_target(endpoint, host, claim, permit)
         self.claim_revision = claim['claimed_at']
-        self.info = {'engine': 'llama.cpp', 'build_digest': sha256(host['calibration_engine_sha256']),
+        self.info = {'engine': target['engine'], 'build_digest': target['build_digest'],
                      'profile_digest': permit.profile_digest, 'claim_revision': self.claim_revision,
                      'fixture': 'dedicated-ssh-reference'}
+        self.model = target.get('model')
         self.key = credential
         self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self.process = None
         self.session = None
         self.loads = 0
         self.read_context = claim.get('context')
+
+    def infernix_metrics(self, timeout):
+        keys = {'engine_ready', 'max_concurrency', 'requests_running', 'decode_rounds_total', 'decode_row_rounds_total'}
+        metrics = {}
+        with self._open('/metrics', timeout) as response:
+            raw = response.read(MAX_PAYLOAD + 1)
+        if len(raw) > MAX_PAYLOAD:
+            raise ValueError('Infernix metrics exceeded size limit')
+        for line in raw.decode().splitlines():
+            match = re.fullmatch(r'infernix_([a-z_]+)\s+([0-9]+)(?:\.0+)?\s*', line)
+            if match and match[1] in keys:
+                if match[1] in metrics:
+                    raise ValueError('duplicate Infernix counter')
+                metrics[match[1]] = int(match[2])
+        return metrics
 
     def close(self):
         session, self.session = self.session, None
@@ -468,8 +485,10 @@ class RemoteReference(Reference):
 
     def reset(self, block, timeout):
         self.close()
-        if self.read_context is not None and block['context'] + 96 > self.read_context:
+        input_budget = 2 * block['context'] + 192 if self.model else block['context'] + 96
+        if self.read_context is not None and input_budget > self.read_context:
             raise ValueError('benchmark context exceeds the dedicated worker claim')
+        self.concurrency = block['concurrency']
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))
             port = probe.getsockname()[1]
@@ -485,9 +504,19 @@ class RemoteReference(Reference):
             if self.process.poll() is not None:
                 raise ValueError('dedicated worker exited before calibration readiness')
             try:
-                if self._get('/health', min(1, timeout)).get('status') == 'ok':
-                    if len(self._get('/slots', min(1, timeout))) != block['concurrency']:
-                        raise ValueError('worker slot count differs from the approved block')
+                probe_timeout = min(1, deadline - time.monotonic())
+                if probe_timeout <= 0:
+                    break
+                if self.model:
+                    metrics = self.infernix_metrics(probe_timeout)
+                    ready = metrics.get('engine_ready') == 1
+                    capacity = metrics.get('max_concurrency')
+                else:
+                    ready = self._get('/health', probe_timeout).get('status') == 'ok'
+                    capacity = len(self._get('/slots', probe_timeout)) if ready else None
+                if ready:
+                    if capacity != self.concurrency:
+                        raise ValueError('worker concurrency differs from the approved block')
                     if block['temperature'] == 'warm':
                         self.request({'context': block['context'], 'seed': block['seed'], 'index': 0},
                                      max(0.01, deadline - time.monotonic()))
@@ -499,8 +528,52 @@ class RemoteReference(Reference):
     def observe(self, timeout):
         if self.process.poll() is not None:
             raise ValueError('dedicated worker SSH channel exited')
-        return {'time_s': time.monotonic(), 'slots': self._get('/slots', timeout),
-                'generation': self.generation, 'loads': self.loads, 'ram_bytes': None, 'vram_bytes': None}
+        if self.model:
+            metrics = self.infernix_metrics(timeout)
+            if metrics.get('engine_ready') != 1 or metrics.get('max_concurrency') != self.concurrency:
+                raise ValueError('Infernix readiness or capacity changed during the block')
+            counters = {'metrics': metrics}
+        else:
+            counters = {'slots': self._get('/slots', timeout)}
+        return {'time_s': time.monotonic(), **counters, 'generation': self.generation,
+                'loads': self.loads, 'ram_bytes': None, 'vram_bytes': None}
+
+    def request(self, payload, timeout):
+        if not self.model:
+            return super().request(payload, timeout)
+        rng = random.Random(payload['seed'])
+        numbers = ' '.join(str(rng.randrange(10, 100)) for _ in range(payload['context']))
+        request = {'model': self.model, 'temperature': 0, 'seed': payload['seed'], 'max_tokens': 96,
+                   'stream': True, 'stream_options': {'include_usage': True},
+                   'chat_template_kwargs': {'enable_thinking': False},
+                   'messages': [{'role': 'user', 'content': f'Data: {numbers}\nList integers from 1 to 200.'}]}
+        started = time.monotonic()
+        first, tokens, reason = None, None, None
+        completed = False
+        with self._open('/v1/chat/completions', timeout, request) as response:
+            while line := response.readline(MAX_PAYLOAD + 1):
+                elapsed = time.monotonic() - started
+                if len(line) > MAX_PAYLOAD or elapsed > timeout:
+                    raise TimeoutError('Infernix stream exceeded its budget')
+                if not line.startswith(b'data: '):
+                    continue
+                if line[6:].strip() == b'[DONE]':
+                    completed = True
+                    break
+                event = json.loads(line[6:])
+                usage = event.get('usage')
+                if usage:
+                    tokens = natural(usage['completion_tokens'])
+                for choice in event.get('choices', ()):
+                    delta = choice.get('delta') or {}
+                    if first is None and (delta.get('content') or delta.get('reasoning_content')):
+                        first = elapsed
+                    reason = choice.get('finish_reason') or reason
+        if not completed or not tokens or first is None or reason not in ('stop', 'length'):
+            raise ValueError('Infernix stream did not carry a complete result and token count')
+        latency = time.monotonic() - started
+        return {'state': 'complete', 'decode_tokens': tokens, 'ttft_s': first, 'latency_s': latency,
+                'queue_s': None, 'prefill_tok_s': None, 'decode_tok_s': None}
 
 
 def run_permitted(reference, permit, credential, store, cohort, concurrency):
@@ -533,7 +606,7 @@ def main():
     parser.add_argument('--reference-model', type=Path)
     parser.add_argument('--reference-revision')
     parser.add_argument('--reference-model-sha256')
-    parser.add_argument('--permit-digest', help='Site ledger permit for the local CPU reference')
+    parser.add_argument('--permit-digest', help='issued Site ledger permit for calibration')
     parser.add_argument('--concurrency', default='1,2,4')
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
@@ -560,6 +633,8 @@ def main():
                                   now=time.time()):
                 raise ValueError('remote calibration is outside the permit')
             with RemoteReference(args.remote_worker, permit, credential) as reference:
+                if reference.model and (len(concurrency) != 2 or set(concurrency) != {1, 2}):
+                    raise ValueError('Infernix calibration requires a paired cap-1 and cap-2 cohort')
                 report = run_permitted(reference, permit, credential, store, cohort, concurrency)
         elif args.reference_binary:
             if not all((args.reference_model, args.reference_revision, args.reference_model_sha256)):
