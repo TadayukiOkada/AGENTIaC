@@ -49,7 +49,8 @@ STATUS_PATH = '/' + (SERVICE.get('status_path') or '/v1/models').lstrip('/')
 PIN = (MANIFEST.get('image') or {}).get('id')
 LABEL = 'io.agent-infra.owner'
 RESERVED = {'api.key', 'service.json', 'launch-args.json', 'backend-manifest.json', 'worker.py', 'status.json',
-            'status.json.tmp', 'load_receipt.py', 'load-receipt.json', 'memory.jsonl', 'trial-watch.py', 'watch', 'manifest.json', 'ondemand'}
+            'status.json.tmp', 'load_receipt.py', 'load-receipt.json', 'memory.jsonl', 'trial-watch.py', 'watch',
+            'manifest.json', 'ondemand', 'calibration-launcher.py'}
 STOP = 'service termination requested'
 S = {'phase': 'starting', 'load_receipt_status': 'unknown'}
 started = False

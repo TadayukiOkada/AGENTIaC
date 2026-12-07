@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Launch only verified project model in resource-limited, read-only Docker runtime."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import hmac
 import math
 import re
+import socket
 import threading
 import grp
 import json
@@ -152,7 +155,7 @@ def serve_observed(root, node, container, argv, proof):
             return code if code >= 0 else 128 - code
 
 
-def calibration_request(payload, raw, node, now):
+def calibration_request(payload, raw, node, now, *, launch=None):
     """Validate an authenticated controller's one-shot launch envelope."""
     if not isinstance(payload, dict):
         raise ValueError('invalid calibration envelope')
@@ -164,9 +167,10 @@ def calibration_request(payload, raw, node, now):
     slots = payload.get('concurrency')
     port = payload.get('port')
     floor = payload.get('memory_floor_bytes')
+    profile_bytes = raw if launch is None else raw + b'\0' + launch
     if (not isinstance(key, str) or not re.fullmatch(r'[!-~]{32,256}', key)
             or not isinstance(digest, str) or not hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), digest)
-            or payload.get('profile_digest') != hashlib.sha256(raw).hexdigest()
+            or payload.get('profile_digest') != hashlib.sha256(profile_bytes).hexdigest()
             or type(issued) not in (int, float) or type(expires) not in (int, float)
             or not math.isfinite(issued) or not math.isfinite(expires)
             or not issued <= now < expires <= issued + 900
@@ -177,8 +181,16 @@ def calibration_request(payload, raw, node, now):
     return payload
 
 
+@contextmanager
+def calibration_lease(root):
+    fd = os.open(root / '.calibration.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix='.calibration-', dir=root) as directory:
+            yield Path(directory)
+
+
 def serve_calibration(root, raw, profile, node):
-    import fcntl
     import uuid
 
     payload = calibration_request(json.loads(sys.stdin.readline(16384)), raw, node, time.time())
@@ -190,57 +202,180 @@ def serve_calibration(root, raw, profile, node):
         raise ValueError('calibration engine differs from the pinned artifact')
     if backend.get('extra_args') or profile.get('local_model_path'):
         raise ValueError('calibration requires a verified profile without engine flag overrides')
-    lock_path = root / '.calibration.lock'
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'rb') as lock, tempfile.TemporaryDirectory(prefix='.calibration-', dir=root) as directory:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        key_path = Path(directory) / 'api.key'
+    with calibration_lease(root) as directory:
+        key_path = directory / 'api.key'
         key_path.write_text(payload['credential'])
         key_path.chmod(0o600)
         container = 'agentiac-calibration-' + uuid.uuid4().hex
         isolated = dict(node, port=payload['port'])
         argv, image = command(root, profile, isolated, node['image'], container=container,
                               calibration={**payload, 'key_path': key_path})
-        remaining = payload['expires_at'] - time.time()
-        if remaining <= 0:
-            raise ValueError('calibration expired before starting')
-        # The in-container timer survives termination of this SSH-side supervisor.
-        index = argv.index(image)
-        argv[index:index + 2] = ['--entrypoint', '/usr/bin/timeout', image, '--kill-after=1s',
-                                 f'{remaining:.6f}s', '/backend/llama-server']
-        departed = threading.Event()
+        return timed_calibration(argv, image, container, payload['expires_at'])
 
-        def wait_for_controller():
-            os.read(sys.stdin.fileno(), 1)
-            departed.set()
 
-        threading.Thread(target=wait_for_controller, daemon=True).start()
+def calibration_memory():
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemAvailable:'):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError('calibration memory could not be measured')
+
+
+def timed_calibration(argv, image, container, expires_at, *, memory_floor=None):
+    remaining = expires_at - time.time()
+    if remaining <= 0:
+        raise ValueError('calibration expired before starting')
+    # Keep the expiry inside the container so it survives loss of the SSH supervisor.
+    index = argv.index(image)
+    if memory_floor is None:
+        argv[index:index + 1] = ['--entrypoint', '/usr/bin/timeout', image, '--kill-after=1s', f'{remaining:.6f}s']
+    else:
+        argv[index:index + 1] = [
+            '--entrypoint', '/bin/sh', image, '-ec',
+            'remaining=$(( $1 - $(date +%s) - 1 )); shift; '
+            'test "$remaining" -gt 0; exec /usr/bin/timeout --kill-after=1s "${remaining}s" "$@"',
+            'calibration', str(int(expires_at)),
+        ]
+    departed = threading.Event()
+
+    def wait_for_controller():
+        os.read(sys.stdin.fileno(), 1)
+        departed.set()
+
+    threading.Thread(target=wait_for_controller, daemon=True).start()
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            with subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-                while not departed.wait(0.1) and process.poll() is None and time.time() < payload['expires_at']:
-                    pass
-                if process.poll() is None:
-                    subprocess.run(['docker', 'stop', '-t', '1', container], capture_output=True, timeout=5)
-                process.wait(timeout=5)
+            while not departed.wait(0.1) and process.poll() is None and time.time() < expires_at:
+                if memory_floor is not None and calibration_memory() < memory_floor:
+                    raise RuntimeError('calibration crossed the worker memory floor')
+            if process.poll() is None:
+                subprocess.run(['docker', 'stop', '-t', '1', container], capture_output=True, timeout=5)
+            code = process.wait(timeout=5)
+            if not departed.is_set() and code:
+                raise RuntimeError(f'disposable calibration process exited ({code})')
         finally:
-            subprocess.run(['docker', 'rm', '-f', container], capture_output=True, timeout=5)
-            remaining = subprocess.run(['docker', 'ps', '-a', '--filter', f'name=^/{container}$', '-q'],
-                                       capture_output=True, timeout=5, check=True)
-            if remaining.stdout.strip():
-                raise RuntimeError('disposable calibration container did not stop')
-        return 0
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    finally:
+        subprocess.run(['docker', 'rm', '-f', container], capture_output=True, timeout=5)
+        remaining = subprocess.run(['docker', 'ps', '-a', '--filter', f'name=^/{container}$', '-q'],
+                                   capture_output=True, timeout=5, check=True)
+        if remaining.stdout.strip():
+            raise RuntimeError('disposable calibration container did not stop')
+    return 0
+
+
+def infernix_command(root, launch, manifest, payload, container, key_path):
+    """Keep the pinned engine flags and replace only the isolated launch settings."""
+    image = 'sha256:' + payload['engine_digest']
+    if (not re.fullmatch(r'sha256:[a-f0-9]{64}', image) or manifest['image']['id'] != image
+            or not isinstance(launch, list) or not all(isinstance(arg, str) for arg in launch)
+            or launch[:2] != ['docker', 'run'] or launch.count(image) != 1):
+        raise ValueError('invalid pinned Infernix launch')
+    index = launch.index(image)
+    engine = launch[index + 1:]
+    if not engine or engine[0] != 'infernix-serve':
+        raise ValueError('expected the pinned infernix-serve command')
+    docker = launch[2:index]
+    valued = {'--name', '--label', '--env', '--gpus', '--network', '--user',
+              '--cap-drop', '--security-opt', '--ulimit', '--mount'}
+    options = []
+    while docker:
+        option, *docker = docker
+        if option in {'-d', '--rm'}:
+            continue
+        if option not in valued or not docker:
+            raise ValueError('unsupported Docker option in the Infernix launch')
+        value, *docker = docker
+        if value.startswith('-'):
+            raise ValueError('missing Docker option value in Infernix launch')
+        options.append((option, value))
+    networks = [value for option, value in options if option == '--network']
+    if networks != ['host']:
+        raise ValueError('expected Infernix host networking with an engine loopback bind')
+
+    def setting(name, expected, replacement):
+        matches = [i for i, arg in enumerate(engine) if arg == name or arg.startswith(name + '=')]
+        if (len(matches) != 1 or engine[matches[0]:matches[0] + 2] != [name, expected]):
+            raise ValueError(f'unexpected Infernix {name} setting')
+        engine[matches[0] + 1] = replacement
+
+    setting('--host', '127.0.0.1', '127.0.0.1')
+    setting('--port', str(payload['normal_port']), str(payload['port']))
+    setting('--max-concurrency', '1', str(payload['concurrency']))
+    setting('--model-id', manifest['id'], manifest['id'])
+    setting('--max-context', str(manifest['context']), str(manifest['context']))
+    configs = [i for i, arg in enumerate(engine) if arg == '--config' or arg.startswith('--config=')]
+    if len(configs) != 1 or engine[configs[0]] != '--config' or configs[0] + 1 >= len(engine):
+        raise ValueError('expected one Infernix credential config')
+    config = engine[configs[0] + 1]
+    if not re.fullmatch(r'/[A-Za-z0-9._/-]+', config) or engine.count(config) != 1:
+        raise ValueError('invalid Infernix credential config path')
+    old_mount = f'type=bind,source={root / Path(config).name},target={config},readonly'
+    if options.count(('--mount', old_mount)) != 1:
+        raise ValueError('expected a read-only Infernix credential mount')
+    runtime = ['docker', 'run', '--rm', '--pull', 'never', '--name', container,
+               '--label', 'io.agent-infra.calibration=infernix']
+    for option, value in options:
+        if option in {'--name', '--label'}:
+            continue
+        if option == '--mount' and value == old_mount:
+            value = f'type=bind,source={key_path},target={config},readonly'
+        runtime.extend((option, value))
+    return [*runtime, image, *engine], image
+
+
+def serve_infernix_calibration(root):
+    import uuid
+
+    raw = (root / 'backend-manifest.json').read_bytes()
+    launch = (root / 'launch-args.json').read_bytes()
+    service = json.loads((root / 'service.json').read_bytes())
+    payload = calibration_request(json.loads(sys.stdin.readline(16384)), raw, service, time.time(), launch=launch)
+    start_floor = payload.get('start_memory_bytes')
+    if (payload['max_concurrency'] != 2 or payload.get('normal_port') != service['port']
+            or type(start_floor) is not int or start_floor < payload['memory_floor_bytes']):
+        raise ValueError('invalid Infernix calibration cap, normal port or startup memory floor')
+    key = payload['credential']
+    if (not re.fullmatch(r'[A-Za-z0-9._~+/=-]{32,256}', key)
+            or hmac.compare_digest(key, (root / 'api.key').read_text().strip())):
+        raise ValueError('Infernix calibration requires a distinct TOML-safe credential')
+    with calibration_lease(root) as directory:
+        if calibration_memory() < start_floor:
+            raise RuntimeError('Infernix calibration startup memory floor is unavailable')
+        gpu = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'],
+                                      text=True, timeout=5)
+        if any(line.strip().isdigit() for line in gpu.splitlines()):
+            raise RuntimeError('Infernix calibration requires an idle GPU')
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', payload['port']))
+        key_path = directory / 'engine.toml'
+        with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+            stream.write(f'[serve]\napi-key = "{key}"\n')
+        container = 'agentiac-calibration-' + uuid.uuid4().hex
+        argv, image = infernix_command(root, json.loads(launch), json.loads(raw), payload, container, key_path)
+        actual = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                                         text=True, timeout=5)
+        if actual.strip() != image:
+            raise ValueError('local Infernix image does not match the permit pin')
+        return timed_calibration(argv, image, container, payload['expires_at'],
+                                 memory_floor=payload['memory_floor_bytes'])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('--calibrate', action='store_true', help='run a one-shot SSH calibration envelope from stdin')
+    parser.add_argument('--calibrate-infernix', action='store_true', help='run an isolated Infernix calibration')
     parser.add_argument('--check', action='store_true', help='run the admission checks only (on-demand front)')
     parser.add_argument('--container', help="the serving container's name, which the unit passes: "
                                              '<resource_prefix>-inference (D6.8)')
     parser.add_argument('--cors-origin', help="the gateway's origin, which llama-server allows; the playbook passes "
                                               'http://127.0.0.1:<gateway_port> (D8.2)')
     args = parser.parse_args()
+    if args.calibrate_infernix:
+        return serve_infernix_calibration(args.root)
     if not (args.check or args.calibrate) and not (args.cors_origin and args.container):
         parser.error('--cors-origin and --container are required to serve (infra/templates/inference.service.j2 passes them)')
     root = args.root
