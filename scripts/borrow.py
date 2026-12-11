@@ -69,6 +69,11 @@ echo "units=$(units --system) $(systemctl is-active --quiet %(prefix)s-ondemand 
 echo "user_units=$(units --user)"
 echo "containers=$(docker ps -q --filter %(containers)s | xargs)"
 echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | xargs)"
+probes=ok  # the lists above are empty also when a query failed; a GPU lease is given back only after all of them answered
+systemctl list-units --plain --no-legend >/dev/null 2>&1 || probes=failed
+systemctl --user list-units --plain --no-legend >/dev/null 2>&1 || probes=failed
+if command -v docker >/dev/null; then docker ps -q >/dev/null 2>&1 || probes=failed; fi
+echo "probes=$probes"
 '''
 WORKER_SCOPE = {'units': f'{PREFIX}*', 'containers': 'label=io.agent-infra.owner=agent-infra', 'prefix': PREFIX}
 CONTROL_SCOPE = {'units': f'{PREFIX}-inference*', 'containers': f'name=^{PREFIX}-inference$', 'prefix': PREFIX}
@@ -279,8 +284,12 @@ def get(host, source, dest):
 
 def parse_report(text):
     report = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
-    return {key: report.get(key, '').split() if key != 'gpu_apps' else report.get(key, '')
-            for key in ('units', 'user_units', 'containers', 'gpu_apps')}
+    parsed = {key: report.get(key, '').split() if key != 'gpu_apps' else report.get(key, '')
+              for key in ('units', 'user_units', 'containers', 'gpu_apps')}
+    # complete: every list was reported and every query behind them answered (an empty list is then really empty)
+    parsed['complete'] = all(key in report for key in ('units', 'user_units', 'containers')) and \
+        report.get('probes', '').strip() == 'ok'
+    return parsed
 
 
 def targets_on(node):
@@ -831,38 +840,65 @@ LEASE_HOLDER = 'agentiac'
 LEASE_TERM = '365d'  # a claim ends with release, not with a date; reclaim renews it
 
 
+def lease_command(name, host, op):
+    """The site's lease command as an argv list, or None after a warning (op='release'); a missing or malformed
+    command, or a host whose release cannot stop everything a claim starts, refuses an acquire."""
+    def refuse(problem, check, fix):
+        if op == 'acquire':
+            raise SystemExit(explain(f'{name}: {problem}', ['a leased host is claimed only through the site\'s lease '
+                                                           'command, and only where release can give the lease back'],
+                                     check, fix))
+        print(f'warning: {name}: the GPU lease was not released: {problem}', file=sys.stderr)
+        return None
+
+    if not host.get('borrowed') or host.get('ansible_connection') == 'local':
+        return refuse('gpu_lease is declared on a host that is not a borrowed worker',
+                      f'grep -n -A20 "{name}:" {declared.INVENTORY}',
+                      'declare gpu_lease only on borrowed workers: `release` stops everything a claim started only there')
+    command = declared.optional_setting('lease_command', ROOT)
+    argv = [command] if isinstance(command, str) else command
+    if not argv or not isinstance(argv, list) or not all(isinstance(a, str) and a for a in argv):
+        return refuse('the site declares no usable lease_command (an argv list of non-empty strings)',
+                      f'grep -n "lease_command:" {declared.INVENTORY}',
+                      'add `lease_command: [<command>, <args>...]` under all.vars, or remove gpu_lease from the host')
+    return argv
+
+
 def lease(name, host, op, purpose=None):
     """Take (op='acquire') or give back (op='release') the site's GPU lease of a host whose inventory says
     `gpu_lease: true`, so a claim and other GPU jobs of the site never share that GPU.
 
     The site names its lease command in all.vars `lease_command` (an argv list); it is called as
     `<command> acquire <host> --holder agentiac --purpose P --until 365d` and `<command> release <host> --holder agentiac`
-    (the site-capabilities `gpu-lease` interface). A refused or failed acquire stops the claim before anything starts.
-    The lease is given back only when nothing of ours can still use the GPU: a claim that failed before its front was
-    installed, or a release that left no unit or container behind; a failed give-back only warns."""
+    (the site-capabilities `gpu-lease` interface). Only a borrowed worker may declare gpu_lease. A refused or failed
+    acquire stops the claim before anything starts. The lease is given back only by a release whose teardown report
+    is complete and lists no unit or container of ours; a claim that fails after the acquire keeps it until
+    `release`. A failed give-back only warns."""
     if not host.get('gpu_lease'):
         return
-    command = declared.optional_setting('lease_command', ROOT)
-    if not command:
-        raise SystemExit(explain(
-            f'{name} declares gpu_lease but the site declares no lease_command',
-            ['a leased host is claimed only through the site\'s lease command'],
-            f'grep -n "lease_command:" {declared.INVENTORY}',
-            'add `lease_command: [<command>, <args>...]` under all.vars, or remove gpu_lease from the host'))
-    argv = [*([command] if isinstance(command, str) else command), op, name, '--holder', LEASE_HOLDER]
+    argv = lease_command(name, host, op)
+    if argv is None:
+        return
+    argv = [*argv, op, name, '--holder', LEASE_HOLDER]
     if op == 'acquire':
         argv += ['--purpose', purpose, '--until', LEASE_TERM]
+    unknown = False
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         ok, detail = done.returncode == 0, ((done.stdout or '') + (done.stderr or '')).strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        ok, detail, unknown = False, str(exc), True
+    except OSError as exc:
         ok, detail = False, str(exc)
     if ok:
         return
     if op == 'acquire':
+        if unknown:
+            raise SystemExit(f'{name}: the lease command did not answer in time, so nothing was claimed; it may still '
+                             f'have granted the lease: check with the site\'s lease status and give it back with '
+                             f'`{cli_name()} release {name}` if it did:\n{detail}')
         raise SystemExit(f'{name}: the GPU lease was not granted, so nothing was claimed ({" ".join(argv[:-6])}):\n{detail}')
-    print(f'warning: {name}: the GPU lease was not released ({" ".join(argv)}); it ends by itself:\n{detail}',
-          file=sys.stderr)
+    print(f'warning: {name}: the GPU lease was not released ({" ".join(argv)}):\n{detail}', file=sys.stderr)
 
 
 def claim(name, host, switch, idle_minutes, warm_now, backend=None, context=None, engine_options=None, by='claim', *, owner=None):
@@ -905,21 +941,17 @@ def _claim(name, host, switch, idle_minutes, warm_now, backend, context, engine_
         mutation.require(ROOT, owner)
         selected = claimed_target(name, backend, context)  # refuse before anything starts
     lease(name, host, 'acquire', f'{cli_name()} {by} {name} ({backend or host.get("default_profile")})')
-    front = False
     try:
         if owner is not None:
             owner.begin()
         enable_ondemand(name, host, idle_minutes, backend, context, engine_options=engine_options)
-        front = True
         start_tunnel(name, host)
     except BaseException:
-        # Give the lease back only when no front of ours was installed and no claim of ours stands: a front that
-        # is up can still load a model, so its lease stays until `release` has stopped it.
-        if not front and claims.read(ROOT, name) is None:
-            lease(name, host, 'release')
-        elif host.get('gpu_lease'):
-            print(f'note: {name} keeps its GPU lease until `{cli_name()} release {name}` stops what this claim '
-                  'started', file=sys.stderr)
+        # Whether a front was started is not known here (the host may have accepted the start before an error or an
+        # interrupt), so the lease stays until `release` has checked that nothing of ours is left.
+        if host.get('gpu_lease'):
+            print(f'note: {name} keeps its GPU lease until `{cli_name()} release {name}` has stopped what this claim '
+                  'may have started', file=sys.stderr)
         raise
     # a claim that installed a front is a claim even when the first load fails, so the record precedes the warm (D2.2)
     recorded = backend if backend is not None else host.get('default_profile')
@@ -970,11 +1002,15 @@ def _release_owned(name, host, owner):
     unit = f'{PREFIX}-tunnel-{name}'
     if subprocess.run(['systemctl', 'cat', unit], capture_output=True).returncode == 0:
         subprocess.run(['sudo', '-n', 'systemctl', 'stop', unit], check=True)
-    claims.clear(ROOT, name)
     report = parse_report(remote.stdout)
     left = report['units'] + report['user_units'] + report['containers']
-    if not left:   # something of ours still running keeps the GPU lease (it can still use the GPU)
+    if not left and report['complete']:   # anything of ours left, or a list not known, keeps the GPU lease
         lease(name, host, 'release')
+    elif host.get('gpu_lease'):
+        print(f'note: {name} keeps its GPU lease: ' + ('units or containers of ours are left' if left else
+              'the host did not answer every teardown query') + f'; run `{cli_name()} release {name}` again',
+              file=sys.stderr)
+    claims.clear(ROOT, name)
     print(json.dumps({'released': name, 'left': left, 'gpu_apps_not_ours_to_stop': report['gpu_apps']}))
     if left:
         raise SystemExit(1)
