@@ -126,11 +126,12 @@ class BorrowRecordTests(unittest.TestCase):
         default = json.loads(borrow.route.ROUTES.read_text())['default']
         hosts = borrow.hosts()
         borrowed = next(h for h, f in hosts.items() if f.get('borrowed') and default not in borrow.targets_on(h))
-        report = subprocess.CompletedProcess([], returncode, 'units=\nuser_units=\ncontainers=\ngpu_apps=\n', '')
+        report = subprocess.CompletedProcess([], returncode, 'units=\nuser_units=\ncontainers=\ngpu_apps=\nprobes=ok\n', '')
         with mock.patch.object(borrow, 'on_host', return_value=report), \
              mock.patch.object(borrow.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
              mock.patch.object(borrow.route, 'current', return_value=default):
-            borrow.release(borrowed, hosts[borrowed])
+            # the record, not the GPU lease (tests/test_gpu_lease.py), whatever the site declares for this host
+            borrow.release(borrowed, dict(hosts[borrowed], gpu_lease=False))
         return borrowed
 
     def test_a_release_clears_the_record(self):
