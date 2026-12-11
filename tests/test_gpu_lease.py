@@ -216,6 +216,8 @@ case " $* " in
     case " $* " in *" --user "*) [ -n "$FAIL_USER" ] && exit 1;; esac
     case " $* " in *deactivating*) [ -n "$STOPPING" ] && echo "$STOPPING loaded deactivating running x";; esac
     exit 0;;
+  *" is-active "*user@*) [ -n "$NO_SYSTEM_BUS" ] && exit 1
+    [ -n "$USER_MANAGER" ] && { echo active; exit 0; }; echo inactive; exit 3;;
   *" is-active "*) exit 3;;
 esac
 exit 0
@@ -259,10 +261,13 @@ exit 0
             self.assertEqual(self.left(report), [], kwargs)
 
     def test_failed_queries_are_not_verified(self):
-        for env in ({'FAIL_LIST': '1'}, {'FAIL_DOCKER': '1'}, {'FAIL_USER': '1'}):
-            report = self.run_script(**env)   # with a user manager, its failed query counts
-            self.assertFalse(report['complete'], env)
-            self.assertEqual(self.left(report), [], env)
+        for kwargs in ({'FAIL_LIST': '1'}, {'FAIL_DOCKER': '1'}, {'FAIL_USER': '1'},
+                       # a running user manager behind a stale XDG_RUNTIME_DIR: the system manager knows it
+                       {'FAIL_USER': '1', 'user_manager': False, 'USER_MANAGER': '1'},
+                       {'FAIL_USER': '1', 'user_manager': False, 'NO_SYSTEM_BUS': '1'}):
+            report = self.run_script(**kwargs)   # with a user manager, its failed query counts
+            self.assertFalse(report['complete'], kwargs)
+            self.assertEqual(self.left(report), [], kwargs)
 
     def test_a_unit_still_stopping_is_left(self):
         report = self.run_script(STOPPING=f'{borrow.PREFIX}-x.service')

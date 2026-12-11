@@ -80,8 +80,11 @@ listed() { systemctl $1 list-units --plain --no-legend --state=active,activating
 system=$(listed --system) || probes=failed
 if ! user=$(listed --user); then
   user=
-  # without a user manager (no private socket) no user unit of ours can run; with one, the failed query counts
-  if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/private" ]; then probes=failed; fi
+  # without a user manager no user unit of ours can run; the failed query counts unless the system manager says
+  # there is none (a stale XDG_RUNTIME_DIR cannot hide one) and no socket answers where the shell points
+  manager=$(systemctl is-active "user@$(id -u).service" 2>/dev/null)
+  case "$manager" in inactive|failed) ;; *) probes=failed;; esac
+  if [ -n "$XDG_RUNTIME_DIR" ] && [ -S "$XDG_RUNTIME_DIR/systemd/private" ]; then probes=failed; fi
 fi
 containers=
 if command -v docker >/dev/null; then containers=$(docker ps -q --filter %(containers)s | xargs) || probes=failed; fi
