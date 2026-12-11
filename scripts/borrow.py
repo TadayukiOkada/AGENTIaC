@@ -828,7 +828,7 @@ def weight_guard(name, host, backend):
 
 
 LEASE_HOLDER = 'agentiac'
-LEASE_TERM = '7d'   # a claim may last days; reclaim renews it, release gives it back
+LEASE_TERM = '365d'  # a claim ends with release, not with a date; reclaim renews it
 
 
 def lease(name, host, op, purpose=None):
@@ -836,9 +836,10 @@ def lease(name, host, op, purpose=None):
     `gpu_lease: true`, so a claim and other GPU jobs of the site never share that GPU.
 
     The site names its lease command in all.vars `lease_command` (an argv list); it is called as
-    `<command> acquire <host> --holder agentiac --purpose P --until 7d` and `<command> release <host> --holder agentiac`
-    (the site-capabilities `gpu-lease` interface). A refused or failed acquire stops the claim before anything starts;
-    a failed release only warns, since a lease ends by itself."""
+    `<command> acquire <host> --holder agentiac --purpose P --until 365d` and `<command> release <host> --holder agentiac`
+    (the site-capabilities `gpu-lease` interface). A refused or failed acquire stops the claim before anything starts.
+    The lease is given back only when nothing of ours can still use the GPU: a claim that failed before its front was
+    installed, or a release that left no unit or container behind; a failed give-back only warns."""
     if not host.get('gpu_lease'):
         return
     command = declared.optional_setting('lease_command', ROOT)
@@ -904,14 +905,21 @@ def _claim(name, host, switch, idle_minutes, warm_now, backend, context, engine_
         mutation.require(ROOT, owner)
         selected = claimed_target(name, backend, context)  # refuse before anything starts
     lease(name, host, 'acquire', f'{cli_name()} {by} {name} ({backend or host.get("default_profile")})')
-    if owner is not None:
-        owner.begin()
+    front = False
     try:
+        if owner is not None:
+            owner.begin()
         enable_ondemand(name, host, idle_minutes, backend, context, engine_options=engine_options)
+        front = True
         start_tunnel(name, host)
     except BaseException:
-        if claims.read(ROOT, name) is None:   # no claim of ours stands on the host: give the lease back
+        # Give the lease back only when no front of ours was installed and no claim of ours stands: a front that
+        # is up can still load a model, so its lease stays until `release` has stopped it.
+        if not front and claims.read(ROOT, name) is None:
             lease(name, host, 'release')
+        elif host.get('gpu_lease'):
+            print(f'note: {name} keeps its GPU lease until `{cli_name()} release {name}` stops what this claim '
+                  'started', file=sys.stderr)
         raise
     # a claim that installed a front is a claim even when the first load fails, so the record precedes the warm (D2.2)
     recorded = backend if backend is not None else host.get('default_profile')
@@ -963,9 +971,10 @@ def _release_owned(name, host, owner):
     if subprocess.run(['systemctl', 'cat', unit], capture_output=True).returncode == 0:
         subprocess.run(['sudo', '-n', 'systemctl', 'stop', unit], check=True)
     claims.clear(ROOT, name)
-    lease(name, host, 'release')
     report = parse_report(remote.stdout)
     left = report['units'] + report['user_units'] + report['containers']
+    if not left:   # something of ours still running keeps the GPU lease (it can still use the GPU)
+        lease(name, host, 'release')
     print(json.dumps({'released': name, 'left': left, 'gpu_apps_not_ours_to_stop': report['gpu_apps']}))
     if left:
         raise SystemExit(1)

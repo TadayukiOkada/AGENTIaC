@@ -76,13 +76,21 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(order, ['acquire', 'front'])
         borrow.claims.write.assert_called_once()
 
-    def test_a_claim_that_fails_before_its_record_gives_the_lease_back(self):
+    def test_a_claim_that_fails_before_its_front_gives_the_lease_back(self):
+        borrow.claims.read.return_value = None
+        borrow.enable_ondemand.side_effect = subprocess.CalledProcessError(1, 'x')
+        with mock.patch.object(borrow.subprocess, 'run', return_value=done(0)) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                borrow.claim(self.name, self.host, False, 30, False)
+        self.assertEqual([c.args[0][2] for c in run.call_args_list], ['acquire', 'release'])
+
+    def test_a_claim_that_fails_after_its_front_keeps_the_lease(self):
         borrow.claims.read.return_value = None
         borrow.start_tunnel.side_effect = subprocess.CalledProcessError(1, 'x')
         with mock.patch.object(borrow.subprocess, 'run', return_value=done(0)) as run:
             with self.assertRaises(subprocess.CalledProcessError):
                 borrow.claim(self.name, self.host, False, 30, False)
-        self.assertEqual([c.args[0][2] for c in run.call_args_list], ['acquire', 'release'])
+        self.assertEqual([c.args[0][2] for c in run.call_args_list], ['acquire'])
 
     def test_a_failed_release_of_the_lease_only_warns(self):
         with mock.patch.object(borrow.subprocess, 'run', return_value=done(1, 'no')):
@@ -103,6 +111,18 @@ class LeaseTests(unittest.TestCase):
              mock.patch.object(borrow.route, 'current', return_value=default):
             borrow.release(name, dict(hosts[name], gpu_lease=True))
         self.assertEqual([c for c in calls if c in ('clear', 'release')], ['clear', 'release'])
+
+    def test_a_release_that_leaves_units_behind_keeps_the_lease(self):
+        default = json.loads(borrow.route.ROUTES.read_text())['default']
+        hosts = borrow.hosts()
+        name = next(h for h, f in hosts.items() if f.get('borrowed') and default not in borrow.targets_on(h))
+        report = done(0, 'units=agent-infra-front\nuser_units=\ncontainers=\ngpu_apps=\n')
+        with mock.patch.object(borrow, 'on_host', return_value=report), \
+             mock.patch.object(borrow.subprocess, 'run', return_value=done(1)) as run, \
+             mock.patch.object(borrow.route, 'current', return_value=default):
+            with self.assertRaises(SystemExit):
+                borrow.release(name, dict(hosts[name], gpu_lease=True))
+        self.assertNotIn('release', [c.args[0][2] for c in run.call_args_list if len(c.args[0]) > 2])
 
 
 if __name__ == '__main__':
