@@ -1,8 +1,11 @@
 """A host that declares `gpu_lease` is claimed only with the site's GPU lease, and released with it."""
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -34,7 +37,7 @@ class LeaseTests(unittest.TestCase):
             patcher.start()
         hosts = borrow.hosts()
         self.name = next(h for h, f in hosts.items() if f.get('strata_backend'))
-        self.host = dict(hosts[self.name], gpu_lease=True, borrowed=True)
+        self.host = dict(hosts[self.name], gpu_lease=True, borrowed=True, ondemand_persistent=False)
 
     def lease_calls(self, run):
         return [c.args[0][2] for c in run.call_args_list if c.args[0][:2] == ['lease-cmd', 'gpu']]
@@ -53,10 +56,17 @@ class LeaseTests(unittest.TestCase):
                 borrow.lease(self.name, self.host, 'release')   # only warns
             run.assert_not_called()
 
-    def test_only_a_borrowed_worker_may_be_leased(self):
-        for host in (dict(self.host, borrowed=False), dict(self.host, ansible_connection='local')):
+    def test_a_lease_command_with_a_nul_is_refused(self):
+        borrow.declared.optional_setting.return_value = ['lease-cmd', 'a\0b']
+        with self.assertRaisesRegex(SystemExit, 'lease_command'):
+            borrow.lease(self.name, self.host, 'acquire', 'p')
+        self.assertFalse(borrow.lease(self.name, self.host, 'release'))
+
+    def test_only_a_borrowed_non_persistent_worker_may_be_leased(self):
+        for host in (dict(self.host, borrowed=False), dict(self.host, ansible_connection='local'),
+                     dict(self.host, ondemand_persistent=True)):
             with mock.patch.object(borrow.subprocess, 'run') as run:
-                with self.assertRaisesRegex(SystemExit, 'not a borrowed worker'):
+                with self.assertRaisesRegex(SystemExit, 'not a borrowed, non-persistent worker'):
                     borrow.claim(self.name, host, False, 30, False)
             run.assert_not_called()
             borrow.enable_ondemand.assert_not_called()
@@ -106,6 +116,7 @@ class LeaseTests(unittest.TestCase):
         borrow.claims.write.assert_called_once()
 
     def test_a_failed_or_interrupted_claim_keeps_the_lease(self):
+        borrow.claims.read.return_value = None   # no record yet: the old rollback gave the lease back here
         for step, error in (('enable_ondemand', subprocess.CalledProcessError(1, 'x')),
                             ('enable_ondemand', KeyboardInterrupt()),
                             ('start_tunnel', subprocess.CalledProcessError(1, 'x'))):
@@ -115,7 +126,6 @@ class LeaseTests(unittest.TestCase):
                     borrow.claim(self.name, self.host, False, 30, False)
             getattr(borrow, step).side_effect = None
             self.assertEqual(self.lease_calls(run), ['acquire'], step)
-        borrow.claims.read.assert_not_called()
 
     def test_a_failed_claim_on_an_unleased_host_reads_no_record(self):
         borrow.enable_ondemand.side_effect = subprocess.CalledProcessError(1, 'x')
@@ -132,7 +142,7 @@ class LeaseTests(unittest.TestCase):
         self.assertIn('not released', warning.args[0])
         self.assertIs(warning.kwargs['file'], sys.stderr)
 
-    def release(self, report_text, clear=None):
+    def release(self, report_text, clear=None, lease_code=0, leased=True):
         default = json.loads(borrow.route.ROUTES.read_text())['default']
         hosts = borrow.hosts()
         name = next(h for h, f in hosts.items() if f.get('borrowed') and default not in borrow.targets_on(h))
@@ -140,10 +150,11 @@ class LeaseTests(unittest.TestCase):
         borrow.claims.clear.side_effect = clear or (lambda *a: calls.append('clear'))
         with mock.patch.object(borrow, 'on_host', return_value=done(0, report_text)) as on_host, \
              mock.patch.object(borrow.subprocess, 'run',
-                               side_effect=lambda argv, **k: calls.append(tuple(argv[:3])) or done(1)), \
+                               side_effect=lambda argv, **k: calls.append(tuple(argv[:3])) or
+                               done(lease_code if argv[0] == 'lease-cmd' else 1)), \
              mock.patch.object(borrow.route, 'current', return_value=default):
             try:
-                borrow.release(name, dict(hosts[name], gpu_lease=True))
+                borrow.release(name, dict(hosts[name], gpu_lease=leased))
                 code = 0
             except SystemExit as exc:
                 code = exc.code
@@ -162,12 +173,24 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual((code, lease), (1, ['clear']))
         self.assertIn('agent-infra-front', json.dumps([c.args for c in print.call_args_list]))
 
-    def test_a_release_whose_queries_failed_keeps_the_lease(self):
+    def test_a_release_whose_teardown_is_not_verified_keeps_the_record_and_the_lease(self):
         for text in ('units=\nuser_units=\ncontainers=\ngpu_apps=\nprobes=failed\n',
+                     'units=\nuser_units=\ncontainers=\ngpu_apps=\nprobes=stopping\n',
                      'units=\nuser_units=\ngpu_apps=\nprobes=ok\n',
                      'units=\nuser_units=\ncontainers=\ngpu_apps=\n'):
             code, lease = self.release(text)
-            self.assertEqual(lease, ['clear'], text)
+            self.assertEqual((code, lease), (1, []), text)
+
+    def test_a_refused_give_back_fails_the_release(self):
+        code, lease = self.release(self.CLEAN, lease_code=1)
+        self.assertEqual((code, lease), (1, [('lease-cmd', 'gpu', 'release'), 'clear']))
+        self.assertTrue(any('"gpu_lease_released": false' in str(c.args[0]) for c in print.call_args_list))
+
+    def test_an_unleased_release_is_unchanged(self):
+        for text in (self.CLEAN, 'units=\nuser_units=\ncontainers=\ngpu_apps=\n'):
+            code, lease = self.release(text, leased=False)
+            self.assertEqual((code, lease), (0, ['clear']))
+        self.assertNotIn('gpu_lease_released', json.dumps([str(c.args) for c in print.call_args_list]))
 
     def test_a_failing_record_clear_does_not_strand_the_lease(self):
         def fail(*a):
@@ -175,6 +198,48 @@ class LeaseTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.release(self.CLEAN, clear=fail)
         self.assertIn(('lease-cmd', 'gpu', 'release'), self.calls)   # given back before the bookkeeping failed
+
+
+class ReleaseScriptTests(unittest.TestCase):
+    """The teardown script itself, run with fake systemctl/docker: probes=ok only when every query answered."""
+    SYSTEMCTL = r'''#!/bin/sh
+case " $* " in
+  *" list-units "*)
+    [ -n "$FAIL_LIST" ] && exit 1
+    case " $* " in *deactivating*) [ -n "$STOPPING" ] && echo "$STOPPING loaded deactivating running x";; esac
+    exit 0;;
+  *" is-active "*) exit 3;;
+esac
+exit 0
+'''
+
+    def run_script(self, docker=True, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            for tool in ('awk', 'xargs', 'cut', 'echo'):
+                (bin_dir / tool).symlink_to(shutil.which(tool))
+            scripts = {'systemctl': self.SYSTEMCTL, 'sudo': '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n',
+                       'nvidia-smi': '#!/bin/sh\nexit 0\n'}
+            if docker:
+                scripts['docker'] = '#!/bin/sh\n[ -n "$FAIL_DOCKER" ] && exit 1\nexit 0\n'
+            for name, body in scripts.items():
+                (bin_dir / name).write_text(body)
+                (bin_dir / name).chmod(0o755)
+            done = subprocess.run([shutil.which('bash'), '-s'], input=borrow.RELEASE % borrow.WORKER_SCOPE,
+                                  capture_output=True, text=True, timeout=60,
+                                  env={'PATH': str(bin_dir), 'HOME': tmp, **env})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return borrow.parse_report(done.stdout)
+
+    def test_a_clean_host_is_verified(self):
+        self.assertTrue(self.run_script()['complete'])
+        self.assertTrue(self.run_script(docker=False)['complete'])   # no docker: no containers to stop
+
+    def test_failed_queries_or_stopping_units_are_not_verified(self):
+        for env in ({'FAIL_LIST': '1'}, {'FAIL_DOCKER': '1'}, {'STOPPING': f'{borrow.PREFIX}-x.service'}):
+            report = self.run_script(**env)
+            self.assertFalse(report['complete'], env)
+            self.assertEqual(report['units'] + report['user_units'] + report['containers'], [], env)
 
 
 if __name__ == '__main__':
