@@ -722,6 +722,7 @@ class BorrowTests(SyntheticSiteMixin, unittest.TestCase):
         self.assertEqual(report['user_units'], [f'{borrow.PREFIX}-strata-x.service'])
         self.assertEqual(report['containers'], ['abc', 'def'])
         self.assertEqual(report['gpu_apps'], '123, python')
+        self.assertFalse(report['complete'])   # no probes line: an empty list cannot be trusted
 
 
 class SwitchBackendsOnOneHostTests(SyntheticSiteMixin, unittest.TestCase):
