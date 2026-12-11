@@ -45,6 +45,7 @@ test_execution_graph
 test_execution_runtime
 test_execution_serving_e2e .venv-dashboard/bin/python
 test_execution_workflow
+test_gpu_lease
 test_workspace_integration
 test_example_site
 test_failures

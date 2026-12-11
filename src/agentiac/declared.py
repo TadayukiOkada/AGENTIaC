@@ -105,6 +105,12 @@ def setting(name, root=None):
         f'add `{name}: <value>` under all.vars (docs/implementation-plan/site-separation.md D8.2)'))
 
 
+def optional_setting(name, root=None):
+    """The declared value of an optional site-wide setting (any YAML value), or None when the site has none."""
+    value = _group_vars(root).get(name)
+    return None if value in (None, '') else value
+
+
 def hosts(root=None):
     """The inventory's hosts under ROOT ({name: facts}, without `all.vars`); {} for a root without an inventory."""
     path = (Path(root) if root is not None else ROOT) / INVENTORY
