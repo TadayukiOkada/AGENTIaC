@@ -853,7 +853,7 @@ def lease(name, host, op, purpose=None):
         argv += ['--purpose', purpose, '--until', LEASE_TERM]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-        ok, detail = done.returncode == 0, (done.stdout + done.stderr).strip()
+        ok, detail = done.returncode == 0, ((done.stdout or '') + (done.stderr or '')).strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         ok, detail = False, str(exc)
     if ok:
