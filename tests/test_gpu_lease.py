@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -173,18 +174,24 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual((code, lease), (1, ['clear']))
         self.assertIn('agent-infra-front', json.dumps([c.args for c in print.call_args_list]))
 
+    def owner(self):
+        return borrow.mutation.hold_or_exit.return_value.__enter__.return_value
+
     def test_a_release_whose_teardown_is_not_verified_keeps_the_record_and_the_lease(self):
         for text in ('units=\nuser_units=\ncontainers=\ngpu_apps=\nprobes=failed\n',
-                     'units=\nuser_units=\ncontainers=\ngpu_apps=\nprobes=stopping\n',
+                     'units=agent-infra-x\nuser_units=\ncontainers=\ngpu_apps=\nprobes=failed\n',
                      'units=\nuser_units=\ngpu_apps=\nprobes=ok\n',
                      'units=\nuser_units=\ncontainers=\ngpu_apps=\n'):
             code, lease = self.release(text)
             self.assertEqual((code, lease), (1, []), text)
+            self.assertTrue(any('"gpu_lease_released": false' in str(c.args[0]) for c in print.call_args_list))
+        self.owner().settled.assert_not_called()   # uncertain: the serving change stays open until reconciled
 
-    def test_a_refused_give_back_fails_the_release(self):
+    def test_a_refused_give_back_fails_the_release_but_settles_the_teardown(self):
         code, lease = self.release(self.CLEAN, lease_code=1)
         self.assertEqual((code, lease), (1, [('lease-cmd', 'gpu', 'release'), 'clear']))
         self.assertTrue(any('"gpu_lease_released": false' in str(c.args[0]) for c in print.call_args_list))
+        self.owner().settled.assert_called_once()   # a retry of release is not blocked by its own fence
 
     def test_an_unleased_release_is_unchanged(self):
         for text in (self.CLEAN, 'units=\nuser_units=\ncontainers=\ngpu_apps=\n'):
@@ -206,6 +213,7 @@ class ReleaseScriptTests(unittest.TestCase):
 case " $* " in
   *" list-units "*)
     [ -n "$FAIL_LIST" ] && exit 1
+    case " $* " in *" --user "*) [ -n "$FAIL_USER" ] && exit 1;; esac
     case " $* " in *deactivating*) [ -n "$STOPPING" ] && echo "$STOPPING loaded deactivating running x";; esac
     exit 0;;
   *" is-active "*) exit 3;;
@@ -213,10 +221,16 @@ esac
 exit 0
 '''
 
-    def run_script(self, docker=True, **env):
+    def run_script(self, docker=True, user_manager=True, host=None, **env):
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = Path(tmp)
-            for tool in ('awk', 'xargs', 'cut', 'echo'):
+            bin_dir, runtime = Path(tmp) / 'bin', Path(tmp) / 'run'
+            bin_dir.mkdir()
+            (runtime / 'systemd').mkdir(parents=True)
+            if user_manager:
+                sock = socket.socket(socket.AF_UNIX)
+                sock.bind(str(runtime / 'systemd' / 'private'))
+                self.addCleanup(sock.close)
+            for tool in ('awk', 'xargs', 'cut', 'echo', 'id'):
                 (bin_dir / tool).symlink_to(shutil.which(tool))
             scripts = {'systemctl': self.SYSTEMCTL, 'sudo': '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n',
                        'nvidia-smi': '#!/bin/sh\nexit 0\n'}
@@ -225,21 +239,34 @@ exit 0
             for name, body in scripts.items():
                 (bin_dir / name).write_text(body)
                 (bin_dir / name).chmod(0o755)
-            done = subprocess.run([shutil.which('bash'), '-s'], input=borrow.RELEASE % borrow.WORKER_SCOPE,
+            done = subprocess.run([shutil.which('bash'), '-s'], input=borrow.release_script(host or {'gpu_lease': True}),
                                   capture_output=True, text=True, timeout=60,
-                                  env={'PATH': str(bin_dir), 'HOME': tmp, **env})
+                                  env={'PATH': str(bin_dir), 'HOME': tmp, 'XDG_RUNTIME_DIR': str(runtime), **env})
         self.assertEqual(done.returncode, 0, done.stderr)
         return borrow.parse_report(done.stdout)
 
-    def test_a_clean_host_is_verified(self):
-        self.assertTrue(self.run_script()['complete'])
-        self.assertTrue(self.run_script(docker=False)['complete'])   # no docker: no containers to stop
+    def left(self, report):
+        return report['units'] + report['user_units'] + report['containers']
 
-    def test_failed_queries_or_stopping_units_are_not_verified(self):
-        for env in ({'FAIL_LIST': '1'}, {'FAIL_DOCKER': '1'}, {'STOPPING': f'{borrow.PREFIX}-x.service'}):
-            report = self.run_script(**env)
+    def test_an_unleased_host_runs_the_teardown_unchanged(self):
+        self.assertEqual(borrow.release_script({}), borrow.RELEASE % borrow.WORKER_SCOPE)
+        self.assertEqual(borrow.release_script({'ansible_connection': 'local'}), borrow.RELEASE % borrow.CONTROL_SCOPE)
+
+    def test_a_clean_host_is_verified(self):
+        for kwargs in ({}, {'docker': False}, {'user_manager': False, 'FAIL_USER': '1'}):
+            report = self.run_script(**kwargs)
+            self.assertTrue(report['complete'], kwargs)
+            self.assertEqual(self.left(report), [], kwargs)
+
+    def test_failed_queries_are_not_verified(self):
+        for env in ({'FAIL_LIST': '1'}, {'FAIL_DOCKER': '1'}, {'FAIL_USER': '1'}):
+            report = self.run_script(**env)   # with a user manager, its failed query counts
             self.assertFalse(report['complete'], env)
-            self.assertEqual(report['units'] + report['user_units'] + report['containers'], [], env)
+            self.assertEqual(self.left(report), [], env)
+
+    def test_a_unit_still_stopping_is_left(self):
+        report = self.run_script(STOPPING=f'{borrow.PREFIX}-x.service')
+        self.assertIn(f'{borrow.PREFIX}-x.service', self.left(report))
 
 
 if __name__ == '__main__':

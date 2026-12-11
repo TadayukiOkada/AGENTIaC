@@ -59,27 +59,44 @@ PREFIX = declared.setting('resource_prefix', ROOT)   # every deployed name is <p
 # On a borrowed worker everything named <prefix>* is ours. On the control host
 # the gateway, tunnels and evaluations share that prefix, so only inference stops.
 RELEASE = r'''
-set -o pipefail  # a failed query must not read as an empty list (probes= below)
 sudo -n systemctl stop %(prefix)s-ondemand 2>/dev/null || true  # first: it would load the model again
-units() { systemctl $1 list-units --plain --no-legend --state=${2:-active,activating,reloading} '%(units)s' | awk '$1 !~ /^%(prefix)s-spark-(archive|cleanup)-/ {print $1}' | xargs; }
+units() { systemctl $1 list-units --plain --no-legend --state=active,activating,reloading '%(units)s' | awk '$1 !~ /^%(prefix)s-spark-(archive|cleanup)-/ {print $1}' | xargs; }
 sudo -n systemctl stop %(prefix)s-inference 2>/dev/null || true
 for u in $(units --system); do sudo -n systemctl stop "$u"; done
 for u in $(units --user); do systemctl --user stop "$u"; done
 for c in $(docker ps -q --filter %(containers)s); do docker stop -t 60 "$c" >/dev/null; done
-probes=ok  # ok only when every query behind the lists answered and nothing of ours is still stopping
-system=$(units --system) || probes=failed
-user=$(units --user) || probes=failed
-stopping_system=$(units --system deactivating) || probes=failed
-stopping_user=$(units --user deactivating) || probes=failed
-[ -z "$stopping_system$stopping_user" ] || [ "$probes" != ok ] || probes=stopping
+echo "units=$(units --system) $(systemctl is-active --quiet %(prefix)s-ondemand && echo %(prefix)s-ondemand)"
+echo "user_units=$(units --user)"
+echo "containers=$(docker ps -q --filter %(containers)s | xargs)"
+echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | xargs)"
+'''
+# Appended for a host that declares gpu_lease: its report lines (the last of each key counts) come from one query per
+# manager over every state of ours, including units still stopping, and say probes=ok only when each query answered,
+# so the GPU lease is never given back on a report that only looks empty. Unleased hosts run RELEASE unchanged.
+VERIFY_RELEASE = r'''
+set -o pipefail
+probes=ok
+listed() { systemctl $1 list-units --plain --no-legend --state=active,activating,reloading,deactivating '%(units)s' | awk '$1 !~ /^%(prefix)s-spark-(archive|cleanup)-/ {print $1}' | xargs; }
+system=$(listed --system) || probes=failed
+if ! user=$(listed --user); then
+  user=
+  # without a user manager (no private socket) no user unit of ours can run; with one, the failed query counts
+  if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/private" ]; then probes=failed; fi
+fi
 containers=
 if command -v docker >/dev/null; then containers=$(docker ps -q --filter %(containers)s | xargs) || probes=failed; fi
 echo "units=$system $(systemctl is-active --quiet %(prefix)s-ondemand && echo %(prefix)s-ondemand)"
 echo "user_units=$user"
 echo "containers=$containers"
-echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | xargs)"
 echo "probes=$probes"
 '''
+
+
+def release_script(host):
+    scope = CONTROL_SCOPE if host.get('ansible_connection') == 'local' else WORKER_SCOPE
+    return RELEASE % scope + (VERIFY_RELEASE % scope if host.get('gpu_lease') else '')
+
+
 WORKER_SCOPE = {'units': f'{PREFIX}*', 'containers': 'label=io.agent-infra.owner=agent-infra', 'prefix': PREFIX}
 CONTROL_SCOPE = {'units': f'{PREFIX}-inference*', 'containers': f'name=^{PREFIX}-inference$', 'prefix': PREFIX}
 PROXY = f'{PREFIX}-ondemand'
@@ -1004,7 +1021,7 @@ def _release_owned(name, host, owner):
             raise SystemExit('the default local-coder target is on this host; change gateway/local-coder.json first')
         route.set_owned(default, owner)
     owner.begin()
-    script = RELEASE % (CONTROL_SCOPE if host.get('ansible_connection') == 'local' else WORKER_SCOPE)
+    script = release_script(host)
     remote = on_host(host, ['bash', '-s'], input=script, timeout=300)
     if remote.returncode:
         raise SystemExit(f'remote release failed on {name}: {remote.stderr.strip()}')
@@ -1014,21 +1031,28 @@ def _release_owned(name, host, owner):
     report = parse_report(remote.stdout)
     left = report['units'] + report['user_units'] + report['containers']
     leased = bool(host.get('gpu_lease'))
-    if leased and not left and not report['complete']:
-        # the host did not answer every teardown query (or something is still stopping): nothing is known to be
-        # gone, so the claim record and the GPU lease both stay and the release fails
-        print(json.dumps({'released': name, 'left': left, 'teardown_verified': False,
+    if leased and not report['complete']:
+        # a teardown query failed: nothing is known to be gone, so the claim record and the GPU lease both stay, and
+        # the serving change stays open (uncertain) until someone has looked at the host
+        print(json.dumps({'released': name, 'left': left, 'teardown_verified': False, 'gpu_lease_released': False,
                           'gpu_apps_not_ours_to_stop': report['gpu_apps']}))
-        print(f'{name}: the teardown could not be verified (a query failed or a unit is still stopping); the claim '
-              f'and its GPU lease stay: run `{cli_name()} release {name}` again', file=sys.stderr)
+        print(f'{name}: the teardown could not be verified (a query on the host failed: '
+              f'{remote.stderr.strip()[-400:] or "no message"}); the claim and its GPU lease stay. Check the host, '
+              f'settle this release with `{cli_name()} ops reconcile-mutation` (intent {owner.record["id"]}, '
+              f'--confirmed), then run `{cli_name()} release {name}` again', file=sys.stderr)
         raise SystemExit(1)
     given = lease(name, host, 'release') if leased and not left else None   # given back before the record goes
     claims.clear(ROOT, name)
     print(json.dumps({'released': name, 'left': left, 'gpu_apps_not_ours_to_stop': report['gpu_apps'],
                       **({'gpu_lease_released': bool(given)} if leased else {})}))
-    if left or given is False:
-        if leased and left:
+    if left:
+        if leased:
             print(f'note: {name} keeps its GPU lease while units or containers of ours are left', file=sys.stderr)
+        raise SystemExit(1)
+    if given is False:
+        owner.settled()   # the serving teardown was verified; only the lease is left, and release can retry it
+        print(f'{name}: everything of ours stopped but the GPU lease was not given back; run `{cli_name()} release '
+              f'{name}` again', file=sys.stderr)
         raise SystemExit(1)
 
 
