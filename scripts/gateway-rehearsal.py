@@ -182,6 +182,7 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   custom_auth: gateway_callbacks.custom_auth
   custom_auth_run_common_checks: true
+  disable_model_info_refresh: true
 """
 
 

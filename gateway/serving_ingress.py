@@ -42,7 +42,7 @@ def settle_reservation(capacity, reservation, worker_status):
 # It is consumed once by the outbound bridge after LiteLLM translates the body.
 BRIDGE_HEADER = 'x-agentiac-bridge'
 BRIDGE_PATH = '/_agentiac/worker'
-PIN = '1.109.1'
+PIN = '1.114.1'
 DISPATCH = None
 
 
