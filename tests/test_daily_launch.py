@@ -194,6 +194,15 @@ class DailyLaunchTests(unittest.TestCase):
                 self.assertIn('cannot be combined', stderr)
         self.assertFalse(self.state.with_name('runs').exists())
 
+    def test_agent_dir_is_refused_so_the_generated_profile_stays_in_force(self):
+        for flags in (('--agent-dir', '/tmp/other'), ('--agent-dir=/tmp/other',)):
+            with self.subTest(flags=flags):
+                process = self.start('--', *flags)
+                _, stderr = process.communicate(timeout=30)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn('--agent-dir is chosen by this launcher', stderr)
+        self.assertFalse(self.state.with_name('runs').exists())
+
     def test_public_code_parser_passes_the_exact_session_id(self):
         args = command.build_parser().parse_args(['code', str(self.repo), '--resume-id', 'test-id'])
         args.extra = []

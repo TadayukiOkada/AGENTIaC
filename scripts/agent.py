@@ -566,6 +566,10 @@ def main():
     resuming = args.resume or args.resume_id is not None
     if resuming and any(arg.partition('=')[0] in SESSION_FLAGS for arg in extra):
         parser.error('--resume and --resume-id cannot be combined with pi session selection flags')
+    # pi 1.10 reads --agent-dir before its config and points PI_CODING_AGENT_DIR at it, which would
+    # replace this run's generated models.json, settings and credential with another profile.
+    if any(arg.partition('=')[0] == '--agent-dir' for arg in extra):
+        parser.error('--agent-dir is chosen by this launcher; it cannot be passed to pi')
 
     os.umask(0o077)
     top = toplevel(args.repo.resolve()).resolve()
