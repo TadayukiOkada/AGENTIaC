@@ -104,6 +104,21 @@ def write_settings(state, block, *, inherit=None):
     atomic_json(path, settings)
 
 
+def write_mcp(state, *, inherit=None):
+    """Copy saved MCP server configuration into this run's pi directory when present."""
+    path = state / 'mcp.json'
+    source = (inherit or state) / 'mcp.json'
+    try:
+        config = json.loads(source.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return
+    except ValueError as error:
+        raise SystemExit(f'{source} is not valid JSON ({error}); fix or remove it') from error
+    if not isinstance(config, dict):
+        raise SystemExit(f'{source} must contain a JSON object; fix or remove it')
+    atomic_json(path, config)
+
+
 def target(alias):
     """(target name, spec) in gateway/local-coder.json for a local-coder ALIAS, or None for other aliases."""
     routes = json.loads(route.ROUTES.read_text())
@@ -534,6 +549,7 @@ def launch_config(args, directory, config, top, credential, cloud_allowed=False)
     models = config['providers']['local-infra']['models']
     block = compaction(models)
     write_settings(directory, block, inherit=STATE)
+    write_mcp(directory, inherit=STATE)
     # Always loaded, not a flag: a session that never compacts loses its whole context.
     env['AGENTIAC_COMPACTION_GUARD_LOG'] = str(STATE / 'compaction-guard-log.jsonl')
     model_args = ['-e', str(COMPACTION_GUARD)] + model_args

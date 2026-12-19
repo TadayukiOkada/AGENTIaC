@@ -132,6 +132,7 @@ class DailyLaunchTests(unittest.TestCase):
             settings = json.loads((run / 'settings.json').read_text())
             self.assertTrue(settings['quietStartup'])
             self.assertEqual(settings['compaction']['reserveTokens'], reserve)
+            self.assertFalse((run / 'mcp.json').exists())
             self.assertEqual(launch['compaction_log'], str(self.state / 'compaction-guard-log.jsonl'))
             metadata = json.loads((run / 'launch.json').read_text())
             self.assertEqual(metadata['id'], run.name)
@@ -202,6 +203,28 @@ class DailyLaunchTests(unittest.TestCase):
                 self.assertNotEqual(process.returncode, 0)
                 self.assertIn('--agent-dir is chosen by this launcher', stderr)
         self.assertFalse(self.state.with_name('runs').exists())
+
+    def test_saved_mcp_config_is_copied_privately_into_each_run(self):
+        original_mcp = '{"mcpServers": {"demo": {"command": "echo"}}}\n'
+        (self.state / 'mcp.json').write_text(original_mcp)
+        router = self.start('--alias', 'router', wait=True)
+        fixed = self.start('--alias', 'fixed', wait=True)
+        for launch in (self.result(router), self.result(fixed)):
+            mcp_path = Path(launch['directory']) / 'mcp.json'
+            self.assertTrue(mcp_path.is_file())
+            self.assertEqual(json.loads(mcp_path.read_text()), json.loads(original_mcp))
+            self.assertEqual(stat.S_IMODE(mcp_path.stat().st_mode), 0o600)
+        self.assertEqual((self.state / 'mcp.json').read_text(), original_mcp)
+
+    def test_invalid_saved_mcp_config_fails_before_launch(self):
+        for payload, expected in (('{', 'is not valid JSON'), ('[]', 'must contain a JSON object')):
+            with self.subTest(payload=payload):
+                (self.state / 'mcp.json').write_text(payload)
+                process = self.start('--alias', 'fixed')
+                _, stderr = process.communicate(timeout=30)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn('mcp.json', stderr)
+                self.assertIn(expected, stderr)
 
     def test_public_code_parser_passes_the_exact_session_id(self):
         args = command.build_parser().parse_args(['code', str(self.repo), '--resume-id', 'test-id'])

@@ -78,8 +78,9 @@ files, tracked changes in the original repository, and diverged histories, perfo
 fast-forward without committing or deleting the worktree.
 
 `pi` runs on the control host with read/edit/write/bash tools and no permission prompts.
-Per-launch `pi` settings and sessions live in `artifacts/agents/runs/<id>` (isolated from any
-personal `pi` configuration); append-only logs remain in `artifacts/agents/pi-daily`.
+Per-launch `pi` settings, optional `mcp.json` (inherited from `artifacts/agents/pi-daily` when
+present), and sessions live in `artifacts/agents/runs/<id>` (isolated from any personal `pi`
+configuration); append-only logs remain in `artifacts/agents/pi-daily`.
 
 ### Long sessions and compaction
 
