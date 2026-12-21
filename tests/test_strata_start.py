@@ -237,6 +237,16 @@ class StrataBackendStartTests(unittest.TestCase):
         self.assertEqual(cfg['args'], ['--pack', 'p', '--max-context', '131072'])
         self.assertEqual(runner.check_cpu_quota(None, 800), None)
 
+    def test_an_engine_whose_window_has_another_name_is_checked_and_set_under_it(self):
+        nemochonk = {'engine_options': {'max_context': '--ctx'}}
+        self.assertEqual(runner.context_flag(nemochonk), '--ctx')
+        self.assertEqual(runner.context_flag({}), '--max-context')
+        args = ['--model', '/r/U.strata', '--ctx', '262144']
+        runner.set_context(args, 262144, 131072, runner.context_flag(nemochonk))
+        self.assertEqual(args, ['--model', '/r/U.strata', '--ctx', '131072'])
+        with self.assertRaisesRegex(RuntimeError, 'prepared context differs'):
+            runner.set_context(['--ctx', '131072'], 262144, 131072, '--max-context')
+
     def test_an_engine_that_takes_the_same_setting_under_another_name_gets_that_name(self):
         coder = copy.deepcopy(CODER_MANIFEST)
         coder['engine_options'] = {'vram_reserve_mib': '--reserve-mib', 'mmap_experts': '--mmap-experts auto'}
