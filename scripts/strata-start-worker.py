@@ -226,13 +226,16 @@ def required_bytes(backend, node):
     return (need + HEADROOM_GIB) * 1024**3
 
 
-def set_context(engine_args, prepared, wanted):
-    """Check the prepared --max-context, then serve WANTED (at most the prepared one)."""
-    if '--max-context' not in engine_args or engine_args[engine_args.index('--max-context') + 1] != str(prepared):
+def set_context(engine_args, prepared, wanted, flag='--max-context'):
+    """Check the prepared context flag, then serve WANTED (at most the prepared one).
+
+    FLAG is what this engine calls its window (engine_option_names: the Qwen engines' --max-context, strata-nemochonk's
+    --ctx); the check is the same whichever name it has."""
+    if flag not in engine_args or engine_args[engine_args.index(flag) + 1] != str(prepared):
         raise RuntimeError('prepared context differs')
     if wanted > prepared:
         raise RuntimeError('context above the prepared one')
-    engine_args[engine_args.index('--max-context') + 1] = str(wanted)
+    engine_args[engine_args.index(flag) + 1] = str(wanted)
 
 
 def set_flag(engine_args, flag, value):
@@ -262,6 +265,13 @@ def engine_option_names(backend):
     merged.update({key: value for key, value in (backend or {}).get('engine_options', {}).items()
                    if key in QWEN_ENGINE_OPTIONS})
     return merged
+
+
+def context_flag(backend):
+    """What this engine calls its served window: `engine_options.max_context`, else the Qwen engines' --max-context.
+
+    strata-nemochonk takes `--ctx N` (strata_control/nemochonk_fit.PACK_ENGINE_FLAGS), and setup writes it so."""
+    return (backend.get('engine_options') or {}).get('max_context') or '--max-context'
 
 
 def drop_flag(args, flag):
@@ -533,7 +543,7 @@ def main():
     configs = [Path(prepared['config'])]
     cfg = json.loads(configs[0].read_text())
     for path in [str(a) for a in cfg.get('args', [])
-                 if str(a).startswith('/') and str(a).endswith(('.gguf', '.bin'))]:
+                 if str(a).startswith('/') and str(a).endswith(('.gguf', '.bin', '.strata'))]:
         if not Path(path).is_relative_to(root):   # a start serves the weights this root prepared, never another's
             raise RuntimeError('prepared config names a model file outside the root: ' + path)
     import sys
@@ -549,7 +559,7 @@ def main():
     cfg.update(host='127.0.0.1', port=args.port, api_key=key, reasoning_effort='none')
     add_engine_env(cfg, backend, args.node)
     engine_args = cfg['args']
-    set_context(engine_args, backend['context'], context)
+    set_context(engine_args, backend['context'], context, context_flag(backend))
     reserve = set_vram_reserve(cfg, backend, args.node)
     pool_workers = set_pool_workers(cfg, backend, args.node)
     drafter = set_drafter(cfg, backend, args.node, root)

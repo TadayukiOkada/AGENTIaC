@@ -166,7 +166,10 @@ class CrossFileTests(unittest.TestCase):
                 continue
             for name in manifest['workers']:
                 with self.subTest(path.name, host=name):
-                    self.assertIn(manifest['source_version'], HOSTS[name].get('strata_trial_roots', {}))
+                    # borrow.strata_root: a key naming the manifest wins over its engine version's key
+                    roots = HOSTS[name].get('strata_trial_roots', {})
+                    self.assertTrue(path.stem in roots or manifest['source_version'] in roots,
+                                    f"{name} declares no root for {path.stem} or {manifest['source_version']}")
 
     def test_a_retired_manifest_is_declared_by_nothing_that_could_start_it(self):
         declared_backends = {target.get('backend') for target in ROUTES['targets'].values()}

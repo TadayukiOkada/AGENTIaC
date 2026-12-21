@@ -20,6 +20,7 @@ import sys
 FLOOR_GIB = 40      # disk kept free for the owner at all times (strata-128k-plan.md)
 SCRATCH_GIB = 15    # packs, MTP draft layer, build; a manifest raises it per host where that under-counts
 RESERVE_DEFAULT = 700  # upstream's --vram-reserve-mib default, for a manifest that names none
+MODEL_SUFFIXES = ('.gguf', '.bin', '.strata')  # what an engine command line names as a model file; `.strata` is Strata's own pack
 FICLONE = 0x40049409  # the same-superblock clone ioctl (independent inode, shared extents)
 ISOLATED_INPUTS = ('prepare-worker.py', 'start-worker.py', 'backends', 'prepare.lock', 'api-key-claim.env')
 
@@ -106,6 +107,16 @@ def cuda_toolkit(backend):
     return major
 
 
+#: Where Strata's per-user component folder is inside a prepared root: setup and serve run with HOME=<root>/home (and,
+#: isolated, XDG_DATA_HOME=<root>/home/.local/share), and strata_control/engine_component.components_dir() is
+#: <XDG_DATA_HOME or HOME/.local/share>/strata/components. Both resolve to this.
+COMPONENTS = Path('home/.local/share/strata/components')
+#: The feed a root with an engine it built itself hands setup: a folder with no feed in it. setup then keeps the engine
+#: that is installed (shape_engine.ensure: "offline with an engine installed: the engine runs") instead of reading the
+#: release feed, which could install a package built for another card over ours.
+NO_FEED = 'feed-none'
+
+
 def setup_argv(node, root, reserve_mib, backend):
     worker = backend['workers'][node]
     # `--build` is what tells setup to compile the engine from the source this preparation cloned, and it is the
@@ -114,19 +125,76 @@ def setup_argv(node, root, reserve_mib, backend):
     # get_dsv41_engine(...)`, setup.py:9455-9461) and stops at its Step 4 - nothing in setup.py builds a DSV41
     # engine, only a hint at 9483 tells a developer to run cmake themselves. Naming the manifest's pinned package
     # with --dsv41-package is the flag upstream offers for exactly this case.
-    engine = (['--dsv41-package', str(root / backend['engine_package']['dir'] / backend['engine_package']['name'])]
-              if backend.get('engine_package') else ['--build'])
+    # A manifest with `engine_build` has had its engine built and installed by this preparation (build_engine) before
+    # setup runs, so setup is told to use what is installed and to read no feed.
+    if backend.get('engine_package'):
+        engine = ['--dsv41-package', str(root / backend['engine_package']['dir'] / backend['engine_package']['name'])]
+    elif backend.get('engine_build'):
+        engine = ['--feed', str(root / NO_FEED)]
+    else:
+        engine = ['--build']
     argv = ['setup.py', '--yes', '--family', backend['family'], '--model', backend['model'],
             '--context', str(backend['context']), '--vision', 'no', '--gpu', '0', '--cuda', str(cuda_toolkit(backend)), *engine,
             '--no-start', '--no-browser', '--data-dir', str(root / 'data'), '--host', '127.0.0.1',
-            '--port', '18085', '--source', 'huggingface', '--vram-reserve-mib', str(reserve_mib)]
+            '--port', '18085', '--source', 'huggingface']
+    if not (backend.get('engine_build') and (backend.get('engine_options') or {}).get('vram_reserve_mib', 0) is None):
+        # A built shape engine with no reserve option (engine_options says null) is not handed one: setup would record
+        # it as the person's "GPU memory for other apps", which serve turns into a cap of its own at every start. The
+        # Qwen and DeepSeek roots keep getting it as they always have.
+        argv += ['--vram-reserve-mib', str(reserve_mib)]
     if worker.get('low_ram', 'auto') != 'auto':
         argv += ['--low-ram', worker['low_ram']]
     if worker.get('drafter'):
         # One drafter per run is Strata's rule (strata_control/drafting.py): naming dflash2 here is what keeps the
         # MTP draft layer's 5.21 GB off the disk, so a root built for one drafter does not quietly hold the other.
         argv += ['--drafter', worker['drafter']]
+    argv += [str(arg) for arg in backend.get('setup_args', [])]
     return argv
+
+
+def engine_build_argv(python, source, root, backend, node):
+    """The command that builds this manifest's engine from the pinned source, for this host's card.
+
+    `engine_build` is for an engine that setup cannot build and the release feed does not carry for the host: Strata's
+    packaging scripts (tools/packaging/<shape>/build.py) build and package one shape engine, and take the card's
+    architecture, the job count and the build and output folders. The architecture is the worker block's `cuda_arch`
+    (the one fact a package built for another card gets wrong), and the job count is the 4 every preparation builds with.
+    """
+    spec = backend['engine_build']
+    return [str(python), str(source / spec['script']), *[str(arg) for arg in spec.get('args', [])],
+            '--cuda-archs', str(build_arch(backend, node)), '--jobs', '4',
+            '--build-dir', str(root / 'engine-build' / 'build'), '--out', str(root / 'engine-build' / 'out')]
+
+
+def build_arch(backend, node):
+    """The card architecture an `engine_build` manifest builds for on NODE, or a refusal before anything is recorded."""
+    arch = backend['workers'][node].get('cuda_arch')
+    if not arch:
+        raise SystemExit(f"{backend['id']} builds its engine (engine_build) but workers.{node} names no cuda_arch")
+    return arch
+
+
+def install_built_engine(root, backend):
+    """Put the one package the build made where Strata looks for an engine of its shape, and say what was put there.
+
+    The build leaves `<out>/<version>-<platform>-<backend>-<variant>/` with `engine-component.json` directly inside it,
+    which is the layout `<components>/<install_dir>/<package>/` asks for (shape_engine.hand_install_note). A second
+    package, or none, is a refusal: which engine a root serves is not a guess.
+    """
+    spec = backend['engine_build']
+    out = root / 'engine-build' / 'out'
+    packages = sorted(p for p in out.iterdir() if p.is_dir() and (p / 'engine-component.json').is_file()) if out.is_dir() else []
+    if len(packages) != 1:
+        raise RuntimeError(f"the engine build left {len(packages)} packages in {out}; {backend['id']} serves exactly one")
+    place = root / COMPONENTS / spec['install_dir']
+    target = place / packages[0].name
+    if place.is_dir():
+        # what an earlier attempt of this root installed goes, whatever its name: the root serves the build it just made
+        for old in place.iterdir():
+            shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+    place.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(packages[0], target, symlinks=True)
+    return {'package': str(target), 'manifest_sha256': digest(target / 'engine-component.json')}
 
 
 def isolated_environment(environ, root, venv):
@@ -313,7 +381,7 @@ def find_config(root, weights):
     raise RuntimeError('no prepared config names ' + first)
 
 
-def audit_config(config, root, engine, weights=None):
+def audit_config(config, root, engine, weights=None, component=None):
     """Audit the generated config before trusting it: the engine is the binary we built and every model
     file it names is inside this root. Returns what the state records (lib_dirs may name system CUDA).
 
@@ -322,10 +390,16 @@ def audit_config(config, root, engine, weights=None):
     A pack built from other bytes would be the thing a measurement is taken from.
     """
     prepared = json.loads(Path(config).read_text(encoding='utf-8-sig'))
-    if Path(str(prepared.get('exe', ''))).resolve() != Path(engine).resolve():
-        raise RuntimeError('prepared config does not name the built engine: ' + str(prepared.get('exe')))
+    exe = str(prepared.get('exe', ''))
+    if component and exe == 'component:' + component:
+        # A shape engine's config names its component, not a path (setup's engine_exe; serve resolves it through
+        # shape_engine.find under HOME=<root>/home). COMPONENT is given only for a root that built and installed its
+        # engine, whose install folder holds that one package (install_built_engine): the reference is ENGINE.
+        pass
+    elif Path(exe).resolve() != Path(engine).resolve():
+        raise RuntimeError('prepared config does not name the built engine: ' + exe)
     args = [str(arg) for arg in prepared.get('args', [])]
-    model_files = [arg for arg in args if arg.startswith('/') and arg.endswith(('.gguf', '.bin'))]
+    model_files = [arg for arg in args if arg.startswith('/') and arg.endswith(MODEL_SUFFIXES)]
     for path in model_files:
         if not Path(path).is_relative_to(root):
             raise RuntimeError('prepared config names a model file outside the root: ' + path)
@@ -514,6 +588,8 @@ def main():
     node_of(backend, args.node)
     args.reserve_mib = resolved_reserve(args, backend)
     args.scratch_gib = resolved_scratch(args.node, backend)
+    if backend.get('engine_build'):
+        build_arch(backend, args.node)
     if args.phase == 'setup':
         raise SystemExit(phase_setup(args))
     args.root.mkdir(parents=True, exist_ok=True)
@@ -569,6 +645,10 @@ def main():
             env = (isolated_environment(os.environ, args.root, venv) if args.isolated else
                    dict(os.environ, HOME=str(home), PATH=str(venv / 'bin') + ':' + os.environ.get('PATH', ''),
                         PYTHONUNBUFFERED='1', OMP_NUM_THREADS='4'))
+            if backend.get('engine_build'):
+                # setup looks for the engine this preparation installs in <XDG_DATA_HOME or HOME/.local/share>/strata, and
+                # the start runs with HOME=<root>/home and no XDG_DATA_HOME: an inherited one would send setup elsewhere
+                env['XDG_DATA_HOME'] = str(home / '.local/share')
             if args.isolated:
                 (home / 'strata-settings.json').write_text(json.dumps({'data_dir': str(args.root / 'data'), 'installs': []}))
             for name in ('HF_ENDPOINT', 'MODELSCOPE_ENDPOINT', 'STRATA_SOURCE', 'STRATA_PREBUILT_URL', 'STRATA_ALLOW_UNPINNED'):
@@ -576,6 +656,15 @@ def main():
             package = verify_engine_package(args.root, backend)
             if package:
                 record('engine-package', package=package)
+            if backend.get('engine_build'):
+                record('engine-build', reused=reused)
+                shutil.rmtree(args.root / 'engine-build' / 'out', ignore_errors=True)  # only this build's package is left there
+                built = subprocess.run(engine_build_argv(python, source, args.root, backend, args.node),
+                                       cwd=source, env=env, timeout=4 * 3600)
+                if built.returncode:
+                    raise RuntimeError('the engine build exited ' + str(built.returncode))
+                (args.root / NO_FEED).mkdir(exist_ok=True)
+                record('engine-installed', reused=reused, engine_package=install_built_engine(args.root, backend))
             record('build-and-download', reused=reused)
             command = [str(python), str(Path(__file__).resolve()), '--phase', 'setup', '--node', args.node,
                        '--root', str(args.root), '--reserve-mib', str(args.reserve_mib),
@@ -608,7 +697,8 @@ def main():
                 fields['drafter_pack'] = fetch_drafter_pack(python, source, args.root, backend, args.node, env)
             config = find_config(args.root, backend['weights'])
             fields['config'] = str(config)
-            fields.update(audit_config(config, args.root, engine, backend['weights']))
+            fields.update(audit_config(config, args.root, engine, backend['weights'],
+                                       component=backend.get('engine_binary') if backend.get('engine_build') else None))
             fields['mtp_verified'] = verify_mtp(python, source, fields.get('mtp_dir'), env)
             record('prepared', **fields)
         except Exception as error:

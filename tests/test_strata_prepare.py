@@ -681,6 +681,122 @@ class DeepSeekV41PreparationTests(unittest.TestCase):
         self.assertNotIn('--dsv41-package', runner.setup_argv('worker-a', Path('/r'), 6144, qwen))
 
 
+
+class BuiltShapeEnginePreparationTests(unittest.TestCase):
+    """A shape engine the release does not ship for the host (NemoChonk on an Orin) is built from the pinned source."""
+
+    NEMOCHONK = {
+        'id': 'fixture-nemochonk', 'family': 'nemochonk', 'model': 'Ultra', 'context': 262144,
+        'cuda_toolkit_major': 13, 'engine_binary': 'strata-nemochonk',
+        'engine_package_dir': 'home/.local/share/strata/components/shapes/nemochonk/engine',
+        'engine_build': {'script': 'tools/packaging/nemochonk/build.py', 'args': ['--backend', 'cuda'],
+                         'install_dir': 'shapes/nemochonk/engine'},
+        'engine_options': {'vram_reserve_mib': None, 'pool_workers': None, 'mmap_experts': None,
+                           'max_context': '--ctx'},
+        'setup_args': ['--mtp', 'off'],
+        'workers': {'worker-e': {'cuda_arch': '87', 'unified_memory': True}},
+    }
+
+    def test_setup_is_told_to_keep_the_built_engine_and_read_no_feed(self):
+        argv = runner.setup_argv('worker-e', Path('/r'), 700, self.NEMOCHONK)
+        self.assertNotIn('--build', argv)
+        self.assertEqual(argv[argv.index('--feed') + 1], '/r/feed-none')
+        self.assertEqual(argv[argv.index('--family') + 1], 'nemochonk')
+        self.assertEqual(argv[-2:], ['--mtp', 'off'])
+
+    def test_a_built_engine_with_no_reserve_option_is_not_handed_one_and_the_others_still_are(self):
+        self.assertNotIn('--vram-reserve-mib', runner.setup_argv('worker-e', Path('/r'), 700, self.NEMOCHONK))
+        coder = {'id': 'fixture-dsv41', 'family': 'deepseek', 'model': 'IQ2_XXS', 'context': 131072,
+                 'cuda_toolkit_major': 13, 'engine_options': {'vram_reserve_mib': None}, 'workers': {'worker-d': {}},
+                 'engine_package': {'dir': 'source/engine-dsv41', 'name': 'p.tar.gz'}}
+        argv = runner.setup_argv('worker-d', Path('/r'), 2048, coder)
+        self.assertEqual(argv[argv.index('--vram-reserve-mib') + 1], '2048')
+        qwen = {'id': 'fixture-qwen', 'family': 'qwen', 'model': 'IQ3_XXS', 'context': 262144,
+                'cuda_toolkit_major': 13, 'workers': {'worker-a': {}}}
+        argv = runner.setup_argv('worker-a', Path('/r'), 6144, qwen)
+        self.assertEqual(argv[argv.index('--vram-reserve-mib') + 1], '6144')
+
+    def test_the_build_is_for_the_workers_card(self):
+        argv = runner.engine_build_argv(Path('/r/.venv/bin/python'), Path('/r/source'), Path('/r'),
+                                        self.NEMOCHONK, 'worker-e')
+        self.assertEqual(argv[:4], ['/r/.venv/bin/python', '/r/source/tools/packaging/nemochonk/build.py',
+                                    '--backend', 'cuda'])
+        self.assertEqual(argv[argv.index('--cuda-archs') + 1], '87')
+        self.assertEqual(argv[argv.index('--jobs') + 1], '4')
+        self.assertEqual(argv[argv.index('--out') + 1], '/r/engine-build/out')
+        no_arch = json.loads(json.dumps(self.NEMOCHONK))
+        no_arch['workers']['worker-e'].pop('cuda_arch')
+        with self.assertRaisesRegex(SystemExit, 'names no cuda_arch'):
+            runner.engine_build_argv(Path('/p'), Path('/s'), Path('/r'), no_arch, 'worker-e')
+
+    def test_a_manifest_that_cannot_build_is_refused_before_the_root_records_a_stage(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'root'
+            manifest = json.loads(json.dumps(self.NEMOCHONK))
+            manifest['workers']['worker-e'].pop('cuda_arch')
+            manifest.update(files=[{'path': 'nemochonk/U.strata', 'size': 1, 'sha256': '0' * 64}],
+                            source_revision='0' * 40, model_repository='r', model_revision='0' * 40)
+            path = Path(directory) / 'm.json'
+            path.write_text(json.dumps(manifest))
+            argv = ['prepare-worker.py', '--node', 'worker-e', '--root', str(root), '--backend', str(path)]
+            with patch.object(sys, 'argv', argv), self.assertRaisesRegex(SystemExit, 'names no cuda_arch'):
+                runner.main()
+            self.assertFalse((root / runner.state_name(manifest)).exists())
+
+    def test_the_one_built_package_is_installed_where_strata_looks_and_found_as_the_engine(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / 'engine-build/out/0.1.87-linux-aarch64-cuda-cuda13'
+            package.mkdir(parents=True)
+            (package / 'engine-component.json').write_text('{"id": "strata-nemochonk"}')
+            (package / 'strata-nemochonk').write_text('engine')
+            installed = runner.install_built_engine(root, self.NEMOCHONK)
+            target = root / 'home/.local/share/strata/components/shapes/nemochonk/engine/0.1.87-linux-aarch64-cuda-cuda13'
+            self.assertEqual(installed['package'], str(target))
+            self.assertEqual(installed['manifest_sha256'],
+                             hashlib.sha256(b'{"id": "strata-nemochonk"}').hexdigest())
+            self.assertEqual(runner.prepared_engine(root, root / 'source', self.NEMOCHONK),
+                             target / 'strata-nemochonk')
+            stale = target.parent / '0.1.86-linux-aarch64-cuda-cuda13'  # an earlier attempt's package of another name
+            stale.mkdir()
+            (stale / 'strata-nemochonk').write_text('old engine')
+            runner.install_built_engine(root, self.NEMOCHONK)  # a resumed preparation replaces what the root held
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name])
+            (root / 'engine-build/out/second').mkdir()
+            (root / 'engine-build/out/second/engine-component.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'left 2 packages'):
+                runner.install_built_engine(root, self.NEMOCHONK)
+
+    def test_a_pack_named_on_the_command_line_is_a_model_file_inside_the_root(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = root / 'strata-nemochonk'
+            engine.write_text('engine')
+            config = root / 'strata-nemochonk-ultra.json'
+            config.write_text(json.dumps({'exe': str(engine), 'args': [
+                '--model', str(root / 'data/models/nemochonk/U.strata'), '--ctx', '262144']}))
+            self.assertEqual(runner.audit_config(config, root, engine)['model_files'], 1)
+            config.write_text(json.dumps({'exe': str(engine), 'args': ['--model', '/elsewhere/U.strata']}))
+            with self.assertRaisesRegex(RuntimeError, 'outside the root'):
+                runner.audit_config(config, root, engine)
+
+    def test_a_shape_engine_config_names_its_component_and_only_a_built_root_accepts_that(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = root / 'strata-nemochonk'
+            config = root / 'strata-nemochonk-ultra.json'
+            config.write_text(json.dumps({'exe': 'component:strata-nemochonk', 'args': [
+                '--model', str(root / 'data/models/nemochonk/U.strata'), '--ctx', '262144']}))
+            self.assertEqual(runner.audit_config(config, root, engine, component='strata-nemochonk')['model_files'], 1)
+            with self.assertRaisesRegex(RuntimeError, 'does not name the built engine'):
+                runner.audit_config(config, root, engine)
+            with self.assertRaisesRegex(RuntimeError, 'does not name the built engine'):
+                runner.audit_config(config, root, engine, component='strata-other')
+
 class TerminalSubdirLayoutTests(unittest.TestCase):
     """Strata 0.2.16+ places setup.py, tools/, strata.py, and compiled engine/ under source/terminal/."""
 
