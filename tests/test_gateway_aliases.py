@@ -166,6 +166,25 @@ class Inventory(unittest.TestCase):
                 self.assertIn(facts['source_alias'], ALIASES)
                 self.assertIn(facts['source_alias'], ROUTES)
 
+    def test_a_route_target_reaches_its_backend_through_a_transport_that_expects_its_served_id(self):
+        """The pre-call check refuses a request unless the transport's model id is in the front's /v1/models.
+
+        A target that names a manifest but borrows another model's transport passes every other table check and
+        is then refused with 503 `Required model profile is not loaded` at its first request: what happened to
+        the first target of a second model on one host (Strata NemoChonk beside Qwen on orin2, 2026-12-21). Only
+        a manifest that declares `served_model` can be compared; one that does not is left to the check.
+        """
+        for target, facts in TARGETS.items():
+            path = SITE / 'backends' / f"{facts.get('backend')}.json"
+            if 'backend' not in facts or not path.exists():
+                continue
+            served = json.loads(path.read_text()).get('served_model')
+            if served is None:
+                continue
+            with self.subTest(target=target, backend=facts['backend'], transport=facts['source_alias']):
+                self.assertEqual(ALIASES[facts['source_alias']]['model'], 'openai/' + served)
+                self.assertEqual(ROUTES[facts['source_alias']][1], served)
+
 
 class GeneratedTables(unittest.TestCase):
     """D3.1, M8 (T8.6): nodes.json is the callbacks' only source, so it has to be complete on its own."""
