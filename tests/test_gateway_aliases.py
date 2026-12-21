@@ -171,7 +171,7 @@ class Inventory(unittest.TestCase):
 
         A target that names a manifest but borrows another model's transport passes every other table check and
         is then refused with 503 `Required model profile is not loaded` at its first request: what happened to
-        the first target of a second model on one host (Strata NemoChonk beside Qwen on orin2, 2026-12-21). Only
+        the first target of a second model on one host (a Strata shape engine beside Qwen, 2026-12-21). Only
         a manifest that declares `served_model` can be compared; one that does not is left to the check.
         """
         for target, facts in TARGETS.items():
