@@ -291,7 +291,10 @@ inodes.
   compatibility checks without modifying services or routes.
 - **Ladder guard**: `scripts/ladder.py run --alias <alias> ...` checks `GET /ondemand/status`
   against `artifacts/gateway/routes.json` before, between, and after depths so measurements
-  never attribute to the wrong backend.
+  never attribute to the wrong backend. `--reasoning-effort LEVEL` sends that thinking level;
+  without it the server's default applies. The manifest records what was sent, each case how
+  much reasoning came back, and `compare` prints whether the two runs match: compare answers
+  only between runs that do.
 - **Evaluation watchdogs**: `agentiac eval watch check|status|ack` inspects
   `<prefix>-evaluation-watch.timer` and `<prefix>-evaluation-watch-health.timer`;
   `<prefix>-update-check.timer` runs `ops update check --notify` daily. For concurrency

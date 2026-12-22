@@ -13,6 +13,10 @@ run     For each depth and repetition: a cold request (real llama.cpp source wit
         front answers at /ondemand/status, and refuses a mismatch (T4.1) — the
         ladder talks to the backend directly, so the gateway's own refusal does not
         cover it. What it read is kept in artifacts/ladder/<label>/identity.json.
+        --reasoning-effort is sent as `reasoning_effort`; without it nothing is sent
+        and the server's own default decides whether the model thinks. The manifest
+        keeps what was sent and every case keeps how much reasoning came back, since
+        two runs that differ in thinking do not compare on answers.
 report  Medians per depth from a label's results.
 """
 import argparse
@@ -53,6 +57,7 @@ ANCHOR_WIDTH = 3000          # characters of source around each anchor
 POSITIONS = (0.1, 0.5, 0.9)  # anchor depths within the padding
 FOLLOW_UP = ('Now write a detailed, section-by-section technical walkthrough of every file in the supplied source: '
              'what each part does and how the parts interact. Write at least 3000 words and do not stop early.')
+MATCH = {True: 'yes', False: 'NO', None: 'unknown'}
 SYSTEM = 'Answer from the supplied source code. Follow the requested format.'
 
 
@@ -214,12 +219,14 @@ def fit_padding(count, target, low=0, high=2_000_000):
     return best
 
 
-def stream_chat(base, key, model, messages, max_tokens):
-    """One streamed chat completion: text, finish reason, usage, TTFT and total time."""
+def stream_chat(base, key, model, messages, max_tokens, reasoning_effort=None):
+    """One streamed chat completion: text, reasoning length, finish reason, usage, TTFT and total time."""
     body = {'model': model, 'messages': [{'role': 'system', 'content': SYSTEM}] + messages, 'stream': True,
             'stream_options': {'include_usage': True}, 'max_tokens': max_tokens, 'temperature': 0, 'seed': 42}
+    if reasoning_effort is not None:
+        body['reasoning_effort'] = reasoning_effort
     started = time.monotonic()
-    first, text, reason, usage = None, [], None, {}
+    first, text, reasoning_chars, reason, usage = None, [], 0, None, {}
     with post(base + '/v1/chat/completions', key, body, 3600) as response:
         for line in response:
             if not line.startswith(b'data:') or line[5:].strip() == b'[DONE]':
@@ -228,12 +235,13 @@ def stream_chat(base, key, model, messages, max_tokens):
             usage = chunk.get('usage') or usage
             for choice in chunk.get('choices', []):
                 delta = choice.get('delta', {})
-                piece = delta.get('content') or delta.get('reasoning_content')
-                if piece:
+                reasoning = delta.get('reasoning_content') or delta.get('reasoning') or ''  # vLLM's name is the second
+                reasoning_chars += len(reasoning)
+                if delta.get('content') or reasoning:
                     first = first if first is not None else time.monotonic() - started
                     text.append(delta.get('content') or '')
                 reason = choice.get('finish_reason') or reason
-    return {'text': ''.join(text), 'finish_reason': reason, 'usage': usage, 'ttft_s': first,
+    return {'text': ''.join(text), 'reasoning_chars': reasoning_chars, 'finish_reason': reason, 'usage': usage, 'ttft_s': first,
             'elapsed_s': time.monotonic() - started}
 
 
@@ -274,11 +282,11 @@ def run(args):
     served = check_identity(folder, args.alias, base, key, expected, baseline, 'before')
     depths = args.depth or default_depths(args.context)
     options = {'alias': args.alias, 'model': model, 'context': args.context, 'depths': depths, 'repeat': args.repeat,
-               'max_tokens': args.max_tokens, 'corpus_revision': REVISION,
+               'max_tokens': args.max_tokens, 'reasoning_effort': args.reasoning_effort, 'corpus_revision': REVISION,
                'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     manifest = folder / 'manifest.json'
     if manifest.exists():
-        saved = json.loads(manifest.read_text())
+        saved = {'reasoning_effort': None, **json.loads(manifest.read_text())}  # a run before the option sent none
         if {k: v for k, v in saved.items() if k != 'runner_sha256'} != {k: v for k, v in options.items() if k != 'runner_sha256'}:
             raise SystemExit('options differ from the saved run; use a new --label')
     else:
@@ -299,13 +307,16 @@ def run(args):
                 nonce = f'{args.label}-{case}-{time.time_ns()}'
                 chars, counted = fit_padding(lambda n: count_tokens(base, key, model, build_prompt(CORPUS, n, nonce)), depth)
                 prompt = build_prompt(CORPUS, chars, nonce)
-                cold = stream_chat(base, key, model, [{'role': 'user', 'content': prompt}], args.max_tokens)
+                cold = stream_chat(base, key, model, [{'role': 'user', 'content': prompt}], args.max_tokens,
+                                   args.reasoning_effort)
                 graded = grader.grade(cold['text'].strip())
                 warm = stream_chat(base, key, model, [{'role': 'user', 'content': prompt},
                                                       {'role': 'assistant', 'content': cold['text']},
-                                                      {'role': 'user', 'content': FOLLOW_UP}], args.max_tokens)
+                                                      {'role': 'user', 'content': FOLLOW_UP}], args.max_tokens,
+                                   args.reasoning_effort)
                 row.update(status='ok', counted_tokens=counted, padding_chars=chars, answer_passed=graded['passed'],
                            answer_content_passed=graded['content_passed'], cold_finish_reason=cold['finish_reason'],
+                           cold_reasoning_chars=cold['reasoning_chars'], warm_reasoning_chars=warm['reasoning_chars'],
                            **measure(cold, warm))
                 (folder / f'answer-{case}.txt').write_text(cold['text'])
             except Exception as error:  # recorded, never retried silently
@@ -319,6 +330,27 @@ def run(args):
     check_identity(folder, args.alias, base, key, expected, served, 'after')
 
 
+def observed_thinking(cases):
+    """Whether the cold answers came with reasoning: 'yes', 'no', 'mixed', or None when no case recorded it."""
+    seen = {bool(c['cold_reasoning_chars']) for c in cases if c.get('cold_reasoning_chars') is not None}
+    if not seen:
+        return None
+    return 'mixed' if len(seen) == 2 else 'yes' if seen.pop() else 'no'
+
+
+def thinking_of(rows, manifest):
+    """One run's thinking: the effort it sent ('not recorded' for a run before the option) and what came back."""
+    return {'sent': manifest.get('reasoning_effort', 'not recorded'),
+            'observed': observed_thinking([c for cases in _latest_by_depth(rows).values() for c in cases])}
+
+
+def thinking_match(base, cand):
+    """Did both runs think alike? None when either did not record it; a mixed run matches nothing."""
+    if None in (base['observed'], cand['observed']):
+        return None
+    return base['observed'] == cand['observed'] != 'mixed'
+
+
 def summarize(rows):
     latest = {}
     for row in rows:
@@ -330,7 +362,7 @@ def summarize(rows):
         values = [c[key] for c in cases if c.get(key) is not None]
         return round(statistics.median(values), 2) if values else None
     return [{'depth': depth, 'ok': sum(c['status'] == 'ok' for c in cases), 'cases': len(cases),
-             'answers_passed': sum(bool(c.get('answer_passed')) for c in cases),
+             'answers_passed': sum(bool(c.get('answer_passed')) for c in cases), 'thinking': observed_thinking(cases),
              **{key: median(cases, key) for key in ('prompt_tokens', 'cold_ttft_s', 'prefill_tok_s', 'warm_ttft_s',
                                                     'decode_tok_s', 'decode_tokens')}}
             for depth, cases in sorted(table.items())]
@@ -387,12 +419,16 @@ def compare_runs(base_label, base_rows, base_manifest, cand_label, cand_rows, ca
         })
     pooled_ratio = (round(statistics.mean(cand_decodes) / statistics.mean(base_decodes), 4)
                     if base_decodes and cand_decodes and statistics.mean(base_decodes) else None)
+    base_thinking, cand_thinking = thinking_of(base_rows, base_manifest), thinking_of(cand_rows, cand_manifest)
     return {
         'baseline': base_label,
         'candidate': cand_label,
         'corpus_match': base_manifest.get('corpus_revision') == cand_manifest.get('corpus_revision'),
         'base_corpus': base_manifest.get('corpus_revision'),
         'cand_corpus': cand_manifest.get('corpus_revision'),
+        'thinking_match': thinking_match(base_thinking, cand_thinking),
+        'base_thinking': base_thinking,
+        'cand_thinking': cand_thinking,
         'base_identity': (base_identity[0].get('served') if base_identity else None),
         'cand_identity': (cand_identity[0].get('served') if cand_identity else None),
         'pooled_decode_ratio': pooled_ratio,
@@ -412,10 +448,17 @@ def _fmt_delta(val):
     return f"{val:+.2f}%"
 
 
+def _fmt_thinking(thinking):
+    sent = 'no effort sent' if thinking['sent'] is None else f"effort {thinking['sent']}"
+    return f"{thinking['observed'] or 'not recorded'} ({sent})"
+
+
 def format_comparison(report):
     lines = [
         f"Ladder comparison: {report['candidate']} vs {report['baseline']}",
         f"Corpus match: {'yes' if report['corpus_match'] else 'NO'} | Pooled decode ratio: {report['pooled_decode_ratio']}",
+        f"Thinking match: {MATCH[report['thinking_match']]} | base {_fmt_thinking(report['base_thinking'])} | "
+        f"cand {_fmt_thinking(report['cand_thinking'])}",
         '',
         '| depth | decode base | decode cand | decode Δ | prefill Δ | cold TTFT Δ | answers (base / cand) |',
         '|---:|---|---|---:|---:|---:|---|',
@@ -444,6 +487,8 @@ def main():
     r.add_argument('--depth', type=int, action='append', help='prompt depth in tokens (repeatable); default by --context')
     r.add_argument('--repeat', type=int, default=3)
     r.add_argument('--max-tokens', type=int, default=1024)
+    r.add_argument('--reasoning-effort', metavar='LEVEL',
+                   help='sent as reasoning_effort, e.g. none or medium; default: not sent, the server decides')
     r.add_argument('--retry-failed', action='store_true')
     p = sub.add_parser('report')
     p.add_argument('label')

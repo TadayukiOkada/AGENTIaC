@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -57,6 +58,64 @@ class LadderTests(unittest.TestCase):
 
 DECLARED = {'backend_id': 'strata-qwen38-iq3xxs-0.2.10', 'manifest_hash': 'a' * 64, 'context': 262144}
 OTHER = {'backend_id': 'strata-qwen38-iq3xxs-0.2.12', 'manifest_hash': 'b' * 64, 'context': 262144}
+
+
+class ThinkingTests(unittest.TestCase):
+    """The level a run asked for reaches the server, and what came back is kept with the case."""
+
+    STREAM = [{'choices': [{'delta': {'reasoning_content': 'abc'}}]}, {'choices': [{'delta': {'reasoning': 'de'}}]},
+              {'choices': [{'delta': {'content': '{}'}, 'finish_reason': 'stop'}]},
+              {'choices': [], 'usage': {'prompt_tokens': 10, 'completion_tokens': 4}}]
+
+    def stream(self, bodies):
+        def post(url, key, body, timeout):
+            bodies.append(body)
+            return io.BytesIO(b''.join(b'data: ' + json.dumps(c).encode() + b'\n\n' for c in self.STREAM) + b'data: [DONE]\n')
+        return mock.patch.object(ladder, 'post', side_effect=post)
+
+    def test_the_effort_is_sent_only_when_given_and_reasoning_is_counted(self):
+        bodies = []
+        with self.stream(bodies):
+            plain = ladder.stream_chat('http://x', 'k', 'm', [], 8)
+            ladder.stream_chat('http://x', 'k', 'm', [], 8, 'none')
+        self.assertNotIn('reasoning_effort', bodies[0])
+        self.assertEqual(bodies[1]['reasoning_effort'], 'none')
+        self.assertEqual((plain['text'], plain['reasoning_chars'], plain['finish_reason']), ('{}', 5, 'stop'))
+
+    def run_ladder(self, directory, bodies, effort):
+        args = SimpleNamespace(alias='a', label='thinking', context=262144, depth=[4096], repeat=1, max_tokens=64,
+                               reasoning_effort=effort, retry_failed=False)
+        git = lambda argv, text: ladder.REVISION + '\n' if 'rev-parse' in argv else ''
+        with self.stream(bodies), mock.patch.object(ladder, 'OUT', Path(directory)), \
+                mock.patch.object(ladder, 'resolve', return_value=('http://x', 'm', 'k')), \
+                mock.patch.object(ladder, 'gateway_route', return_value=['http://x', 'm']), \
+                mock.patch.object(ladder, 'served_identity', return_value=None), \
+                mock.patch.object(ladder.subprocess, 'check_output', side_effect=git), \
+                mock.patch.object(ladder, 'fit_padding', return_value=(100, 4000)), \
+                mock.patch.object(ladder, 'build_prompt', return_value='p'), mock.patch('builtins.print'):
+            ladder.run(args)
+
+    def test_a_run_records_the_effort_and_refuses_to_resume_with_another(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bodies, folder = [], Path(directory) / 'thinking'
+            self.run_ladder(directory, bodies, 'medium')
+            self.assertEqual([body.get('reasoning_effort') for body in bodies], ['medium', 'medium'])   # cold and warm
+            self.assertEqual(json.loads((folder / 'manifest.json').read_text())['reasoning_effort'], 'medium')
+            row = json.loads((folder / 'results.jsonl').read_text())
+            self.assertEqual((row['status'], row['cold_reasoning_chars'], row['warm_reasoning_chars']), ('ok', 5, 5))
+            with self.assertRaisesRegex(SystemExit, 'options differ'):
+                self.run_ladder(directory, bodies, None)
+
+    def test_a_label_saved_before_the_option_resumes_without_an_effort_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_ladder(directory, [], None)
+            manifest = Path(directory) / 'thinking/manifest.json'
+            saved = json.loads(manifest.read_text())
+            del saved['reasoning_effort']
+            manifest.write_text(json.dumps(saved))
+            self.run_ladder(directory, [], None)
+            with self.assertRaisesRegex(SystemExit, 'options differ'):
+                self.run_ladder(directory, [], 'medium')
 
 
 class IdentityGuardTests(unittest.TestCase):
@@ -131,6 +190,22 @@ class IdentityGuardTests(unittest.TestCase):
             self.assertEqual(served, OTHER)
             self.assertEqual([(entry['position'], entry['served']['backend_id']) for entry in checks],
                              [('before', 'strata-qwen38-iq3xxs-0.2.12')])
+
+    def test_compare_says_when_only_one_run_was_thinking(self):
+        def rows(chars):
+            return [{'case': '4096-1', 'depth': 4096, 'status': 'ok', 'answer_passed': True, 'cold_reasoning_chars': chars}]
+        def compare(base, base_manifest, cand, cand_manifest):
+            return ladder.compare_runs('b', base, base_manifest, 'c', cand, cand_manifest)
+        differs = compare(rows(0), {'reasoning_effort': None}, rows(900), {'reasoning_effort': 'medium'})
+        self.assertIs(differs['thinking_match'], False)
+        self.assertIn('Thinking match: NO | base no (no effort sent) | cand yes (effort medium)',
+                      ladder.format_comparison(differs))
+        same = compare(rows(700), {'reasoning_effort': None}, rows(900), {'reasoning_effort': 'medium'})
+        self.assertIs(same['thinking_match'], True)   # what came back decides, not the name that was sent
+        old = compare(rows(None), {}, rows(900), {'reasoning_effort': 'medium'})
+        self.assertIsNone(old['thinking_match'])
+        self.assertIn('Thinking match: unknown | base not recorded (effort not recorded)', ladder.format_comparison(old))
+        self.assertEqual(ladder.observed_thinking(rows(0) + rows(5)), 'mixed')
 
     def test_compare_runs_computes_medians_deltas_and_markdown_table(self):
         base_rows = [
