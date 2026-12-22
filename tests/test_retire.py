@@ -545,6 +545,7 @@ class FakeGraph:
         self.nodes = nodes or NODES
         self.route = route or ROUTE
         self.backends = backends or {}
+        self.profiles = {}
         self.vars = dict(group_vars or {'runtime_image': 'agentiac-runtime:current0000'})
 
 
@@ -601,6 +602,62 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(retire_cmd.exit_code(found), 0, [g for g in found['gates'] if g['status'] != 'ok'])
         self.assertIn(f'what follows is: {errors.command()} ops retire worker-a --name gyro-0.2.11-isolated --purge',
                       retire_cmd.lines(found)[-1])
+
+    # A root as it stands on the day it is retired: no target names it, and its manifest, its ledger line and its
+    # inventory key are all still there, because each of them outlives the move.
+    PINS = {'source_version': '0.2.11', 'workers': {'worker-a': {}}}
+
+    def declared(self, nodes=None, backends=None, **over):
+        targets = {'strata-worker-a-ud-0.2.11-256k': {'node': 'worker-a', 'backend': 'ud-0.2.11'}}
+        return FakeGraph(retention={'worker-a': ledger(**over)}, nodes=nodes, route={'targets': targets},
+                         backends={'gyro-0.2.11': self.PINS, 'gyro-0.2.8': self.PINS, **(backends or {})})
+
+    def serving_gate(self, graph, **asked):
+        found = plan(graph=graph, **asked)
+        retire_cmd.lines(found)                  # the report prints from the same records
+        return next(gate for gate in found['gates'] if gate['id'] == 'serving')
+
+    def test_what_declares_the_root_itself_does_not_refuse_its_retirement(self):
+        for stage in ('check', 'quarantine'):
+            gate = self.serving_gate(self.declared(), stage=stage)
+            self.assertEqual(gate['status'], retire.OK, gate['evidence'])
+
+    def test_a_rollback_line_is_not_a_reference_to_itself(self):
+        path = '/srv/worker/agentiac/strata-0.2.8'
+        with mock.patch.object(retire_cmd, 'manifest_path', return_value=Path('/tmp/manifest.json')), \
+             mock.patch.object(retire_cmd, 'rehearsal', return_value=None):
+            gate = self.serving_gate(self.declared(), stage='thin', handle='gyro-0.2.8',
+                                     reading={path: measured(path)})
+        self.assertEqual(gate['status'], retire.OK, gate['evidence'])
+
+    def test_another_declaration_of_the_same_directory_refuses(self):
+        path = '/srv/worker/agentiac/strata-0.2.11-gyro'
+        shared = {'worker-a': dict(NODES['worker-a'], strata_trial_roots={'0.2.11': path})}
+        inside = {'source_version': '9', 'workers': {'worker-a': {'service': {'root': path + '/other'}}}}
+        line = {'name': 'second-line', 'path': path, 'class': 'persistent', 'form': 'full', 'reason': 'x'}
+        cases = {
+            'ud-0.2.11': self.declared(nodes=shared, backends={'ud-0.2.11': self.PINS}),   # one key, two engines
+            'backends/other.json': self.declared(backends={'other': inside}),
+            'second-line': self.declared(candidate=LEDGER['candidate'] + [line]),
+            'retention worker-a rollback gyro-0.2.8': self.declared(
+                rollback=[dict(LEDGER['rollback'][0], path=path)]),
+        }
+        for name, graph in cases.items():
+            with self.subTest(name):
+                gate = self.serving_gate(graph)
+                self.assertEqual(gate['status'], retire.REFUSE)
+                self.assertIn(name, gate['evidence'])
+
+    def test_every_line_of_the_shipped_ledger_can_be_asked_about(self):
+        """The real graph, not a stand-in for it: a field only the real one has is a path no fake would run."""
+        graph = declared.load()
+        for host, block in graph.retention.items():
+            for state in retention.HELD:
+                for entry in block[state]:
+                    with self.subTest(host=host, line=retention.handle(entry)):
+                        found = plan(host=host, handle=retention.handle(entry), graph=graph,
+                                     reading={entry.get('path'): measured(entry.get('path'))})
+                        self.assertTrue(retire_cmd.lines(found))
 
     def test_a_name_the_ledger_does_not_carry_names_the_names_it_does(self):
         found = plan(handle='no-such-root')

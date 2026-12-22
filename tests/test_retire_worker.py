@@ -418,6 +418,37 @@ class FrontTests(unittest.TestCase):
             self.assertIsNone(facts['front_running'])
 
 
+class NamedPathTests(unittest.TestCase):
+    """Two roots on one host often differ by a suffix, and only one of them may be in use."""
+
+    def test_a_sibling_that_starts_the_same_way_is_not_this_path(self):
+        root = '/srv/agentiac/strata-1.2'
+        for text in (f'{root}/ondemand/proxy.py', f'"{root}"', f'cd {root}', f'{root}\n', f'in {root}.', root):
+            self.assertTrue(worker.names_path(text, root), text)
+        for text in (f'{root}-trial/ondemand/proxy.py', f'{root}.5/ondemand/proxy.py', f'{root}5', f'{root}_old'):
+            self.assertFalse(worker.names_path(text, root), text)
+        self.assertTrue(worker.names_path(f'{root}-trial/x {root}/y', root))
+
+    def test_a_unit_holds_the_root_it_names_and_not_its_sibling(self):
+        with tempfile.TemporaryDirectory() as where:
+            home = Path(where)
+            units = home / '.config/systemd/user'
+            units.mkdir(parents=True)
+            front = units / 'front.service'
+            front.write_text(f'ExecStart=/usr/bin/python3 {where}/strata-1.2-trial/ondemand/proxy.py\n')
+            with mock.patch.object(worker.Path, 'home', return_value=home):
+                self.assertEqual(worker.unit_files(f'{where}/strata-1.2'), [])
+                self.assertEqual(worker.unit_files(f'{where}/strata-1.2-trial'), [str(front)])
+                with mock.patch.object(worker.Path, 'read_text', side_effect=PermissionError):
+                    self.assertEqual(worker.unit_files(f'{where}/strata-1.2'), [str(front)])
+
+    def test_a_front_config_naming_a_sibling_is_not_residue_of_this_root(self):
+        with tempfile.TemporaryDirectory() as where:
+            target = fill(Path(where) / 'target', {name: b'x' for name in NAMES})
+            front_at(target, names=f'{target}-trial')
+            self.assertEqual(worker.front_configs(str(target)), [])
+
+
 class MeasureTests(unittest.TestCase):
     class Args:
         def __init__(self, paths, staging=None, serving=None, manifest=None, weights=False, privileged=False):

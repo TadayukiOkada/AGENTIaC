@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -131,6 +132,12 @@ def open_processes(path, privileged):
     return found
 
 
+def names_path(text, path):
+    """Whether TEXT names PATH or something inside it, and not a sibling whose name only starts the same way:
+    `/srv/strata-1.2` is not named by `/srv/strata-1.2-trial/proxy.py` or `/srv/strata-1.2.5`."""
+    return re.search(re.escape(str(path).rstrip('/')) + r'(?![\w-]|\.\w)', text) is not None
+
+
 def unit_files(path):
     """Unit files that name PATH: the system and user directories, including /run/systemd/system where
     `systemd-run` puts a transient unit (which is what a claim installs)."""
@@ -143,7 +150,13 @@ def unit_files(path):
             continue
         done = subprocess.run(['grep', '-rl', '--', str(path), place], capture_output=True, text=True,
                               timeout=120, check=False)
-        found += [line.strip() for line in (done.stdout or '').splitlines() if line.strip()]
+        for unit in (line.strip() for line in (done.stdout or '').splitlines() if line.strip()):
+            try:
+                if not names_path(Path(unit).read_text(errors='replace'), path):
+                    continue
+            except OSError:
+                pass                           # grep read it and this did not: keep it, so the gate refuses
+            found.append(unit)
     return sorted(set(found))
 
 
@@ -187,7 +200,7 @@ def front_configs(path):
             text = config.read_text()
         except OSError:
             continue
-        if str(path) in text:
+        if names_path(text, path):
             found.append(str(config))
     return found
 
