@@ -226,7 +226,7 @@ def stream_chat(base, key, model, messages, max_tokens, reasoning_effort=None):
     if reasoning_effort is not None:
         body['reasoning_effort'] = reasoning_effort
     started = time.monotonic()
-    first, text, reasoning_chars, reason, usage = None, [], 0, None, {}
+    first, text, thoughts, reason, usage = None, [], [], None, {}
     with post(base + '/v1/chat/completions', key, body, 3600) as response:
         for line in response:
             if not line.startswith(b'data:') or line[5:].strip() == b'[DONE]':
@@ -236,13 +236,13 @@ def stream_chat(base, key, model, messages, max_tokens, reasoning_effort=None):
             for choice in chunk.get('choices', []):
                 delta = choice.get('delta', {})
                 reasoning = delta.get('reasoning_content') or delta.get('reasoning') or ''  # vLLM's name is the second
-                reasoning_chars += len(reasoning)
+                thoughts.append(reasoning)
                 if delta.get('content') or reasoning:
                     first = first if first is not None else time.monotonic() - started
                     text.append(delta.get('content') or '')
                 reason = choice.get('finish_reason') or reason
-    return {'text': ''.join(text), 'reasoning_chars': reasoning_chars, 'finish_reason': reason, 'usage': usage, 'ttft_s': first,
-            'elapsed_s': time.monotonic() - started}
+    return {'text': ''.join(text), 'reasoning_chars': len(''.join(thoughts).strip()),  # an empty think block is no thinking
+            'finish_reason': reason, 'usage': usage, 'ttft_s': first, 'elapsed_s': time.monotonic() - started}
 
 
 def measure(cold, warm):
@@ -331,24 +331,31 @@ def run(args):
 
 
 def observed_thinking(cases):
-    """Whether the cold answers came with reasoning: 'yes', 'no', 'mixed', or None when no case recorded it."""
-    seen = {bool(c['cold_reasoning_chars']) for c in cases if c.get('cold_reasoning_chars') is not None}
-    if not seen:
+    """Whether the ok cases' cold answers came with reasoning: 'yes', 'no' or 'mixed'; None when any did not record it."""
+    ok = [c for c in cases if c.get('status') == 'ok']
+    if not ok or any(c.get('cold_reasoning_chars') is None for c in ok):   # a resumed old label is only partly recorded
         return None
+    seen = {c['cold_reasoning_chars'] > 0 for c in ok}
     return 'mixed' if len(seen) == 2 else 'yes' if seen.pop() else 'no'
 
 
-def thinking_of(rows, manifest):
-    """One run's thinking: the effort it sent ('not recorded' for a run before the option) and what came back."""
-    return {'sent': manifest.get('reasoning_effort', 'not recorded'),
-            'observed': observed_thinking([c for cases in _latest_by_depth(rows).values() for c in cases])}
+def compare_thinking(base_table, base_manifest, cand_table, cand_manifest):
+    """(match, base, cand) over the depths where both runs have an ok case, the only ones their answers compare on.
 
-
-def thinking_match(base, cand):
-    """Did both runs think alike? None when either did not record it; a mixed run matches nothing."""
-    if None in (base['observed'], cand['observed']):
-        return None
-    return base['observed'] == cand['observed'] != 'mixed'
+    What came back decides, depth by depth, since a server may ignore the level. Two different levels that were both
+    sent never match. None: some depth did not record it, or no depth is shared.
+    """
+    shared = [depth for depth in sorted(set(base_table) & set(cand_table))
+              if all(any(c.get('status') == 'ok' for c in table[depth]) for table in (base_table, cand_table))]
+    def side(table, manifest):
+        return {'sent': manifest.get('reasoning_effort', 'not recorded'),
+                'observed': observed_thinking([c for depth in shared for c in table[depth]])}
+    base, cand = side(base_table, base_manifest), side(cand_table, cand_manifest)
+    pairs = [(observed_thinking(base_table[depth]), observed_thinking(cand_table[depth])) for depth in shared]
+    levels = {base['sent'], cand['sent']} - {None, 'not recorded'}
+    if len(levels) == 2 or any(None not in pair and (pair[0] != pair[1] or 'mixed' in pair) for pair in pairs):
+        return False, base, cand
+    return (None if not pairs or any(None in pair for pair in pairs) else True), base, cand
 
 
 def summarize(rows):
@@ -413,20 +420,22 @@ def compare_runs(base_label, base_rows, base_manifest, cand_label, cand_rows, ca
             'cand_ok': sum(c.get('status') == 'ok' for c in cc),
             'cand_cases': len(cc),
             'cand_answers': sum(bool(c.get('answer_passed')) for c in cc),
+            'base_thinking': observed_thinking(bc),
+            'cand_thinking': observed_thinking(cc),
             'decode': {'base': bd, 'cand': cd, 'delta_pct': _delta_pct(bd and bd['median'], cd and cd['median'])},
             'prefill': {'base': bp, 'cand': cp, 'delta_pct': _delta_pct(bp and bp['median'], cp and cp['median'])},
             'cold_ttft': {'base': bt, 'cand': ct, 'delta_pct': _delta_pct(bt and bt['median'], ct and ct['median'])},
         })
     pooled_ratio = (round(statistics.mean(cand_decodes) / statistics.mean(base_decodes), 4)
                     if base_decodes and cand_decodes and statistics.mean(base_decodes) else None)
-    base_thinking, cand_thinking = thinking_of(base_rows, base_manifest), thinking_of(cand_rows, cand_manifest)
+    match, base_thinking, cand_thinking = compare_thinking(base_table, base_manifest, cand_table, cand_manifest)
     return {
         'baseline': base_label,
         'candidate': cand_label,
         'corpus_match': base_manifest.get('corpus_revision') == cand_manifest.get('corpus_revision'),
         'base_corpus': base_manifest.get('corpus_revision'),
         'cand_corpus': cand_manifest.get('corpus_revision'),
-        'thinking_match': thinking_match(base_thinking, cand_thinking),
+        'thinking_match': match,
         'base_thinking': base_thinking,
         'cand_thinking': cand_thinking,
         'base_identity': (base_identity[0].get('served') if base_identity else None),
@@ -450,7 +459,7 @@ def _fmt_delta(val):
 
 def _fmt_thinking(thinking):
     sent = 'no effort sent' if thinking['sent'] is None else f"effort {thinking['sent']}"
-    return f"{thinking['observed'] or 'not recorded'} ({sent})"
+    return f"{thinking['observed'] or 'unknown'} ({sent})"
 
 
 def format_comparison(report):

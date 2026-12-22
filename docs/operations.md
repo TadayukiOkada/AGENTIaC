@@ -294,7 +294,9 @@ inodes.
   never attribute to the wrong backend. `--reasoning-effort LEVEL` sends that thinking level;
   without it the server's default applies. The manifest records what was sent, each case how
   much reasoning came back, and `compare` prints whether the two runs match: compare answers
-  only between runs that do.
+  only between runs that do. Reasoning streamed as `reasoning` counts as the first token since
+  this option exists: on a server that uses that name, do not compare TTFT, prefill or decode
+  speed with an older run, and start a new label instead of resuming one.
 - **Evaluation watchdogs**: `agentiac eval watch check|status|ack` inspects
   `<prefix>-evaluation-watch.timer` and `<prefix>-evaluation-watch-health.timer`;
   `<prefix>-update-check.timer` runs `ops update check --notify` daily. For concurrency
