@@ -75,10 +75,11 @@ Evaluate the candidate before moving the shared `local-coder` route:
    ```
 3. **Context ladder and comparison:**
    ```sh
-   agentiac eval ladder run --alias <candidate-target> --depths 4096 32768 65536 102400 --reps 3
+   agentiac eval ladder run --alias <candidate-target> --context <tokens> --label <candidate-run> \
+     --reasoning-effort <the baseline's level>
    agentiac eval ladder compare <baseline-run> <candidate-run>
    ```
-   Verify `100%` recall anchors, `100%` identity-guard agreement, and inspect trial watch telemetry (`MemAvailable` floor, cgroup peak, swap, and post-unload memory/pool recovery).
+   Verify `Thinking match: yes`, `100%` recall anchors, `100%` identity-guard agreement, and inspect trial watch telemetry (`MemAvailable` floor, cgroup peak, swap, and post-unload memory/pool recovery).
 4. **Controlled task Suite and evidence (when quality or model behavior may change):**
    ```sh
    agentiac eval suite run --alias <candidate-target> --k 3
