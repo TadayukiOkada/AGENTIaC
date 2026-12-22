@@ -14,7 +14,8 @@ The refusals, in the order a person should read them:
   serving   what serves is never a target (§4.3), and "serves" is read four ways: the ledger's `serving` line,
             what a claim with no `--backend` resolves to, a local-coder target on that host — including the one
             `local-coder` routes through right now — and the front the host actually runs, read from the
-            `agentiac-ondemand` unit's own `ExecStart`.
+            `agentiac-ondemand` unit's own `ExecStart`. Another declaration that names the directory refuses here
+            too; the target's own manifest, ledger line and inventory key do not (`path_references`).
   candidate `--quarantine` acts on a `retirement: candidate` line only. An absence from the ledger is not a
             licence; §4.2 says so, and `retention.candidates()` is the same read.
   path      normalisation before anything else: absolute, no `..`, no symlink, `realpath` equal to the name,
@@ -53,6 +54,7 @@ after) is representable: the engine's line becomes a `quarantine` line naming th
 manifest and no inventory key, and that line is what authorises `--purge`.
 """
 import datetime
+from pathlib import Path
 
 from agentiac import retention, upgrade
 from agentiac.errors import command as cli_name
@@ -134,6 +136,50 @@ def references(nodes, route, current, host, want):
         if facts.get(key):
             found.append({'kind': 'claim default', 'name': key, 'backend': facts[key], 'current': False})
     return [entry for entry in found if entry['backend'] == want]
+
+
+def path_references(graph, host, target):
+    """Everything else the declaration says about this directory, in the shape `references` answers in.
+
+    `references` asks by engine name; a directory can also be named by path: another manifest's root or models,
+    a profile, another ledger line, or an engine that reaches it through an inventory key it shares. Those refuse.
+
+    What declares the target itself does not. Its ledger line is what authorises the act, its manifest stays as
+    the record of the pins, and the inventory key is what the `path` gate checks the source against, so that key
+    goes in the commit after the move (§5.3, §5.6).
+    """
+    if not target['path']:
+        return []
+    path, facts, own = Path(target['path']), graph.nodes.get(host) or {}, target['backend']
+
+    def overlaps(other):
+        return bool(other) and (Path(other).is_relative_to(path) or path.is_relative_to(other))
+
+    itself = {f'retention {host} {target["state"]} {target["handle"]}'}
+    if own:
+        itself |= {f'backends/{own}.json', f'backends/{own}.json model'}
+    itself |= {f'infra/inventory.yml {key}' for key, root in (facts.get('strata_trial_roots') or {}).items()
+               if Path(root) == path}
+    if facts.get('strata_root') and Path(facts['strata_root']) == path:
+        itself.add(f'inventory {host} strata_root')
+    named = set()
+    for (kind, node, value), sources in retention.reference_index(graph).items():
+        if kind == 'path' and node == host and overlaps(value):
+            named |= sources - itself
+
+    # An inventory key can serve more than one engine (a version key does), so dropping the key above is only
+    # safe while no other engine in use here resolves to the same directory.
+    used = {spec['backend']: f'target {name}' for name, spec in sorted(graph.route['targets'].items())
+            if spec['node'] == host and 'backend' in spec}
+    used |= {facts[key]: f'claim default {key}' for key in ('default_backend', 'strata_default_backend',
+                                                            'strata_backend') if facts.get(key)}
+    for stem, source in used.items():
+        if stem != own and overlaps(retention.inventory_root(facts, stem, graph.backends.get(stem), host)):
+            named.add(f'{source} ({stem})')
+    named |= {f'retention {host} candidate {retention.handle(entry)}'
+              for entry in graph.retention[host]['candidate'] if overlaps(entry.get('path'))} - itself
+    return [{'kind': 'declaration', 'name': name, 'backend': own or target['handle'], 'current': False}
+            for name in sorted(named)]
 
 
 def image_references(nodes, tag, group_vars=None):
