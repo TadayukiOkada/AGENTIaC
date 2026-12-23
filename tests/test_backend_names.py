@@ -121,6 +121,15 @@ class RuleTests(unittest.TestCase):
         }
         self.assertEqual(backend_names.derived(manifest), 'infernix-1.0.0.dev-fixture-qfn-fastq-rht16')
 
+    def test_basalt_nemochonk_shares_the_family_label_with_its_strata_pack(self):
+        manifest = {
+            'id': 'basalt-1.0.0.dev-fixture-nemochonk-nano-mxfp4',
+            'engine': {'repository': 'https://example.invalid/org/basalt.git', 'version': '1.0.0.dev-fixture'},
+            'model': {'repository': 'org/Mistral-5-Nano-Basalt'},
+            'quantization': 'MXFP4',
+        }
+        self.assertEqual(backend_names.derived(manifest), 'basalt-1.0.0.dev-fixture-nemochonk-nano-mxfp4')
+
     def test_the_naming_check_is_part_of_the_declaration_check(self):
         with patch.object(backend_names, 'problems', return_value=['sentinel']):
             self.assertIn('sentinel', declared.references(self.graph))

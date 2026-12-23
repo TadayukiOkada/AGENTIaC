@@ -255,7 +255,11 @@ class ProfileSchemaTests(unittest.TestCase):
                    'entrypoint': 'm', 'backend': {'name': 'infernix', 'revision': 'c' * 40, 'context': 262144, 'slots': 8},
                    'license_review': {'status': 'manual-approved', 'decided_by': 'owner', 'decided_at': '2026-11-24',
                                       'note': 'recorded decision'}}
-        self.valid(profile)
+        for engine in ('infernix', 'basalt'):
+            with self.subTest(engine):
+                self.valid({**profile, 'backend': {**profile['backend'], 'name': engine}})
+        with self.assertRaises(jsonschema.ValidationError):
+            self.valid({**profile, 'backend': {**profile['backend'], 'name': 'undeclared-engine'}})
 
     def test_infernix_rejects_slots_above_its_ceiling(self):
         profile = {'schema_version': 1, 'id': 'infernix-fixture', 'repo': 'someone/artifact', 'revision': 'a' * 40,

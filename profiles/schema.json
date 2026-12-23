@@ -78,7 +78,8 @@
         "name": {
           "enum": [
             "llama.cpp",
-            "infernix"
+            "infernix",
+            "basalt"
           ]
         },
         "revision": {
