@@ -264,6 +264,20 @@ The site's `backends/<id>.launch.json` mounts that file read-only and points the
 for example `--config`. A name the claim writes itself (`api.key`, `service.json`,
 `launch-args.json`, …) is refused, as is a key that would need escaping.
 
+Once the engine is ready the worker writes a load receipt, which evidence for a promotion needs. It
+compares the running process with the launch command word for word. An engine whose launcher
+replaces itself with another command declares that in `service.process`: `from` is what the launch
+command starts with (its `--entrypoint` first), `to` what stands in its place, and all later words
+must be the same. `engine` names the program of the child process that holds the model, if the
+server starts one; a restart of that child makes the receipt unknown until the service restarts:
+
+```json
+"process": {"from": ["engine", "serve"], "to": ["/opt/engine/python", "-m", "server", "--model"],
+            "engine": "/opt/engine/bin/engine"}
+```
+
+Without a matching declaration the engine still serves; `load_receipt_status` stays `unknown`.
+
 Root retirement and thinning follow a two-stage, reference-gated flow:
 
 ```sh
