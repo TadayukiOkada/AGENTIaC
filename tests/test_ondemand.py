@@ -29,6 +29,7 @@ class FakeBackend(proxy.OnDemand):
     """Start/stop an in-process HTTP backend instead of a systemd unit."""
     fail_start = False
     refuse = False
+    health = None  # what /health answers, as (status line, body); None echoes the path like every other route
 
     def __init__(self, config):
         super().__init__(config)
@@ -53,8 +54,10 @@ class FakeBackend(proxy.OnDemand):
 
     async def backend(self, reader, writer):
         head = await reader.readuntil(b'\r\n\r\n')
-        body = json.dumps({'path': head.split(b' ')[1].decode()}).encode()
-        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' % (len(body), body))
+        path = head.split(b' ')[1].decode()
+        status, answer = self.health if path == '/health' and self.health else (b'200 OK', {'path': path})
+        body = json.dumps(answer).encode()
+        writer.write(b'HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' % (status, len(body), body))
         await writer.drain()
         writer.close()
 
@@ -234,6 +237,44 @@ class OnDemandTests(unittest.IsolatedAsyncioTestCase):
         await self.ondemand.command(['stop'], 1)
         self.assertEqual(await self.get('/v1/chat/completions', 'POST'), (200, {'path': '/v1/chat/completions'}))
         self.assertEqual(self.ondemand.loads, 2)
+
+    async def test_a_server_that_lost_its_engine_is_stopped_and_loaded_again(self):
+        self.ondemand.config['idle_s'] = 0
+        for status in (b'200 OK', b'503 Service Unavailable'):
+            with self.subTest(status):
+                self.ondemand.health, self.ondemand.calls = (b'200 OK', {'loaded': True}), []
+                await self.get('/v1/models', load=True)
+                await asyncio.sleep(0.2)
+                self.assertEqual(self.ondemand.state, 'ready')
+                self.ondemand.health = status, {'loaded': False}
+                await asyncio.sleep(0.3)
+                self.assertEqual((self.ondemand.state, self.ondemand.calls[-1]), ('unloaded', 'stop'))
+                self.ondemand.health = b'200 OK', {'loaded': True}
+                self.assertEqual((await self.get('/v1/models', load=True))[0], 200)
+                self.assertEqual((self.ondemand.state, self.ondemand.calls[-1]), ('ready', 'start'))
+                await self.ondemand.unload('request')
+
+    async def test_a_backend_that_only_fails_to_answer_is_not_taken_for_one_without_an_engine(self):
+        self.ondemand.config['idle_s'] = 0
+        await self.get('/v1/models', load=True)
+        for health in ((b'503 Service Unavailable', {'status': 'busy'}), (b'200 OK', ['not an object']),
+                       (b'200 OK', {'status': 'ok'})):
+            with self.subTest(health):
+                self.ondemand.health = health
+                await asyncio.sleep(0.2)
+                self.assertEqual((self.ondemand.state, self.ondemand.calls), ('ready', ['start']))
+
+    async def test_a_request_in_flight_is_not_cut_when_the_engine_is_reported_gone(self):
+        self.ondemand.config['idle_s'] = 0
+        await self.get('/v1/models', load=True)
+        request = object()
+        self.ondemand.active_requests[request] = time.monotonic() + 60   # it may be restarting the engine
+        self.ondemand.health = b'200 OK', {'loaded': False}
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.ondemand.state, self.ondemand.calls), ('ready', ['start']))
+        del self.ondemand.active_requests[request]
+        await asyncio.sleep(0.3)
+        self.assertEqual((self.ondemand.state, self.ondemand.calls), ('unloaded', ['start', 'stop']))
 
     async def test_control_endpoints_need_the_key(self):
         self.assertEqual((await self.get('/ondemand/status', key=None))[0], 401)

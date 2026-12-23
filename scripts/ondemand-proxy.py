@@ -9,7 +9,8 @@ the backend's /health and is then forwarded. When no byte has passed in either d
 seconds (0 = never) the stop command unloads it, once no active request is
 within its `active_timeout_s` protection window (default 3600 seconds).
 A backend stopped from outside
-(release, RuntimeMaxSec, crash) is noticed and loaded again on the next request.
+(release, RuntimeMaxSec, crash) is noticed and loaded again on the next request. So is a server that outlives its
+engine: when its /health says `loaded: false` after it was ready, and no request is in flight, the front stops it.
 
 Passive requests neither load the model nor keep it loaded: GET /health and the
 metadata GETs (/v1/models, /models, /props, /slots, /metrics), which the gateway
@@ -36,12 +37,14 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import re
 import secrets
 from pathlib import Path
 import time
+import urllib.error
 import urllib.request
 
 try:
@@ -281,17 +284,44 @@ class OnDemand:
         _, output = await self.command(['systemctl', 'show', self.config['unit'], '-p', 'ActiveState', '--value'], 30)
         return output
 
-    async def backend_ready(self):
+    async def backend_health(self):
+        """The backend's /health as (status, body); (None, {}) when it gives no usable answer."""
         def probe():
             request = urllib.request.Request(f"http://127.0.0.1:{self.config['backend_port']}/health",
                                              headers={'Authorization': 'Bearer ' + self.key})
             try:
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    body = json.loads(response.read() or b'{}')
-                    return response.status == 200 and body.get('loaded', True) is not False
-            except (OSError, ValueError):
-                return False
+                try:
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        status, raw = response.status, response.read()
+                except urllib.error.HTTPError as error:
+                    with error:
+                        status, raw = error.code, error.read()
+                body = json.loads(raw or b'{}')
+            except (OSError, ValueError, http.client.HTTPException):
+                return None, {}
+            return (status, body) if isinstance(body, dict) else (None, {})
         return await asyncio.to_thread(probe)
+
+    async def backend_ready(self):
+        status, body = await self.backend_health()
+        return status == 200 and body.get('loaded', True) is not False
+
+    def in_flight(self):
+        now = time.monotonic()
+        return (any(now < deadline for deadline in self.active_requests.values())
+                or bool(self.managed) and any(r['state'] == 'active' for r in self.managed.records.values()))
+
+    async def engine_gone(self):
+        """Whether a backend that was ready now says that it holds no model.
+
+        Its server can outlive the engine process. It then lists no model, so a caller that checks the list first
+        never sends the request that would start the engine again. Only an explicit `loaded: false` counts: a busy
+        server may not answer in time, and a request in flight may be the one restarting the engine.
+        """
+        if self.state != 'ready' or self.in_flight():
+            return False
+        _, body = await self.backend_health()
+        return body.get('loaded') is False and self.state == 'ready' and not self.in_flight()
 
     def touch(self):
         self.last_activity = time.monotonic()
@@ -395,6 +425,8 @@ class OnDemand:
         async with self.lock:
             if reason == 'idle' and not self.idle():
                 return
+            if reason == 'engine_gone' and not await self.engine_gone():
+                return
             if self.managed:
                 if any(r['state'] == 'active' for r in self.managed.records.values()):
                     return False
@@ -436,6 +468,8 @@ class OnDemand:
                     log('backend_gone', unit_state=state)
             elif self.idle():
                 await self.unload('idle')
+            elif await self.engine_gone():
+                await self.unload('engine_gone')
 
     async def reply(self, writer, code, body):
         data = json.dumps(body).encode()

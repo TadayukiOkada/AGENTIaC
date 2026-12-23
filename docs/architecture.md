@@ -59,7 +59,8 @@ checks, waits for readiness, and forwards bytes ([ADR 0004](adr/0004-on-demand-s
 Passive health and metadata probes (`/health`, `/v1/models`, `/models`, `/props`, `/slots`,
 `/metrics`) do not load it or extend its idle timer; an authenticated `X-Ondemand-Load: 1`
 metadata request does. Idle unload, explicit unload/release, and noticing a stopped backend
-are distinct paths.
+are distinct paths. A backend whose server is up but whose `/health` says `loaded: false` counts as
+stopped once no request is in flight; the next active request loads it again.
 
 Resource limits and admission are backend-specific. Unified-memory admission and worker
 watches are not equivalent to Docker memory accounting, and GPU ownership checks on Jetson
