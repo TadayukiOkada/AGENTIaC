@@ -33,6 +33,8 @@ MODELS = {'Qwen3.8-Flash-Next-FP4-Local': 'qfn',
           'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF': 'dsv41-coder',
           # Mistral 5 NemoChonk-Nano-95B-A7B as Strata's own `.strata` packs: the build (Ultra, Compact) is the quantization
           'NemoChonk-Nano-95B-A7B-Preview-Strata': 'nemochonk-nano',
+          # the same release as one Basalt file; the engine's author publishes it under the family name, not the release's
+          'Mistral-5-Nano-Basalt': 'nemochonk-nano',
           # the same model family as the first entry, repacked for one engine: one family label, and the manifest's
           # own quantization and engine pin are what tell the two artifacts apart
           'Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-HC4-W4Dense': 'qfn',
