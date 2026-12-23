@@ -78,6 +78,8 @@ on-demand front serves the matching `manifest_hash` instead of returning 503:
 agentiac claim <host> --backend <backend-id> --context <context>
 ```
 
+A change to `scripts/ondemand-proxy.py` reaches a worker the same way: `claim` installs the front.
+
 `make lint` runs `yamllint`, `ansible-lint`, and `shellcheck` from `.venv-lint`. Host
 playbooks refuse to run without `--limit`; `agentiac` always passes it.
 

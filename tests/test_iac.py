@@ -133,7 +133,9 @@ class CrossFileTests(unittest.TestCase):
             manifest = json.loads((SITE / f'backends/{backend}.json').read_text())
             with self.subTest(name):
                 self.assertIn(name, manifest['workers'])
-                self.assertIn(manifest['source_version'], HOSTS[name]['strata_trial_roots'])
+                # borrow.strata_root: a key naming the manifest wins over its engine version's key
+                roots = HOSTS[name]['strata_trial_roots']
+                self.assertTrue(backend in roots or manifest['source_version'] in roots, backend)
                 self.assertNotEqual(HOSTS[name].get('backend'), 'strata')
 
     def test_tensorfold_hosts_keep_serving_tensorfold_by_default(self):
