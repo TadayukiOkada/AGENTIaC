@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 
 NAME = 'load-receipt.json'
 HEX = re.compile(r'[a-f0-9]{64}')
@@ -21,6 +22,7 @@ FIELDS = frozenset((*DIGEST_FIELDS, 'schema_version', 'endpoint_id', 'backend_po
                     'boot_id', 'pid', 'process_start_ticks', 'context_per_request', 'readiness_at',
                     'provenance', 'generation'))
 MAX_RECORD_BYTES = 128 * 1024
+REEXEC_WAIT_S = 10  # how long a launched command with a declared `service.process` may take to become that process
 OBSERVATION_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError, StopIteration,
                       AttributeError, RuntimeError, subprocess.SubprocessError)
 PROVENANCE = {'launch': 'worker', 'process': 'docker-procfs', 'weights': 'verified-marker',
@@ -108,6 +110,25 @@ def _process(pid, proc=Path('/proc')):
     return (boot, started, argv, digest(executable))
 
 
+def _engine_child(parent, program, proc=Path('/proc')):
+    """The one direct child of PARENT that runs PROGRAM: [pid, start ticks, argv digest, executable digest] and argv."""
+    found = []
+    for folder in proc.iterdir():
+        if not folder.name.isdecimal():
+            continue
+        try:
+            if int((folder / 'stat').read_text().rsplit(')', 1)[1].split()[1]) != parent:
+                continue
+            _, started, argv, executable = _process(int(folder.name), proc)
+        except (OSError, ValueError, IndexError):  # it ended, or is not ours to read
+            continue
+        if argv[0] == program:
+            found.append(([int(folder.name), started, digest(argv), executable], argv))
+    if len(found) != 1:
+        raise ValueError(f'{len(found)} engine processes under the server, expected one')
+    return found[0]
+
+
 def _hardware():
     cpu = Path('/proc/cpuinfo').read_text().splitlines()
     cpu_names = sorted({line.partition(':')[2].strip() for line in cpu
@@ -138,11 +159,12 @@ def _launch_command(argv, image, image_tag):
         raise ValueError('immutable launch argv has no unique image')
     index = positions[0]
     command = argv[index + 1:]
-    if not command:
-        raise ValueError('engine command unavailable')
-    docker_env = []
+    docker_env, entrypoints = [], []
     iterator = iter(argv[2:index])
     for word in iterator:
+        if word == '--entrypoint' or word.startswith('--entrypoint='):
+            entrypoints.append(word[13:] if '=' in word else next(iterator))
+            continue
         if word in ('-e', '--env'):
             value = next(iterator)
         elif word.startswith('--env='):
@@ -154,7 +176,45 @@ def _launch_command(argv, image, image_tag):
         docker_env.append(value)
     if len({item.split('=', 1)[0] for item in docker_env}) != len(docker_env):
         raise ValueError('ambiguous launch environment')
+    if len(entrypoints) > 1:
+        raise ValueError('ambiguous launch entrypoint')
+    command = [*filter(None, entrypoints), *command]  # as `docker inspect` reports it: Path, then Args
+    if not command:
+        raise ValueError('engine command unavailable')
     return command, docker_env
+
+
+def process_problem(declared):
+    """What is wrong with a declared `service.process`, or None.
+
+    An engine's launcher may replace itself: the container is started as `engine serve MODEL ...` and its process then
+    reads `python -m server --model MODEL ...`. `from` is what the launch command starts with, `to` what stands in its
+    place, and every later word must stay the same. `engine` names the program of the child process that holds the
+    model, for a server that starts one.
+    """
+    if declared is None:
+        return None
+    if not isinstance(declared, dict) or not {'from', 'to'} <= set(declared) <= {'from', 'to', 'engine'}:
+        return 'when declared, is {from, to} with an optional engine'
+    for name in ('from', 'to'):
+        words = declared[name]
+        if not isinstance(words, list) or not words or not all(isinstance(word, str) and word for word in words):
+            return f'needs `{name}` as a list of command words'
+    if 'engine' in declared and (not isinstance(declared['engine'], str) or not declared['engine']):
+        return 'needs `engine` as the first command word of the engine process'
+    return None
+
+
+def _running_argv(command, declared):
+    """The argv COMMAND runs under once its launcher has replaced itself as DECLARED (`service.process`)."""
+    problem = process_problem(declared)
+    if problem:
+        raise ValueError('service.process ' + problem)
+    if declared is None:
+        return command
+    if command[:len(declared['from'])] != declared['from']:
+        raise ValueError('service.process does not describe this launch command')
+    return [*declared['to'], *command[len(declared['from']):]]
 
 
 def command_context(command, fallback):
@@ -187,13 +247,15 @@ class Launch:
     """Snapshot immutable launch facts before starting a serving process."""
 
     def __init__(self, *, manifest_bytes, model, weights, argv, image, image_tag, endpoint, port, context,
-                 epoch, engine=None):
+                 epoch, engine=None, process=None):
         if not isinstance(image, str) or not image.startswith('sha256:') or not HEX.fullmatch(image[7:]):
             raise ValueError('launch image has no immutable ID')
         if not isinstance(epoch, str) or not epoch or not isinstance(endpoint, str) or not endpoint:
             raise ValueError('launch epoch and endpoint are required')
         self.image = image
         self.command, self.env = _launch_command(argv, image, image_tag)
+        self.running = _running_argv(self.command, process)
+        self.child = (process or {}).get('engine')
         self.directory, self.pins, self.artifacts = _verified_artifacts(weights, model)
         engine_digest = image[7:]
         self.engine = Path(engine).resolve(strict=True) if engine is not None else None
@@ -216,9 +278,14 @@ class Launch:
                 or [inspected['Path'], *inspected['Args']] != self.command):
             raise ValueError('process does not match the launch snapshot')
         pid = state['Pid']
-        boot, start, argv, executable = _process(pid, proc)
-        if argv != self.command:
-            raise ValueError('engine process argv differs from Docker')
+        deadline = time.monotonic() + REEXEC_WAIT_S
+        while True:
+            boot, start, argv, executable = _process(pid, proc)
+            if argv == self.running:
+                break
+            if argv != self.command or time.monotonic() >= deadline:
+                raise ValueError('engine process argv differs from Docker')
+            time.sleep(0.05)  # Docker returned before the launcher replaced itself
         return inspected['Id'], pid, boot, start, executable
 
     def observe(self, inspected, initial, *, proc=Path('/proc'), hardware=_hardware):
@@ -233,7 +300,9 @@ class Launch:
         model_mounts = [Path(mount['Destination']) for mount in mounts
                         if mount.get('Type') == 'bind' and mount.get('RW') is False
                         and Path(mount['Source']).resolve() == self.directory]
-        if not any(str(destination / path) in command for destination in model_mounts for path in self.pins):
+        child, loader = _engine_child(initial[1], self.child, proc) if self.child else (None, command)
+        if not any(str(destination / path) in command and str(destination / path) in loader
+                   for destination in model_mounts for path in self.pins):
             raise ValueError('loaded model path does not match the verified read-only mount')
         if self.engine is not None and not any(
             mount.get('Type') == 'bind' and mount.get('RW') is False
@@ -245,14 +314,16 @@ class Launch:
             raise ValueError('verified artifacts changed during launch')
         _, pid, boot, start, executable = initial
         receipt = {**self.facts, 'boot_id': boot, 'pid': pid, 'process_start_ticks': start,
-                   'process_argv_digest': digest(command), 'process_executable_digest': executable,
+                   'process_argv_digest': digest(self.running), 'process_executable_digest': executable,
                    'actual_options_digest': digest({'argv': command, 'env': sorted(self.env)}),
                    'hardware_fingerprint': hardware(),
                    'readiness_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
         if self.process_identity(inspected, proc=proc) != initial:
             raise ValueError('engine generation changed during observation')
         receipt['generation'] = generation(receipt)
-        return {'receipt': receipt, 'artifacts': self.artifacts}
+        # A server that outlives its engine process would keep PID, argv and generation across a reload: the saved
+        # record names that process too, so a restarted engine makes the receipt unknown.
+        return {'receipt': receipt, 'artifacts': self.artifacts, **({'engine_process': child} if child else {})}
 
 
 class StrataLaunch:
@@ -405,6 +476,11 @@ def read_live(path, endpoint, port, *, proc=Path('/proc')):
             receipt['process_executable_digest'],
         ):
             return None
+        child = record.get('engine_process')
+        if child is not None:
+            _, start, argv, executable = _process(child[0], proc)
+            if [start, digest(argv), executable] != child[1:]:
+                return None
         return receipt
     except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError):
         return None

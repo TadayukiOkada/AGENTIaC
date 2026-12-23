@@ -50,7 +50,7 @@ from agentiac import paths  # noqa: E402
 ROOT = paths.root()
 sys.path.insert(0, str(CODE / 'scripts'))
 from agentiac.errors import explain  # noqa: E402
-from agentiac import backend_names, claims, declared, identities, mutation, recovery, retire, upgrade  # noqa: E402
+from agentiac import backend_names, claims, declared, identities, load_receipt, mutation, recovery, retire, upgrade  # noqa: E402
 import route  # noqa: E402
 from agentiac.errors import command as cli_name  # noqa: E402
 
@@ -211,13 +211,17 @@ def service_spec(manifest, name):
             or len({entry['path'] for entry in secret_files}) != len(secret_files)):
         problems.append(('secret_files', 'when declared, is a list of {path, text}: a file name of its own in the root '
                                          '(not one the claim writes) and a text holding `{api_key}`'))
+    process = declared_service.get('process')
+    if load_receipt.process_problem(process):
+        problems.append(('process', load_receipt.process_problem(process)))
     if problems:
         raise SystemExit(explain(f'the service this manifest declares for {name} is not usable',
                                  [f'`{key}` {problem}' for key, problem in problems],
                                  f'grep -n -A 12 "workers" backends/<manifest>.json',
                                  'fix the `service:` block, or drop it and let the Strata rules serve this manifest'))
     return {'unit': unit, 'port': port, 'root': root.rstrip('/'), 'start_timeout_s': start_timeout_s,
-            'container': container, 'status_path': status_path, 'worker': worker, 'secret_files': secret_files}
+            'container': container, 'status_path': status_path, 'worker': worker, 'secret_files': secret_files,
+            'process': process}
 
 
 def declared_units(name):
@@ -591,7 +595,7 @@ def prepare_backend(name, host, config, backend=None):
                  'container': service['container'], 'status_path': service['status_path'],
                  'start_timeout_s': service['start_timeout_s'], 'secret_files': service['secret_files']}
         if service['worker'] == 'container-service-worker.py':
-            facts.update(project_root=host['project_root'], context=config.get('context'))
+            facts.update(project_root=host['project_root'], context=config.get('context'), process=service['process'])
             if 'managed_epoch' in host:
                 facts['deploy_epoch'] = host['managed_epoch']
             if not failed:

@@ -65,7 +65,7 @@ class DeclaredServiceTests(Fixture):
                          {'unit': f'{self.prefix}-infernix-inference', 'port': 18090,
                           'root': '/srv/agentiac/evaluations/infernix/service', 'start_timeout_s': None,
                           'container': 'infernix-serving', 'status_path': None, 'worker': 'infernix-worker.py',
-                          'secret_files': None})
+                          'secret_files': None, 'process': None})
 
     def test_a_manifest_that_declares_nothing_leaves_the_strata_rules_in_charge(self):
         manifest = {'source_version': '0.2.8', 'workers': {'workera': {}}}
@@ -116,6 +116,13 @@ class DeclaredServiceTests(Fixture):
                 self.borrow.service_spec({'workers': {'workere': {'service': self.service(secret_files=value)}}},
                                          'workere')
             self.assertIn('`secret_files`', str(caught.exception))
+        for value in ([], {'from': ['a']}, {'from': ['a'], 'to': []}, {'from': 'a', 'to': ['b']},
+                      {'from': ['a'], 'to': ['b', 3]}, {'from': ['a'], 'to': ['b'], 'engine': ''},
+                      {'from': ['a'], 'to': ['b'], 'extra': 1}):
+            with self.subTest(process=value), self.assertRaises(SystemExit) as caught:
+                self.borrow.service_spec({'workers': {'workere': {'service': self.service(process=value)}}},
+                                         'workere')
+            self.assertIn('`process`', str(caught.exception))
         for field, value in (('unit', f'{self.prefix}-'), ('root', '/'), ('root', '/srv/../etc'),
                              ('root', '/srv/bad;rm'), ('container', 'bad name'), ('worker', 'infernix worker.py'),
                              ('worker', 'not_a_python_file'), ('worker', '../elsewhere.py'), ('worker', 'a..b.py'),
@@ -361,6 +368,19 @@ class PrepareUnitTests(Fixture):
         self.assertEqual(json.loads(written[f'{root}/service.json'])['secret_files'], secret)
         # the key itself is never in service.json: the worker fills it in from <root>/api.key on the host
         self.assertNotIn('fixture-key', written[f'{root}/service.json'])
+
+    def test_the_declared_process_reaches_the_container_worker_that_compares_it(self):
+        process = {'from': ['engine', 'serve'], 'to': ['python', '-m', 'server', '--model'], 'engine': '/opt/engine'}
+        name = self.manifest('infernix-fixture', {'workers': {'workere': {'service': self.service(
+            worker='container-service-worker.py', process=process)}}})
+        (self.recipe() / 'scripts/container-service-worker.py').write_text('# the generic worker\n')
+        (self.fixture / 'secrets/nodes').mkdir(parents=True)
+        (self.fixture / 'secrets/nodes/workere.key').write_text('fixture-key\n')
+        root, touched, pushed, _ = self.attempt(name)
+        written = {command[0].split('> ')[1]: body for command, body in touched
+                   if isinstance(command, list) and 'service.json' in command[0]}
+        self.assertEqual(json.loads(written[f'{root}/service.json'])['process'], process)
+        self.assertIn(f'{root}/load_receipt.py', [target for _, target in pushed])
 
 
 class WatchInvocationTests(Fixture):

@@ -214,6 +214,7 @@ def capture_launch(argv):
                                    argv=argv, image=PIN, image_tag=MANIFEST['image'].get('tag'),
                                    endpoint=SERVICE['unit'], port=PORT,
                                    context=SERVICE.get('context') or MANIFEST['context'],
+                                   process=SERVICE.get('process'),
                                    epoch=SERVICE.get('deploy_epoch') or os.environ.get('AGENTIAC_DEPLOY_EPOCH') or os.environ['INVOCATION_ID'])
     except load_receipt.OBSERVATION_ERRORS as error:
         print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)

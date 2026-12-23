@@ -113,6 +113,80 @@ class LaunchFixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'environment'):
             self.observe(launch, initial, config)
 
+    def replaced(self, engine=None):
+        """A launch through `--entrypoint` whose launcher becomes a server, with or without an engine child."""
+        model = '/model/' + MODEL
+        options = ['--max-context', '1024', '--port', str(ENGINE_PORT)]
+        declared = {'from': ['launcher', 'serve'], 'to': ['python', '-m', 'server', '--model'],
+                    **({'engine': engine} if engine else {})}
+        argv = ['docker', 'run', '-e', 'ENGINE_THREADS=2', '--entrypoint', 'launcher', IMAGE, 'serve', model, *options]
+        self.inspect.update(Path='launcher', Args=['serve', model, *options])
+        self.running = ['python', '-m', 'server', '--model', model, *options]
+        return self.capture(argv=argv, process=declared)
+
+    def child(self, argv, start=500, pid=PROCESS + 1, parent=PROCESS):
+        folder = self.proc / str(pid)
+        folder.mkdir(exist_ok=True)
+        (folder / 'stat').write_text(f'{pid} (child) S {parent} ' + '0 ' * 17 + str(start))
+        (folder / 'cmdline').write_bytes(b'\0'.join(os.fsencode(word) for word in argv) + b'\0')
+        (folder / 'exe').write_text('engine binary')
+
+    def test_a_declared_launcher_that_replaces_itself_is_observed_as_the_process_it_becomes(self):
+        launch = self.replaced()
+        self.process(self.running)
+        record = self.observe(launch)
+        self.assertNotIn('engine_process', record)
+        self.assertEqual(record['receipt']['process_argv_digest'], load_receipt.digest(self.running))
+        load_receipt.publish(self.receipt_path, record)
+        self.assertEqual(self.live(), record['receipt'])
+        self.process([*self.running, '--unknown'])
+        self.assertIsNone(self.live())
+        with self.assertRaisesRegex(ValueError, 'argv differs'):
+            launch.process_identity(self.inspect, proc=self.proc)
+
+    def test_the_replacement_may_still_be_coming_when_docker_returns_but_not_forever(self):
+        launch = self.replaced()
+        self.process(['launcher', *self.inspect['Args']])
+        with patch.object(load_receipt.time, 'sleep', side_effect=lambda _: self.process(self.running)) as sleep:
+            launch.process_identity(self.inspect, proc=self.proc)
+        sleep.assert_called_once()
+        self.process(['launcher', *self.inspect['Args']])
+        with patch.object(load_receipt, 'REEXEC_WAIT_S', 0), self.assertRaisesRegex(ValueError, 'argv differs'):
+            launch.process_identity(self.inspect, proc=self.proc)
+
+    def test_an_undeclared_or_wrong_replacement_stays_unobserved(self):
+        self.replaced()
+        plain = self.capture(argv=['docker', 'run', '--entrypoint=launcher', IMAGE, *self.inspect['Args']])
+        self.process(self.running)
+        with self.assertRaisesRegex(ValueError, 'argv differs'):
+            plain.process_identity(self.inspect, proc=self.proc)
+        for declared, problem in (({'from': ['other'], 'to': ['python']}, 'does not describe'),
+                                  ({'from': ['fixture-engine']}, 'from, to')):
+            with self.subTest(declared=declared), self.assertRaisesRegex(ValueError, problem):
+                self.capture(process=declared)
+        with self.assertRaisesRegex(ValueError, 'entrypoint'):
+            self.capture(argv=['docker', 'run', '--entrypoint', 'a', '--entrypoint=b', IMAGE, *self.command])
+
+    def test_the_engine_child_must_hold_the_model_and_its_restart_makes_the_receipt_unknown(self):
+        launch = self.replaced(engine='/opt/engine')
+        self.process(self.running)
+        with self.assertRaisesRegex(ValueError, '0 engine processes'):
+            self.observe(launch)
+        self.child(['/opt/engine', '--model', '/model/other.gguf'])
+        with self.assertRaisesRegex(ValueError, 'model path'):
+            self.observe(launch)
+        self.child(['/opt/engine', '--model', '/model/' + MODEL])
+        self.child(['/opt/engine', '--model', '/model/' + MODEL], pid=PROCESS + 2, parent=1)  # another server's
+        self.child(['helper'], pid=PROCESS + 3)
+        record = self.observe(launch)
+        load_receipt.publish(self.receipt_path, record)
+        self.assertEqual(self.live(), record['receipt'])
+        self.child(['/opt/engine', '--model', '/model/' + MODEL], start=501)
+        self.assertIsNone(self.live())
+        self.child(['/opt/engine', '--model', '/model/' + MODEL], pid=PROCESS + 4)
+        with self.assertRaisesRegex(ValueError, '2 engine processes'):
+            self.observe(launch)
+
     def test_context_image_mount_and_port_must_match_the_launch(self):
         with self.assertRaisesRegex(ValueError, 'context'):
             self.capture(context=2048)
