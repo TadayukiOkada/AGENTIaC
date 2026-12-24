@@ -322,6 +322,28 @@ def reserve_then_reuse(backend, root, scratch_gib, reuse_root, record, free=None
     return reuse_files(backend, root, reuse_root, record)
 
 
+def verify_weights(root, backend):
+    """Hash every pinned file of the prepared root: {file name: sha256}.
+
+    The manifest's own path comes first, as in retire-worker.py and the load receipt. An engine that has served may keep
+    a second file of the same name: NemoChonk's first start writes `tokenizer-serve/` beside the pinned `tokenizer/`.
+    A root that keeps its files under another folder is still found by name, and only a unique name will do.
+    """
+    models = root / 'data/models'
+    weights = {}
+    for entry in backend['files']:
+        name = Path(entry['path']).name
+        exact = models / entry['path']
+        matches = [exact] if exact.is_file() else list(models.rglob(name))
+        if len(matches) != 1 or matches[0].stat().st_size != entry['size']:
+            raise RuntimeError('missing or ambiguous pinned model shard: ' + entry['path'])
+        measured = digest(matches[0])
+        if measured != entry['sha256']:
+            raise RuntimeError('final model hash mismatch: ' + entry['path'])
+        weights[name] = measured
+    return weights
+
+
 def pack_model_files(root, args):
     """What the pack this config names was built from, as {file name: (bytes, path)} — empty when no pack is named.
 
@@ -675,15 +697,7 @@ def main():
             if child.returncode:
                 raise RuntimeError('Strata setup exited ' + str(child.returncode))
             record('verify', reused=reused)
-            weights = {}
-            for name, (size, expected) in backend['weights'].items():
-                matches = list((args.root / 'data/models').rglob(name))
-                if len(matches) != 1 or matches[0].stat().st_size != size:
-                    raise RuntimeError('missing or ambiguous pinned model shard')
-                measured = digest(matches[0])
-                if measured != expected:
-                    raise RuntimeError('final model hash mismatch')
-                weights[name] = measured
+            weights = verify_weights(args.root, backend)
             subprocess.run([str(python), '-m', 'pip', 'freeze'], stdout=(args.root / 'python-freeze.txt').open('w'), check=True)
             engine = prepared_engine(args.root, source, backend)
             fields = {'weights': weights, 'engine_sha256': digest(engine), 'engine': str(engine), 'reused': reused,

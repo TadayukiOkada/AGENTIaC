@@ -769,6 +769,49 @@ class BuiltShapeEnginePreparationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'left 2 packages'):
                 runner.install_built_engine(root, self.NEMOCHONK)
 
+    def test_a_root_that_has_served_is_verified_by_the_declared_paths(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pinned = {'nemochonk/Ultra.strata': b'weights', 'nemochonk/tokenizer/tokenizer.json': b'pinned tokenizer',
+                      'nemochonk/tokenizer/chat_template.jinja': b'template'}
+            backend = {'files': [{'path': path, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                                 for path, data in pinned.items()]}
+            models = root / 'data/models'
+            for path, data in pinned.items():
+                (models / path).parent.mkdir(parents=True, exist_ok=True)
+                (models / path).write_bytes(data)
+            expected = {Path(entry['path']).name: entry['sha256'] for entry in backend['files']}
+            self.assertEqual(runner.verify_weights(root, backend), expected)
+            serve = models / 'nemochonk/tokenizer-serve'  # what the engine's first start writes
+            serve.mkdir()
+            (serve / 'tokenizer.json').write_bytes(b'short')
+            (serve / 'chat_template.jinja').write_bytes(b'template')
+            self.assertEqual(runner.verify_weights(root, backend), expected)
+
+            declared = models / 'nemochonk/tokenizer/tokenizer.json'
+            declared.write_bytes(b'altered tokenize')  # same length: the copy beside it cannot stand in for it
+            with self.assertRaisesRegex(RuntimeError, 'hash mismatch: nemochonk/tokenizer/tokenizer.json'):
+                runner.verify_weights(root, backend)
+            declared.write_bytes(b'cut')
+            with self.assertRaisesRegex(RuntimeError, 'missing or ambiguous .*tokenizer.json'):
+                runner.verify_weights(root, backend)
+
+    def test_a_root_with_another_layout_is_verified_only_by_a_unique_name(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend = {'files': [{'path': 'new/shard.gguf', 'size': 7, 'sha256': hashlib.sha256(b'weights').hexdigest()}]}
+            with self.assertRaisesRegex(RuntimeError, 'missing or ambiguous'):
+                runner.verify_weights(root, backend)
+            for folder in ('one', 'two'):
+                (root / 'data/models' / folder).mkdir(parents=True)
+            (root / 'data/models/one/shard.gguf').write_bytes(b'weights')
+            self.assertEqual(runner.verify_weights(root, backend), {'shard.gguf': backend['files'][0]['sha256']})
+            (root / 'data/models/two/shard.gguf').write_bytes(b'weights')
+            with self.assertRaisesRegex(RuntimeError, 'missing or ambiguous'):
+                runner.verify_weights(root, backend)
+
     def test_a_pack_named_on_the_command_line_is_a_model_file_inside_the_root(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
