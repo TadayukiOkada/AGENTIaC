@@ -387,6 +387,8 @@ class OnDemand:
             code, output = await self.command(self.config['start'], self.config['start_timeout_s'])
             if code:
                 raise LoadError(f'start command exited {code}: {last_line(output)}')
+            if last_line(output).startswith('load_receipt:'):  # it serves, and has no receipt to show for it
+                log('load_receipt_missing', reason=last_line(output))
             while not await self.backend_ready():
                 if await self.unit_state() in ('failed', 'inactive'):
                     raise LoadError(f"{self.config['unit']} stopped while loading")

@@ -153,8 +153,9 @@ def require_backend(path):
     return Path(path)
 
 
-def load_backend(path):
-    backend = json.loads(require_backend(path).read_text())
+def load_backend(path, raw=None):
+    """The manifest at PATH, or parsed from RAW, its bytes when the caller also has to say which manifest it read."""
+    backend = json.loads(require_backend(path).read_bytes() if raw is None else raw)
     backend.setdefault('contexts', [backend['context']])
     return backend
 
@@ -164,6 +165,15 @@ def terminal_root(source):
     source = Path(source)
     nested = source / 'terminal'
     return nested if (nested / 'serve' / 'server.py').is_file() else source
+
+
+def main_pid(unit):
+    return int(subprocess.check_output(['systemctl', 'show', unit, '-p', 'MainPID', '--value'], text=True).strip())
+
+
+def receipt_reason(error):
+    """One line, short enough to be whole in the 300 characters the on-demand front keeps of a start's output."""
+    return ' '.join(f'load_receipt: {type(error).__name__}: {error}'.split())[:280]
 
 
 def serve_command(root, runtime, port, properties, unit):
@@ -502,7 +512,8 @@ def main():
     args = parser.parse_args()
     root = args.root.resolve()
     os.umask(0o077)
-    backend = load_backend(args.backend)
+    manifest_bytes = require_backend(args.backend).read_bytes()
+    backend = load_backend(args.backend, manifest_bytes)
     if args.node not in backend['workers']:
         raise SystemExit(f"{backend['id']} has no worker settings for {args.node}; it declares "
                          + ', '.join(sorted(backend['workers'])))
@@ -584,7 +595,7 @@ def main():
     command = serve_command(root, runtime, args.port, properties, args.unit)
     receipt_target = args.receipt_file or (root / 'load-receipt.json' if claim and (root / 'load_receipt.py').is_file() else None)
     receipt_required = args.receipt_file is not None
-    strata_proof = None
+    strata_proof = receipt_problem = None
     if receipt_target is not None:
         try:
             try:
@@ -595,7 +606,7 @@ def main():
                      or os.environ.get('INVOCATION_ID') or 'unmanaged')
             server_argv = command[command.index(str(root / '.venv/bin/python')):]
             strata_proof = load_receipt.StrataLaunch(
-                manifest_bytes=require_backend(args.backend).read_bytes(),
+                manifest_bytes=manifest_bytes,
                 backend=backend,
                 prepared=prepared,
                 prepared_path=root / f"prepare-{backend['id']}-state.json",
@@ -610,11 +621,11 @@ def main():
                 epoch=epoch,
             )
         except Exception as error:
-            print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            receipt_problem = receipt_reason(error)
             if receipt_required:
-                record('failed', reason=f'load_receipt: {type(error).__name__}: {error}')
+                print(receipt_problem, file=sys.stderr, flush=True)
+                record('failed', reason=receipt_problem)
                 raise SystemExit(1)
-            strata_proof = None
     subprocess.run(['sudo', '-n', 'systemctl', 'reset-failed', args.unit], capture_output=True)
     subprocess.run(command, check=True)
     deadline = time.monotonic() + 1200
@@ -625,6 +636,7 @@ def main():
             record('failed', reason='inference service failed')
             raise SystemExit(1)
         try:
+            probed = strata_proof.engine_process(main_pid(args.unit)) if strata_proof is not None else None
             request = urllib.request.Request(f'http://127.0.0.1:{args.port}/health', headers={'Authorization': 'Bearer ' + key})
             with urllib.request.urlopen(request, timeout=10) as response:
                 health = json.load(response)
@@ -646,17 +658,19 @@ def main():
                     continue
                 if strata_proof is not None and receipt_target is not None:
                     try:
-                        main_pid = int(subprocess.check_output(
-                            ['systemctl', 'show', args.unit, '-p', 'MainPID', '--value'], text=True).strip())
-                        receipt_record = strata_proof.observe(main_pid)
+                        receipt_record = strata_proof.observe(main_pid(args.unit), probed)
                         load_receipt.publish(receipt_target, receipt_record)
                     except Exception as error:
-                        print(f'load_receipt: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+                        receipt_problem = receipt_reason(error)
                         if receipt_required:
-                            record('failed', reason=f'load_receipt: {type(error).__name__}: {error}')
+                            print(receipt_problem, file=sys.stderr, flush=True)
+                            record('failed', reason=receipt_problem)
                             raise SystemExit(1)
-                record('ready', health=health, owned_cuda_process=True)
+                record('ready', health=health, owned_cuda_process=True,
+                       **({'load_receipt_problem': receipt_problem} if receipt_problem else {}))
                 print(json.dumps({'node': args.node, 'stage': 'ready', 'health': health}), flush=True)
+                if receipt_problem:  # the last line, which is what the front logs of a start that succeeded
+                    print(receipt_problem, file=sys.stderr, flush=True)
                 return
         except (OSError, ValueError):
             pass

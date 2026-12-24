@@ -425,6 +425,19 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ondemand.calls, [])
         live.assert_not_called()
 
+    async def test_a_start_that_serves_without_a_receipt_leaves_the_reason_in_the_log(self):
+        command, reason = self.ondemand.command, 'load_receipt: ValueError: prepared weight pin mismatch'
+
+        async def started(argv, timeout):
+            code, output = await command(argv, timeout)
+            return code, '{"stage": "ready"}\n' + reason if argv[0] == 'start' else output
+
+        with patch.object(self.ondemand, 'command', started), patch.object(proxy, 'log') as log:
+            await self.ondemand.ensure_ready()
+        self.addAsyncCleanup(command, ['stop'], 1)
+        self.assertEqual(self.ondemand.state, 'ready')
+        log.assert_any_call('load_receipt_missing', reason=reason)
+
     async def test_restarted_front_reports_only_a_live_receipt_and_keeps_legacy_identity_separate(self):
         self.ondemand.config['receipt_file'] = str(self.root / 'load-receipt.json')
         await self.ondemand.ensure_ready()

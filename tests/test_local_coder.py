@@ -660,6 +660,15 @@ class BorrowTests(SyntheticSiteMixin, unittest.TestCase):
         llama = {k: v for k, v in borrow.hosts()['workerb'].items() if k not in ('strata_backend', 'strata_trial_roots')}
         self.assertNotIn('manifest_file', borrow.ondemand_config('workerb', llama, 30)[1])
 
+    def test_every_strata_front_can_show_a_receipt_and_only_a_managed_one_demands_it(self):
+        host = borrow.hosts()['workera']
+        root, config = borrow.ondemand_config('workera', host, 30, host['strata_backend'], 262144)
+        self.assertEqual(config['receipt_file'], f'{root}/load-receipt.json')
+        self.assertFalse({'--receipt-file', '--deploy-epoch'} & set(config['start']))
+        root, config = borrow.ondemand_config('workera', host | {'managed_epoch': 'e1'}, 30, host['strata_backend'], 262144)
+        self.assertEqual(config['receipt_file'], f'{root}/load-receipt.json')
+        self.assertEqual(config['start'][-4:], ['--receipt-file', f'{root}/load-receipt.json', '--deploy-epoch', 'e1'])
+
     def test_each_dedicated_front_serves_its_strata_backend_on_its_own_port_and_key(self):
         for name, tunnel, root in (('workera', 18101, '/srv/agentiac/strata-0.2.12'),
                                    ('workerb', 18102, '/srv/agentiac/strata-0.2.12')):
@@ -741,13 +750,14 @@ class SwitchBackendsOnOneHostTests(SyntheticSiteMixin, unittest.TestCase):
         self.wanted = json.dumps(borrow.ondemand_config('workera', self.HOST_FACTS, 30,
                                                         'strata-0.2.10-qfn-gsq-rco-iq3_xxs', 262144)[1],
                                  indent=2) + '\n'
-        self.script = hashlib.sha256((borrow.CODE / 'scripts/ondemand-proxy.py').read_bytes()).hexdigest()
+        self.installed = [hashlib.sha256((borrow.CODE / name).read_bytes()).hexdigest()
+                          for name in ('scripts/ondemand-proxy.py', 'src/agentiac/load_receipt.py')]
 
     def _on_host(self, front_directory):
         def answer(host, argv, **kwargs):
             command = argv if isinstance(argv, str) else ' '.join(argv)
             if command.startswith('cat '):
-                return mock.Mock(returncode=0, stdout=self.wanted + self.script + '  -\n')
+                return mock.Mock(returncode=0, stdout=self.wanted + ''.join(f'{digest}  -\n' for digest in self.installed))
             if command.startswith(f'systemctl cat {borrow.PROXY}'):
                 return mock.Mock(returncode=0, stdout=f'ExecStart=/usr/bin/python3 {front_directory}/proxy.py '
                                                       f'{front_directory}/config.json\n')
@@ -768,6 +778,10 @@ class SwitchBackendsOnOneHostTests(SyntheticSiteMixin, unittest.TestCase):
 
     def test_a_claim_of_the_backend_already_running_reinstalls_nothing(self):
         self._claim(self.NEW).assert_not_called()
+
+    def test_a_front_with_an_older_receipt_reader_is_installed_again(self):
+        self.installed[1] = 'a' * 64
+        self._claim(self.NEW).assert_called_once_with('workera', self.HOST_FACTS, self.NEW)
 
     def test_the_front_the_host_runs_is_read_from_the_unit(self):
         with mock.patch.object(borrow, 'on_host', side_effect=self._on_host(self.OLD)):
