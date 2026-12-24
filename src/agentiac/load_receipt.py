@@ -30,6 +30,7 @@ PROVENANCE = {'launch': 'worker', 'process': 'docker-procfs', 'weights': 'verifi
 STRATA_PROVENANCE = {'launch': 'worker', 'process': 'systemd-procfs', 'weights': 'prepared-state',
                      'readiness': 'worker-probe', 'hardware': 'worker-host'}
 PROVENANCES = (PROVENANCE, STRATA_PROVENANCE)
+STRATA_MODEL_FLAGS = ('--model', '--native')  # what Strata's engines call the weight file they open first
 
 
 def digest(value):
@@ -110,8 +111,9 @@ def _process(pid, proc=Path('/proc')):
     return (boot, started, argv, digest(executable))
 
 
-def _engine_child(parent, program, proc=Path('/proc')):
-    """The one direct child of PARENT that runs PROGRAM: [pid, start ticks, argv digest, executable digest] and argv."""
+def _engine_child(parent, wanted, proc=Path('/proc')):
+    """The one direct child of PARENT for which WANTED(argv, executable digest) holds: [pid, start ticks, argv digest,
+    executable digest] and argv."""
     found = []
     for folder in proc.iterdir():
         if not folder.name.isdecimal():
@@ -122,11 +124,17 @@ def _engine_child(parent, program, proc=Path('/proc')):
             _, started, argv, executable = _process(int(folder.name), proc)
         except (OSError, ValueError, IndexError):  # it ended, or is not ours to read
             continue
-        if argv[0] == program:
+        if wanted(argv, executable):
             found.append(([int(folder.name), started, digest(argv), executable], argv))
     if len(found) != 1:
         raise ValueError(f'{len(found)} engine processes under the server, expected one')
     return found[0]
+
+
+def _live(process):
+    """What a saved record keeps of one process, from `_process`: start ticks, argv digest, executable digest."""
+    _, started, argv, executable = process
+    return [started, digest(argv), executable]
 
 
 def _hardware():
@@ -217,8 +225,7 @@ def _running_argv(command, declared):
     return [*declared['to'], *command[len(declared['from']):]]
 
 
-def command_context(command, fallback):
-    options = ('--max-context', '--context', '--ctx-size', '--kv-unified-per-slot')
+def command_context(command, fallback, options=('--max-context', '--context', '--ctx-size', '--kv-unified-per-slot')):
     contexts = []
     for index, item in enumerate(command):
         flag, equals, value = item.partition('=')
@@ -300,7 +307,8 @@ class Launch:
         model_mounts = [Path(mount['Destination']) for mount in mounts
                         if mount.get('Type') == 'bind' and mount.get('RW') is False
                         and Path(mount['Source']).resolve() == self.directory]
-        child, loader = _engine_child(initial[1], self.child, proc) if self.child else (None, command)
+        child, loader = (_engine_child(initial[1], lambda argv, _: argv[0] == self.child, proc) if self.child
+                         else (None, command))
         if not any(str(destination / path) in command and str(destination / path) in loader
                    for destination in model_mounts for path in self.pins):
             raise ValueError('loaded model path does not match the verified read-only mount')
@@ -342,28 +350,31 @@ class StrataLaunch:
         runtime_config = Path(runtime_config).resolve(strict=True)
         if not prepared_path.is_relative_to(root) or not runtime_config.is_relative_to(root):
             raise ValueError('prepared or runtime config is outside root')
-        self.artifacts = {
-            str(prepared_path): _stamp(prepared_path),
-            str(runtime_config): _stamp(runtime_config),
-        }
+        self.artifacts = {str(prepared_path): _stamp(prepared_path), str(runtime_config): _stamp(runtime_config)}
         pins = _pins(backend['files'])
+        self.weights = []
         prepared_weights = prepared.get('weights') or {}
         models_dir = root / 'data/models'
         for row in backend['files']:
             name = Path(row['path']).name
             size = row.get('bytes', row.get('size'))
-            matches = list(models_dir.rglob(name))
-            if len(matches) != 1:
-                raise ValueError('missing or ambiguous pinned model shard')
-            weight_path = matches[0]
+            weight_path = models_dir / row['path']
+            if not weight_path.is_file():  # a root that keeps them under another folder: only a unique name will do
+                matches = list(models_dir.rglob(name))
+                if len(matches) != 1:
+                    raise ValueError('missing or ambiguous pinned model shard')
+                weight_path = matches[0]
             if weight_path.resolve(strict=True) != weight_path:
                 raise ValueError('artifact path is not a direct file')
             stamp = _stamp(weight_path)
             if stamp[2] != size or prepared_weights.get(name) != row['sha256']:
                 raise ValueError('prepared weight pin mismatch')
             self.artifacts[str(weight_path)] = stamp
+            self.weights.append(str(weight_path))
         engine_field = prepared.get('engine')
         exe_field = prepared.get('exe')
+        if exe_field == f"component:{backend.get('engine_binary')}":
+            exe_field = None  # the config names the engine by component; only `engine` says where it is
         engine_raw = engine_field or exe_field
         if not isinstance(engine_raw, str) or not engine_raw:
             raise ValueError('prepared state missing engine executable path')
@@ -377,9 +388,12 @@ class StrataLaunch:
         if file_digest(engine) != prepared['engine_sha256']:
             raise ValueError('prepared engine digest mismatch')
         self.artifacts[str(engine)] = engine_stamp
-        actual_context = command_context(engine_argv, context)
+        self.engine = digest(engine_stamp)
+        self.packed = bool(prepared.get('pack'))  # its config names a pack built from the pinned files, not the files
+        # the same rule as the start script's context_flag
+        self.context = context, ((backend.get('engine_options') or {}).get('max_context') or '--max-context',)
+        actual_context = command_context(engine_argv, *self.context)
         self.server_argv = list(server_argv)
-        self.engine_argv = list(engine_argv)
         self.facts = {
             'schema_version': 1,
             'endpoint_id': endpoint,
@@ -394,11 +408,29 @@ class StrataLaunch:
             'provenance': STRATA_PROVENANCE,
         }
 
-    def observe(self, pid, *, proc=Path('/proc'), hardware=_hardware):
-        """Join established readiness with the running systemd-run process facts."""
+    def engine_process(self, pid, *, proc=Path('/proc')):
+        """The engine under the server PID, for `observe` to compare after a readiness probe; [] while there is none."""
+        try:
+            return _engine_child(pid, lambda _, program: program == self.engine, proc)[0]
+        except OBSERVATION_ERRORS:
+            return []
+
+    def observe(self, pid, probed=None, *, proc=Path('/proc'), hardware=_hardware):
+        """Join established readiness with the server systemd-run started and the engine process it started in turn.
+
+        The engine is recognised by its executable, and what it serves is read from its own arguments: the server
+        makes those from the config at every start, so the config alone does not say what runs. PROBED is the
+        `engine_process` read before the probe that found the server ready."""
         boot, start, argv, executable = _process(pid, proc)
         if argv != self.server_argv:
             raise ValueError('engine process argv differs from launch command')
+        child, engine_argv = _engine_child(pid, lambda _, program: program == self.engine, proc)
+        if probed is not None and child != probed:
+            raise ValueError('engine changed while its readiness was probed')
+        command_context(engine_argv, *self.context)
+        opened = [value for flag, value in zip(engine_argv[1:], engine_argv[2:]) if flag in STRATA_MODEL_FLAGS]
+        if not set(opened) <= set(self.weights) or not (opened or self.packed):
+            raise ValueError('the running engine opens a model file that is not pinned')
         if any(_stamp(Path(path)) != stamp for path, stamp in self.artifacts.items()):
             raise ValueError('verified artifacts changed during launch')
         receipt = {
@@ -408,14 +440,15 @@ class StrataLaunch:
             'process_start_ticks': start,
             'process_argv_digest': digest(argv),
             'process_executable_digest': executable,
-            'actual_options_digest': digest({'engine_args': self.engine_argv}),
+            'actual_options_digest': digest({'engine_args': engine_argv[1:]}),
             'hardware_fingerprint': hardware(),
             'readiness_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
-        if _process(pid, proc) != (boot, start, argv, executable):
+        if (_process(pid, proc) != (boot, start, argv, executable)
+                or [child[0], *_live(_process(child[0], proc))] != child):
             raise ValueError('engine generation changed during observation')
         receipt['generation'] = generation(receipt)
-        return {'receipt': receipt, 'artifacts': self.artifacts}
+        return {'receipt': receipt, 'artifacts': self.artifacts, 'engine_process': child}
 
 
 def generation(receipt):
@@ -477,9 +510,10 @@ def read_live(path, endpoint, port, *, proc=Path('/proc')):
         ):
             return None
         child = record.get('engine_process')
+        if child is None and receipt['provenance'] == STRATA_PROVENANCE:  # from a version that saw only the server
+            return None
         if child is not None:
-            _, start, argv, executable = _process(child[0], proc)
-            if [start, digest(argv), executable] != child[1:]:
+            if _live(_process(child[0], proc)) != child[1:]:
                 return None
         return receipt
     except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError):

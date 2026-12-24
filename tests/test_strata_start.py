@@ -1,13 +1,15 @@
 """Strata worker start admission, resource limits, engine options, GPU page pool, and drafter verification."""
+import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -688,6 +690,72 @@ class ClaimEngineOptionTests(unittest.TestCase):
             state = json.loads((root / f"start-{GYRO_MANIFEST['id']}-{ctx_k}k-v3-state.json").read_text())
             self.assertEqual(state['stage'], 'failed')
             self.assertIn('load_receipt:', state['reason'])
+
+    def claimed_start(self, launch):
+        """Run a claim's start to `ready` with LAUNCH as load_receipt.StrataLaunch: its state and its output lines."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = write_manifest(root, 'gyro', GYRO_MANIFEST)
+            context = GYRO_MANIFEST['context']
+            (root / 'source/serve').mkdir(parents=True)
+            (root / 'source/serve/server.py').write_text('def clean_shared_defaults(_):\n    return None\n')
+            (root / 'prepared-config.json').write_text(json.dumps({
+                'args': ['--max-context', str(context), '--vram-reserve-mib', '700', '--pool-workers', '7']}))
+            (root / f"prepare-{GYRO_MANIFEST['id']}-state.json").write_text(json.dumps({
+                'stage': 'prepared', 'config': str(root / 'prepared-config.json')}))
+            (root / 'api-key-claim.env').write_text('LITELLM_MASTER_KEY=fixture\n')
+            (root / 'load_receipt.py').write_text('')  # what a claim puts beside the start script; the tree's is used
+            health = io.BytesIO(json.dumps({'loaded': True, 'max_context': context, 'api_key': True}).encode())
+            answers = {'ActiveState': 'active\n', 'ControlGroup': '/fixture\n', 'MainPID': '17\n'}
+
+            def check_output(argv, **_):
+                return answers[argv[argv.index('-p') + 1]] if argv[0] == 'systemctl' else '0, 24000\n'
+
+            argv = ['start', '--unit', 'agentiac-strata-inference', '--node', 'worker-b', '--root', str(root),
+                    '--backend', str(manifest), '--attempt', 'claim', '--port', '18099']
+            said, saved_modules, saved_path = io.StringIO(), set(sys.modules), list(sys.path)
+            read_text = Path.read_text
+            try:
+                with patch.object(sys, 'argv', argv), \
+                        patch.object(runner, 'admit_host_ram', return_value=(100 * 1024**3, 0)), \
+                        patch.object(runner, 'has_owned_gpu_process', return_value=True), \
+                        patch.object(runner.subprocess, 'check_output', check_output), \
+                        patch.object(runner.subprocess, 'run'), \
+                        patch.object(runner.urllib.request, 'urlopen', return_value=health), \
+                        patch('agentiac.load_receipt.StrataLaunch', launch), patch('agentiac.load_receipt.publish'), \
+                        patch.object(Path, 'read_text', lambda self, *a, **k: '17\n' if self.name == 'cgroup.procs'
+                                     else read_text(self, *a, **k)), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    runner.main()
+            finally:
+                sys.path[:] = saved_path
+                for name in set(sys.modules) - saved_modules:
+                    sys.modules.pop(name, None)
+            state = json.loads((root / f"start-{GYRO_MANIFEST['id']}-{context // 1024}k-claim-state.json").read_text())
+            self.assertEqual(state['stage'], 'ready')
+            return state, said.getvalue().splitlines()
+
+    def test_a_start_without_a_receipt_serves_and_says_why_on_its_last_line(self):
+        reason = 'load_receipt: ValueError: prepared weight pin mismatch'
+        refused = ValueError('prepared weight\npin mismatch')
+        at_ready = Mock(return_value=Mock(observe=Mock(side_effect=refused)))
+        for launch in (Mock(side_effect=refused), at_ready):
+            state, said = self.claimed_start(launch)
+            self.assertEqual((state['load_receipt_problem'], said[-1]), (reason, reason))
+
+    def test_a_start_with_a_receipt_observes_the_engine_that_was_probed_and_reports_no_problem(self):
+        proof = Mock()
+        launch = Mock(return_value=proof)
+        state, said = self.claimed_start(launch)
+        proof.observe.assert_called_once_with(17, proof.engine_process.return_value)
+        self.assertEqual(json.loads(launch.call_args.kwargs['manifest_bytes'])['id'], GYRO_MANIFEST['id'])
+        self.assertNotIn('load_receipt_problem', state)
+        self.assertEqual(json.loads(said[-1])['stage'], 'ready')
+
+    def test_the_reason_for_a_missing_receipt_is_one_short_line(self):
+        reason = runner.receipt_reason(FileNotFoundError('no such file\n' + 'x' * 400))
+        self.assertTrue(reason.startswith('load_receipt: FileNotFoundError: no such file x'))
+        self.assertLessEqual(len(reason), 280)
 
 
 if __name__ == '__main__':

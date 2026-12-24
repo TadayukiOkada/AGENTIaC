@@ -278,6 +278,13 @@ server starts one; a restart of that child makes the receipt unknown until the s
 
 Without a matching declaration the engine still serves; `load_receipt_status` stays `unknown`.
 
+A Strata start writes the same receipt from the prepare record, its own launch and the engine process that the server
+starts; a restart of that process makes it unknown until the next load. The weights are bound by their declared path,
+their size and the hash from the preparation, not hashed again. When the start cannot write a receipt, the engine
+still serves, the front logs `load_receipt_missing` with the reason, and the root's `start-*-state.json` keeps it as
+`load_receipt_problem`. A managed endpoint does not start without one. The claim tells the front where the receipt is,
+so claim a node again after an upgrade.
+
 Root retirement and thinning follow a two-stage, reference-gated flow:
 
 ```sh

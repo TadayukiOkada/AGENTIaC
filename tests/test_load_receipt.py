@@ -124,6 +124,14 @@ class LaunchFixture(unittest.TestCase):
         self.running = ['python', '-m', 'server', '--model', model, *options]
         return self.capture(argv=argv, process=declared)
 
+    def engine(self, path, argv, **where):
+        """The server's child running the file at PATH, as the kernel shows it: `exe` is that very file."""
+        shown = self.proc / str(where.get('pid', PROCESS + 1)) / 'exe'
+        shown.unlink(missing_ok=True)  # first: `child` writes through an earlier link into the engine file
+        self.child([str(path), *argv], **where)
+        shown.unlink()
+        shown.symlink_to(path)
+
     def child(self, argv, start=500, pid=PROCESS + 1, parent=PROCESS):
         folder = self.proc / str(pid)
         folder.mkdir(exist_ok=True)
@@ -292,6 +300,7 @@ class LaunchFixture(unittest.TestCase):
             context=262144,
             epoch='static-deploy-epoch',
         )
+        self.engine(engine, ['--serve', '--native', str(weight), *engine_argv])
         record = launch.observe(PROCESS, proc=self.proc, hardware=lambda: 'b' * 64)
         self.assertEqual(record['receipt']['provenance'], load_receipt.STRATA_PROVENANCE)
         self.assertEqual(record['receipt']['claim_or_deploy_epoch'], 'static-deploy-epoch')
@@ -345,6 +354,7 @@ class LaunchFixture(unittest.TestCase):
             context=262144,
             epoch='managed-epoch',
         )
+        self.engine(engine, ['--serve', '--native', str(weight), *engine_argv])
         record = launch.observe(PROCESS, proc=self.proc, hardware=lambda: 'b' * 64)
         load_receipt.publish(self.receipt_path, record)
         self.assertEqual(self.live(), record['receipt'])
@@ -370,3 +380,131 @@ class LaunchFixture(unittest.TestCase):
                     context=262144,
                     epoch='managed-epoch',
                 )
+
+    def shape_engine(self):
+        """An engine installed as a Strata component: its own context flag, a named `exe`, a second tokenizer folder."""
+        self.strata = self.root / 'shape'
+        files = {'shape/model.strata': b'shape-weights', 'shape/tokenizer/tokenizer.json': b'pinned-tokenizer'}
+        for path, content in files.items():
+            target = self.strata / 'data/models' / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        served = self.strata / 'data/models/shape/tokenizer-serve/tokenizer.json'
+        served.parent.mkdir()
+        served.write_bytes(b'what the server derives')
+        self.binary = engine = self.strata / 'home/engine/strata-shape'
+        engine.parent.mkdir(parents=True)
+        engine.write_bytes(b'shape-engine')
+        self.model = str(self.strata / 'data/models/shape/model.strata')
+        self.backend = {'id': 's', 'source_revision': 'rev', 'engine_binary': 'strata-shape',
+                        'engine_options': {'max_context': '--ctx'},
+                        'files': [{'path': path, 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+                                  for path, content in files.items()]}
+        self.prepared = {'stage': 'prepared', 'engine': str(engine), 'exe': 'component:strata-shape',
+                         'engine_sha256': hashlib.sha256(b'shape-engine').hexdigest(),
+                         'weights': {Path(row['path']).name: row['sha256'] for row in self.backend['files']}}
+        self.server = [str(self.strata / '.venv/bin/python'), 'serve/server.py', '--port', str(READY_PORT)]
+        for name in ('prepare-s-state.json', 'runtime-s-config.json'):
+            (self.strata / name).write_text('{}')
+
+    def shape_launch(self, engine_argv=('--model', 'm', '--ctx', '262144'), **prepared):
+        return load_receipt.StrataLaunch(
+            manifest_bytes=b'{"id":"s"}', backend=self.backend, prepared={**self.prepared, **prepared},
+            prepared_path=self.strata / 'prepare-s-state.json', root=self.strata,
+            runtime_config=self.strata / 'runtime-s-config.json', serve_argv=['systemd-run', *self.server],
+            server_argv=self.server, engine_argv=list(engine_argv), endpoint=ENDPOINT, port=READY_PORT,
+            context=262144, epoch='claim')
+
+    def test_a_shape_engine_is_observed_and_the_pinned_tokenizer_is_the_one_bound(self):
+        self.shape_engine()
+        launch = self.shape_launch()
+        self.serve_shape()
+        record = self.shape_observe(launch)
+        self.assertEqual(record['receipt']['context_per_request'], 262144)
+        bound = [path for path in record['artifacts'] if path.endswith('tokenizer.json')]
+        self.assertEqual(bound, [str(self.strata / 'data/models/shape/tokenizer/tokenizer.json')])
+        load_receipt.publish(self.receipt_path, record)
+        self.assertEqual(self.live(), record['receipt'])
+        Path(bound[0]).write_bytes(b'edited-tokenizer')
+        self.assertIsNone(self.live())
+
+    def serve_shape(self, *argv, binary=None, **where):
+        self.process(self.server)
+        self.engine(binary or self.binary, argv or ['--serve', '--model', self.model, '--ctx', '262144'], **where)
+
+    def shape_observe(self, launch):
+        return launch.observe(PROCESS, proc=self.proc, hardware=lambda: 'b' * 64)
+
+    def test_a_strata_receipt_describes_the_engine_that_runs_not_the_config(self):
+        self.shape_engine()
+        launch = self.shape_launch()
+        other = self.binary.with_name('another-build')
+        other.write_bytes(b'shape-engine')
+        for wrong, argv in (
+                ('actual context', ('--serve', '--model', self.model, '--ctx', '131072')),
+                ('actual context', ('--serve', '--model', self.model, '--max-context', '262144')),
+                ('not pinned', ('--serve', '--model', '/elsewhere/model.strata', '--ctx', '262144')),
+                ('not pinned', ('--serve', '--model', '/elsewhere/m.strata', '--draft', self.model, '--ctx', '262144')),
+                ('not pinned', ('--serve', '--ctx', '262144'))):
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, wrong):
+                self.serve_shape(*argv)
+                self.shape_observe(launch)
+        self.serve_shape()
+        shown = self.proc / str(PROCESS + 1) / 'exe'  # the prepared path as argv[0], another file behind it
+        shown.unlink()
+        shown.symlink_to(other)
+        self.assertEqual(launch.engine_process(PROCESS, proc=self.proc), [])
+        with self.assertRaisesRegex(ValueError, '0 engine processes'):
+            self.shape_observe(launch)
+
+    def test_an_engine_replaced_between_the_probe_and_the_receipt_is_not_the_one_that_was_ready(self):
+        self.shape_engine()
+        launch = self.shape_launch()
+        self.serve_shape()
+        probed = launch.engine_process(PROCESS, proc=self.proc)
+        record = launch.observe(PROCESS, probed, proc=self.proc, hardware=lambda: 'b' * 64)
+        self.assertEqual(record['engine_process'], probed)
+        self.assertEqual(record['receipt']['actual_options_digest'], load_receipt.digest(
+            {'engine_args': ['--serve', '--model', self.model, '--ctx', '262144']}))
+        self.serve_shape(start=501)
+        for before in (probed, []):
+            with self.subTest(before=before), self.assertRaisesRegex(ValueError, 'while its readiness was probed'):
+                launch.observe(PROCESS, before, proc=self.proc, hardware=lambda: 'b' * 64)
+
+    def test_an_engine_restarted_under_the_same_server_makes_a_strata_receipt_unknown(self):
+        self.shape_engine()
+        launch = self.shape_launch()
+        self.serve_shape()
+        record = self.shape_observe(launch)
+        load_receipt.publish(self.receipt_path, record)
+        self.assertEqual(self.live(), record['receipt'])
+        load_receipt.publish(self.receipt_path, {key: record[key] for key in ('receipt', 'artifacts')})
+        self.assertIsNone(self.live())  # an older version's record, which cannot tell
+        load_receipt.publish(self.receipt_path, record)
+        self.serve_shape(start=501)
+        self.assertIsNone(self.live())
+
+    def test_an_engine_that_reads_a_pack_need_not_name_the_pinned_files(self):
+        self.shape_engine()
+        launch = self.shape_launch(pack=str(self.strata / 'data/packs/shape'))
+        self.serve_shape('--serve', '--pack', str(self.strata / 'data/packs/shape'), '--ctx', '262144')
+        self.assertTrue(load_receipt.valid(self.shape_observe(launch)['receipt']))
+
+    def test_only_the_declared_component_stands_for_the_engine_path(self):
+        self.shape_engine()
+        with self.assertRaises(OSError):
+            self.shape_launch(exe='component:another-engine')
+        with self.assertRaisesRegex(ValueError, 'missing engine executable path'):
+            self.shape_launch(engine=None)
+
+    def test_the_context_comes_from_the_declared_flag_alone(self):
+        self.shape_engine()
+        for argv in (['--ctx', '131072'], ['--max-context', '262144'], ['--ctx', '262144', '--ctx', '131072']):
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, 'actual context'):
+                self.shape_launch(engine_argv=argv)
+
+    def test_a_pin_that_is_not_where_it_is_declared_must_have_a_unique_name(self):
+        self.shape_engine()
+        (self.strata / 'data/models/shape/tokenizer').rename(self.strata / 'data/models/shape/elsewhere')
+        with self.assertRaisesRegex(ValueError, 'missing or ambiguous'):
+            self.shape_launch()

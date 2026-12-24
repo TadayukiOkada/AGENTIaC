@@ -490,10 +490,11 @@ def ondemand_config(name, host, idle_minutes, backend=None, context=None, engine
         # shown by the front's status, and what the gateway's identity comparison expects (IP-02, T4.1)
         config['backend'], config['context'] = backend, context
         config['manifest_file'] = f'{root}/backends/{backend}.json'
+        # The start script writes this file whenever it can prove what it started; only a managed endpoint, told so
+        # by --receipt-file, refuses to start without it.
+        config['receipt_file'] = f'{root}/load-receipt.json'
         if 'managed_epoch' in host:
-            config['start'] += ['--receipt-file', f'{root}/load-receipt.json',
-                                '--deploy-epoch', host['managed_epoch']]
-            config['receipt_file'] = f'{root}/load-receipt.json'
+            config['start'] += ['--receipt-file', config['receipt_file'], '--deploy-epoch', host['managed_epoch']]
     return root, config
 
 
