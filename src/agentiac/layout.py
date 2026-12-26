@@ -11,7 +11,8 @@ STATE_PREFIXES = ('secrets/', 'artifacts/', 'private/')
 SITE_FILES = frozenset({
     'infra/inventory.yml', 'infra/components.yml', 'infra/retention.yml',
     'gateway/config.yaml', 'gateway/chatgpt.yaml', 'gateway/local-coder.json',
-    'agents/pi/models.json', 'agents/pi/router.json', 'agents/agents.yml', 'AGENTS.md', 'agents/jetson-skills.json'})
+    'agents/pi/models.json', 'agents/pi/router.json', 'agents/pi/daily.json',
+    'agents/agents.yml', 'AGENTS.md', 'agents/jetson-skills.json'})
 # benchmarks/: this site's suite, graders and result records; its generic tools are CORE_FILES (D6.7 item 3, revised)
 SITE_PREFIXES = ('backends/', 'evidence/', 'scripts/archive/',  # the archive: provenance of this site's results (D8.1)
                  'benchmarks/', 'agents/skills/',

@@ -78,9 +78,21 @@ files, tracked changes in the original repository, and diverged histories, perfo
 fast-forward without committing or deleting the worktree.
 
 `pi` runs on the control host with read/edit/write/bash tools and no permission prompts.
-Per-launch `pi` settings, optional `mcp.json` (inherited from `artifacts/agents/pi-daily` when
-present), and sessions live in `artifacts/agents/runs/<id>` (isolated from any personal `pi`
-configuration); append-only logs remain in `artifacts/agents/pi-daily`.
+Per-launch `pi` settings, optional `mcp.json`, optional global `AGENTS.md`, and sessions live in
+`artifacts/agents/runs/<id>` (isolated from any personal `pi` configuration by default);
+append-only logs and site-local inherited files (`settings.json`, `mcp.json`, `AGENTS.md`, and
+non-empty `skills/`, `extensions/`, `prompts/`, `themes/` directories) remain in
+`artifacts/agents/pi-daily`.
+
+Sites that share host-wide context rules, skills, extensions, prompt templates, themes, or MCP
+configurations across repositories may opt in by declaring them in `agents/pi/daily.json`
+(`schema_version: 1`, with optional path lists `context_files`, `skills`, `extensions`, `prompts`,
+`themes`, and `mcp_configs` using canonical absolute, `~/...`, or site-relative paths without `..`).
+Missing declared paths are skipped; invalid declarations or malformed JSON files fail before
+launch. `mcp_configs` merge in declared order with `artifacts/agents/pi-daily/mcp.json` taking
+precedence on `mcpServers` keys, and `skills`/`extensions`/`prompts`/`themes` are wired through
+each run's `settings.json` so `pi` flags such as `--no-skills`, `--no-extensions`, `--no-mcp`, and
+`--no-context-files` disable them cleanly. Suite and managed runs never read `agents/pi/daily.json`.
 
 ### Long sessions and compaction
 

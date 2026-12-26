@@ -22,6 +22,8 @@ root = Path(os.environ['DAILY_FIXTURE'])
 agent.ROOT = root
 agent.STATE = root / 'artifacts/agents/pi-daily'
 agent.PICKS = agent.STATE / 'local-any'
+agent.SKILLS = root / 'agents/skills'
+agent.HOME = root / 'user-home'
 agent.WORKTREES = root / 'worktrees'
 agent.NODE = Path(sys.executable)
 agent.PI = root / 'pi_stub.py'
@@ -230,3 +232,132 @@ class DailyLaunchTests(unittest.TestCase):
         args = command.build_parser().parse_args(['code', str(self.repo), '--resume-id', 'test-id'])
         args.extra = []
         self.assertEqual(command.code(args)[-2:], ['--resume-id', 'test-id'])
+
+    def test_personal_home_resources_stay_isolated_without_daily_declaration(self):
+        user_pi = self.root / 'user-home/.pi/agent'
+        (user_pi / 'skills/shared-skill').mkdir(parents=True)
+        (user_pi / 'skills/shared-skill/SKILL.md').write_text('---\nname: shared-skill\ndescription: Use test.\n---\n')
+        (user_pi / 'AGENTS.md').write_text('# Personal rules\n')
+        (user_pi / 'mcp.json').write_text('{"mcpServers": {"personal": {"command": "echo"}}}\n')
+
+        launch = self.result(self.start('--alias', 'fixed'))
+        run = Path(launch['directory'])
+        self.assertFalse((run / 'AGENTS.md').exists())
+        self.assertFalse((run / 'mcp.json').exists())
+        settings = json.loads((run / 'settings.json').read_text())
+        self.assertNotIn('skills', settings)
+
+    def test_declared_daily_resources_and_state_inherit_with_precedence_and_private_modes(self):
+        user_pi = self.root / 'user-home/.pi/agent'
+        (user_pi / 'skills/shared-skill').mkdir(parents=True)
+        (user_pi / 'skills/shared-skill/SKILL.md').write_text('---\nname: shared-skill\ndescription: Use test.\n---\n')
+        (user_pi / 'extensions').mkdir(parents=True)
+        (user_pi / 'extensions/custom.ts').write_text('export default function () {}\n')
+        (user_pi / 'prompts').mkdir(parents=True)
+        (user_pi / 'prompts/review.md').write_text('Review prompt\n')
+        (user_pi / 'themes').mkdir(parents=True)
+        (user_pi / 'themes/light.json').write_text('{}\n')
+        (user_pi / 'AGENTS.md').write_text('# Host rules\n')
+        (user_pi / 'mcp.json').write_text(json.dumps({
+            'mcpServers': {
+                'shared': {'command': 'shared-bin'},
+                'override-me': {'command': 'from-home'},
+            },
+            'homeTop': True,
+        }))
+
+        # Site-local STATE additions and overrides.
+        (self.state / 'AGENTS.md').write_text('# Site daily rules\n')
+        (self.state / 'skills/site-local').mkdir(parents=True)
+        (self.state / 'skills/site-local/SKILL.md').write_text('---\nname: site-local\ndescription: Use local.\n---\n')
+        (self.state / 'settings.json').write_text(json.dumps({
+            'quietStartup': True,
+            'skills': [str(self.root / 'saved-skill')],
+        }))
+        (self.state / 'mcp.json').write_text(json.dumps({
+            'mcpServers': {
+                'override-me': {'command': 'from-state'},
+                'local-only': {'command': 'local-bin'},
+            },
+        }))
+        (self.config / 'daily.json').write_text(json.dumps({
+            'schema_version': 1,
+            'context_files': ['~/.pi/agent/AGENTS.md', '~/.pi/agent/missing.md'],
+            'skills': ['~/.pi/agent/skills', '~/.pi/agent/missing-skills'],
+            'extensions': ['~/.pi/agent/extensions'],
+            'prompts': ['~/.pi/agent/prompts'],
+            'themes': ['~/.pi/agent/themes'],
+            'mcp_configs': ['~/.pi/agent/mcp.json', '~/.pi/agent/missing-mcp.json'],
+        }))
+
+        launch = self.result(self.start('--alias', 'fixed'))
+        run = Path(launch['directory'])
+
+        # Merged context rules: declared host rules first, STATE rules second, 0600 mode.
+        rules = run / 'AGENTS.md'
+        self.assertTrue(rules.is_file())
+        self.assertEqual(rules.read_text(), '# Host rules\n\n# Site daily rules\n')
+        self.assertEqual(stat.S_IMODE(rules.stat().st_mode), 0o600)
+
+        # Settings inherit saved entries, STATE dirs, and existing declared dirs in precedence order.
+        settings = json.loads((run / 'settings.json').read_text())
+        self.assertTrue(settings['quietStartup'])
+        self.assertEqual(settings['skills'], [
+            str(self.root / 'saved-skill'),
+            str(self.state / 'skills'),
+            str(user_pi / 'skills'),
+        ])
+        self.assertEqual(settings['extensions'], [str(user_pi / 'extensions')])
+        self.assertEqual(settings['prompts'], [str(user_pi / 'prompts')])
+        self.assertEqual(settings['themes'], [str(user_pi / 'themes')])
+
+        # MCP configs deep-merge mcpServers with STATE/mcp.json taking precedence.
+        mcp = json.loads((run / 'mcp.json').read_text())
+        self.assertEqual(mcp['mcpServers'], {
+            'shared': {'command': 'shared-bin'},
+            'override-me': {'command': 'from-state'},
+            'local-only': {'command': 'local-bin'},
+        })
+        self.assertTrue(mcp['homeTop'])
+        self.assertEqual(stat.S_IMODE((run / 'mcp.json').stat().st_mode), 0o600)
+
+    def test_no_skills_flag_suppresses_default_skill_argument(self):
+        normal = self.result(self.start('--alias', 'fixed'))
+        self.assertIn('--skill', normal['argv'])
+        suppressed = self.result(self.start('--alias', 'fixed', '--', '--no-skills'))
+        self.assertNotIn('--skill', suppressed['argv'])
+        short = self.result(self.start('--alias', 'fixed', '--', '-ns'))
+        self.assertNotIn('--skill', short['argv'])
+
+    def test_invalid_daily_declaration_fails_before_allocating_run_or_worktree(self):
+        (self.config / 'daily.json').write_text(json.dumps({'schema_version': 99}))
+        process = self.start('--alias', 'fixed')
+        _, stderr = process.communicate(timeout=30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('agents/pi/daily.json', stderr)
+        self.assertFalse(self.state.with_name('runs').exists())
+        self.assertEqual(list(self.worktrees.iterdir()), [])
+
+    def test_malformed_declared_mcp_or_directory_context_file_fails_before_launch(self):
+        user_pi = self.root / 'user-home/.pi/agent'
+        user_pi.mkdir(parents=True)
+        (user_pi / 'mcp.json').write_text('{"mcpServers": ["bad"]}')
+        (self.config / 'daily.json').write_text(json.dumps({
+            'schema_version': 1,
+            'mcp_configs': ['~/.pi/agent/mcp.json'],
+        }))
+        process = self.start('--alias', 'fixed')
+        _, stderr = process.communicate(timeout=30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('mcpServers must be a JSON object', stderr)
+
+        (user_pi / 'mcp.json').unlink()
+        (user_pi / 'dir-as-rules').mkdir()
+        (self.config / 'daily.json').write_text(json.dumps({
+            'schema_version': 1,
+            'context_files': ['~/.pi/agent/dir-as-rules'],
+        }))
+        process2 = self.start('--alias', 'fixed')
+        _, stderr2 = process2.communicate(timeout=30)
+        self.assertNotEqual(process2.returncode, 0)
+        self.assertIn('must be a file, not a directory', stderr2)

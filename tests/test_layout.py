@@ -41,6 +41,7 @@ class Classification(unittest.TestCase):
                                ('docs/adr/0008-x.md', 'core'), ('docs/adr/0010-x.md', 'site'),
                                ('docs/adr/0012-x.md', 'site'),
                                ('agents/skills/session-start/SKILL.md', 'site'), ('agents/jetson-skills.json', 'site'),
+                               ('agents/pi/daily.json', 'site'),
                                ('tests/test_catalog.py', 'core'), ('tests/test_eval_image.py', 'core'), ('tests/test_site_eval_image.py', 'site'),
                                ('tests/test_restore_document.py', 'core'), ('tests/test_site_restore_document.py', 'site'),
                                ('tests/test_dashboard_release_layout.py', 'core'), ('tests/test_dashboard_site_release_layout.py', 'site'),
