@@ -25,6 +25,7 @@ test_container_prepare
 test_container_worker
 test_context_probe
 test_daily_launch
+test_daily_resources
 test_dashboard_operations
 test_declared
 test_declared_settings

@@ -27,7 +27,7 @@ sys.path.insert(0, str(CODE / 'src'))
 from agentiac import paths  # noqa: E402
 ROOT = paths.root()
 sys.path.insert(0, str(CODE / 'scripts'))
-from agentiac import repo_policy, route_aliases, sessions
+from agentiac import daily_resources, repo_policy, route_aliases, sessions
 from agentiac.secrets import read_key  # noqa: E402
 from agentiac.adapters import EXTENSIONS, NODE, PI, PI_TREE, gateway  # noqa: E402  the pinned install is one fact (U4)
 import route  # noqa: E402
@@ -45,6 +45,7 @@ SESSION_FLAGS = frozenset({'--session', '--session-id', '--session-dir', '--fork
 THINKING = ['off', 'minimal', 'low', 'medium', 'high']
 COMPACTION_GUARD = EXTENSIONS / 'compaction-guard.ts'
 SKILLS = ROOT / 'agents/skills'
+HOME = None  # defaults to Path.home(); tests override without changing the process HOME
 
 # pi's own default is 300000 (undici's bodyTimeout/headersTimeout on the global dispatcher), which
 # terminates long cold-prefill turns (the strata worker sends its first chunk immediately and then
@@ -87,8 +88,60 @@ def atomic_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def write_settings(state, block, *, inherit=None):
-    """Start from the saved preferences and apply pi settings for these models."""
+def atomic_text(path, text):
+    """Publish a complete private UTF-8 text file in one rename."""
+    stream = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _existing_nonempty_dir(path):
+    return path.is_dir() and any(path.iterdir())
+
+
+def _dedupe_paths(items, *, keep='first'):
+    """Deduplicate paths by resolved path (when absolute and resolvable) while preserving order."""
+    ordered = list(reversed(items)) if keep == 'last' else list(items)
+    seen, kept = set(), []
+    for item in ordered:
+        candidate = Path(item)
+        if candidate.is_absolute():
+            try:
+                key = str(candidate.resolve())
+            except OSError:
+                key = str(candidate)
+        else:
+            key = str(item)
+        if key not in seen:
+            seen.add(key)
+            kept.append(item)
+    return list(reversed(kept)) if keep == 'last' else kept
+
+
+def _has_flag(extra, flags):
+    for arg in extra:
+        if arg == '--':
+            return False
+        if arg in flags:
+            return True
+    return False
+
+
+def load_daily_resources(root=None, *, home=None):
+    """Load and validate optional `agents/pi/daily.json`, failing closed before launch."""
+    try:
+        return daily_resources.resolve(root if root is not None else ROOT, home=HOME if home is None else home)
+    except daily_resources.DailyResourceError as error:
+        raise SystemExit(str(error)) from error
+
+
+def write_settings(state, block, *, inherit=None, resources=None):
+    """Start from the saved preferences and apply pi settings and declared resources for these models."""
     path = state / 'settings.json'
     source = (inherit or state) / 'settings.json'
     try:
@@ -99,24 +152,75 @@ def write_settings(state, block, *, inherit=None):
         raise SystemExit(f'{source} is not valid JSON ({error}); fix or remove it') from error
     if not isinstance(settings, dict):
         raise SystemExit(f'{source} must contain a JSON object; fix or remove it')
+    declared_resources = resources or {}
+    for kind in daily_resources.RESOURCE_LIST_KEYS:
+        existing = settings.get(kind)
+        if existing is not None and (not isinstance(existing, list) or not all(isinstance(x, str) for x in existing)):
+            raise SystemExit(f'{source} {kind} must be a list of paths; fix or remove it')
+        combined = list(existing or ())
+        if inherit is not None and _existing_nonempty_dir(inherit / kind):
+            combined.append(str(inherit / kind))
+        for candidate in declared_resources.get(kind, ()):
+            if Path(candidate).exists():
+                combined.append(str(candidate))
+        merged = _dedupe_paths(combined, keep='first')
+        if merged:
+            settings[kind] = merged
     settings['compaction'] = block
     settings['httpIdleTimeoutMs'] = HTTP_IDLE_TIMEOUT_MS
     atomic_json(path, settings)
 
 
-def write_mcp(state, *, inherit=None):
-    """Copy saved MCP server configuration into this run's pi directory when present."""
+def write_mcp(state, *, inherit=None, extra_configs=()):
+    """Merge declared and saved MCP server configurations into this run's pi directory when present."""
     path = state / 'mcp.json'
-    source = (inherit or state) / 'mcp.json'
-    try:
-        config = json.loads(source.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return
-    except ValueError as error:
-        raise SystemExit(f'{source} is not valid JSON ({error}); fix or remove it') from error
-    if not isinstance(config, dict):
-        raise SystemExit(f'{source} must contain a JSON object; fix or remove it')
-    atomic_json(path, config)
+    sources = _dedupe_paths([*(Path(item) for item in extra_configs), (inherit or state) / 'mcp.json'], keep='last')
+    merged = {}
+    loaded = False
+    for source in sources:
+        try:
+            config = json.loads(source.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as error:
+            raise SystemExit(f'{source} is not valid JSON ({error}); fix or remove it') from error
+        if not isinstance(config, dict):
+            raise SystemExit(f'{source} must contain a JSON object; fix or remove it')
+        if 'mcpServers' in config and not isinstance(config['mcpServers'], dict):
+            raise SystemExit(f'{source} mcpServers must be a JSON object; fix or remove it')
+        loaded = True
+        for key, value in config.items():
+            if key == 'mcpServers' and isinstance(merged.get('mcpServers'), dict):
+                merged['mcpServers'] = {**merged['mcpServers'], **value}
+            elif key == 'mcpServers':
+                merged['mcpServers'] = dict(value)
+            else:
+                merged[key] = value
+    if loaded:
+        atomic_json(path, merged)
+
+
+def write_context_files(state, *, inherit=None, extra_files=()):
+    """Combine declared global context files and saved daily AGENTS.md into this run's pi directory."""
+    candidates = [*(Path(item) for item in extra_files)]
+    if inherit is not None:
+        candidates.append(inherit / 'AGENTS.md')
+    sources = _dedupe_paths(candidates, keep='first')
+    chunks = []
+    for source in sources:
+        if source.is_dir():
+            raise SystemExit(f'{source} must be a file, not a directory')
+        try:
+            text = source.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as error:
+            raise SystemExit(f'cannot read {source} ({error})') from error
+        stripped = text.strip()
+        if stripped:
+            chunks.append(stripped)
+    if chunks:
+        atomic_text(state / 'AGENTS.md', '\n\n'.join(chunks) + '\n')
 
 
 def target(alias):
@@ -520,8 +624,8 @@ def launch_key(authorization, cwd, session_id, created):
     return cloud_session.issue(read_key(key_file, 'LITELLM_CODE_CLOUD_KEY'), entry, registered, grant, session_id)
 
 
-def launch_config(args, directory, config, top, credential, cloud_allowed=False):
-    """Write model, router and settings files for one invocation."""
+def launch_config(args, directory, config, top, credential, cloud_allowed=False, *, extra=(), resources=None):
+    """Write model, router, settings, context rules and MCP files for one invocation."""
     env = {name: value for name, value in os.environ.items()
            if name not in ('LITELLM_MASTER_KEY', 'LITELLM_TASK_KEY', 'LITELLM_CODE_CLOUD_KEY', 'LITELLM_CODE_KEY',
                            'AGENTIAC_ROUTER')}
@@ -546,14 +650,17 @@ def launch_config(args, directory, config, top, credential, cloud_allowed=False)
         env['AGENTIAC_LOOP_GUARD_LOG'] = str(STATE / 'loop-guard-log.jsonl')
         model_args = ['-e', str(CODE / 'agents/pi/extensions/loop-guard.ts')] + model_args
         banner += ', loop guard on'
+    daily = load_daily_resources(ROOT) if resources is None else resources
     models = config['providers']['local-infra']['models']
     block = compaction(models)
-    write_settings(directory, block, inherit=STATE)
-    write_mcp(directory, inherit=STATE)
+    write_settings(directory, block, inherit=STATE, resources=daily)
+    write_mcp(directory, inherit=STATE, extra_configs=daily.get('mcp_configs', ()))
+    write_context_files(directory, inherit=STATE, extra_files=daily.get('context_files', ()))
     # Always loaded, not a flag: a session that never compacts loses its whole context.
     env['AGENTIAC_COMPACTION_GUARD_LOG'] = str(STATE / 'compaction-guard-log.jsonl')
     model_args = ['-e', str(COMPACTION_GUARD)] + model_args
-    model_args = ['--skill', str(SKILLS)] + model_args
+    if not _has_flag(extra, ('--no-skills', '-ns')):
+        model_args = ['--skill', str(SKILLS)] + model_args
     banner += f", compacts over {min(model['contextWindow'] for model in models) - block['reserveTokens']} tokens"
     atomic_json(directory / 'models.json', config)
     return env, model_args, banner
@@ -592,6 +699,7 @@ def main():
     repo = repo_identity(top)
     resumed = latest_session(STATE, repo, args.resume_id) if resuming else None
     config = json.loads((ROOT / 'agents/pi/models.json').read_text())
+    daily = load_daily_resources(ROOT)
     if args.alias == 'local-any':
         from agentiac import declared
         args.alias = pick_local_alias([model['id'] for model in config['providers']['local-infra']['models']],
@@ -624,7 +732,9 @@ def main():
         raise SystemExit(f'cloud denied: {error}') from error
     except ValueError as error:
         raise SystemExit(f'secrets/gateway.env has no required key; run {cli_name()} ops deploy once') from error
-    env, model_args, banner = launch_config(args, directory, config, top, credential, authorization is not None)
+    env, model_args, banner = launch_config(
+        args, directory, config, top, credential, authorization is not None, extra=extra, resources=daily,
+    )
     pin = hashlib.sha256((CODE / 'agents/pi/package-lock.json').read_bytes()).hexdigest()
     atomic_json(directory / 'launch.json', {'schema_version': 1, 'id': identifier, 'created_at': timestamp.isoformat(),
                                            'pi_lock_sha256': pin, 'alias': args.alias, 'git_common_dir': str(repo),
